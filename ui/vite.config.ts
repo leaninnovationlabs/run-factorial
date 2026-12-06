@@ -48,6 +48,6 @@ export default defineConfig(({ mode }) => {
         },
       },
     },
-    test: { environment: "node" },
+    test: { environment: "node", env: { BASE_URL: "/factorial/" } },
   };
 });

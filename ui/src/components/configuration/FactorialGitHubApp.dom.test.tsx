@@ -1215,6 +1215,8 @@ describe("a save", () => {
     await view?.unmount();
 
     const again = await create(signedIn(), "/projects/new?github_app=connected");
+    // A second spyOn returns the first spy, calls included.
+    vi.clearAllMocks();
     const finish = saves();
     await click(byText(again, "button", "Finish setup"));
     await settle(20);
