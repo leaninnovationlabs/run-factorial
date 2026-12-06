@@ -25,7 +25,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from orchestrator.github import LABEL_PREFIX, LABEL_PREFIXES
+from orchestrator.adapters.labels import LABEL_PREFIX, LABEL_PREFIXES
 
 __all__ = [
     "PROCESS_INFIX",

@@ -12,6 +12,8 @@ Reading and parsing only. Choosing a sha and writing the pin back belong to `fac
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import posixpath
 from collections.abc import Sequence
 from typing import Final, Protocol
@@ -19,17 +21,21 @@ from typing import Final, Protocol
 from orchestrator.config import (
     AgentManifest,
     ConfigError,
+    McpRefs,
+    McpServerManifest,
     ProcessConfig,
     parse_agent,
+    parse_mcp_json,
     parse_mcp_server,
     parse_named_process,
-    parse_process,
 )
 from orchestrator.config.loader import (
     AGENT_FILE,
     AGENTS_DIR,
+    MCP_ANY,
     MCP_DIR,
-    MCP_EXAMPLE_SUFFIX,
+    MCP_JSON_EXAMPLE,
+    MCP_JSON_FILE,
     MCP_SUFFIX,
     PROCESS_FILE,
     PROCESS_PREFIX,
@@ -37,6 +43,7 @@ from orchestrator.config.loader import (
     PROCESSES_DIR,
     SKILL_FILE,
     SKILLS_DIR,
+    is_legacy_mcp_path,
     process_file_name,
 )
 from orchestrator.factorial.types import ResolvedAgent, ResolvedMcpServer, ResolvedSkill
@@ -48,15 +55,19 @@ from orchestrator.github import (
     TreeEntry,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class ConfigContents(Protocol):
     """What `RepoConfigSource` reads through. `RepoContents` and `GitLabContents` both qualify."""
 
-    async def default_branch(self, repo: str) -> str: ...
-
     async def resolve_ref(self, repo: str, ref: str) -> str: ...
 
     async def read_text(self, repo: str, path: str, sha: str) -> str: ...
+
+    async def read_bytes(self, repo: str, path: str, sha: str) -> bytes: ...
+
+    async def read_blob(self, repo: str, sha: str) -> bytes: ...
 
     async def list_dir(self, repo: str, path: str, sha: str) -> Sequence[DirEntry]: ...
 
@@ -68,16 +79,28 @@ class ConfigContents(Protocol):
 
     async def compare(self, repo: str, base: str, head: str) -> Comparison: ...
 
-__all__ = ["CONFIG_BRANCH", "CONFIG_DIRS", "DEFAULT_CONFIG_DIR", "RepoConfigSource"]
+__all__ = [
+    "CONFIG_BRANCH",
+    "CONFIG_DIRS",
+    "DEFAULT_CONFIG_DIR",
+    "MAX_REFERENCE_BYTES",
+    "MAX_REFERENCE_FILES",
+    "RepoConfigSource",
+]
+
+#: Per skill, the `references/` files copied beside its SKILL.md into every run. Far above a
+#: real skill's notes; refused beyond, since each run writes them all.
+MAX_REFERENCE_FILES: Final = 500
+MAX_REFERENCE_BYTES: Final = 16 * 1024 * 1024
+REFERENCES_DIR: Final = "references"
 
 #: The branch a project's config is read from when no ref is named (issue #248). Only the builder's
 #: commits and human-merged pull requests reach it, so the default branch never moves config.
 CONFIG_BRANCH: Final = "factorial"
 
-#: Tried in order by `resolve_dir`. `.factorial` is the name the factory writes now; `.adlc` is
-#: the name every repo onboarded before issue #138 still carries, and a pinned sha carries it
-#: for ever. Both stay, because a pin is immutable and there is nothing to migrate it to.
-CONFIG_DIRS: tuple[str, ...] = (".factorial", ".adlc")
+#: The config folder names `resolve_dir` reads. A pinned snapshot keeps parsing whatever folder
+#: it came from: it is stored JSONB, not read from the repo again.
+CONFIG_DIRS: tuple[str, ...] = (".factorial",)
 DEFAULT_CONFIG_DIR = CONFIG_DIRS[0]
 
 
@@ -119,13 +142,8 @@ class RepoConfigSource:
         does not parse. Whether a present agent is *usable* is `factorial.probe`'s question, kept
         separate on purpose — this one decides what to write, that one decides what to warn about.
 
-        This and its two siblings below read `self._config_dir` rather than `resolve_dir`, unlike
-        every other read on this class. They exist to answer "what would the config commit
-        overwrite", and the bundle writes `.factorial/` unconditionally (decision 32 moved the
-        writer), so asking about the folder the commit happens to have would let the two
-        disagree: a repo still on `.adlc/` would report its agents present and receive a
-        `.factorial/` bundle with those agents missing. Reading the folder that is written keeps
-        a legacy repo's commit a complete `.factorial/`, which `resolve_dir` then prefers.
+        This and its two siblings below read `self._config_dir`, the folder the config commit
+        writes, because they answer "what would that commit overwrite".
         """
         try:
             entries = await self._contents.list_dir(repo, f"{self._config_dir}/{AGENTS_DIR}", sha)
@@ -146,35 +164,39 @@ class RepoConfigSource:
         return tuple(sorted(entry.name for entry in entries if entry.type == "dir"))
 
     async def mcp_server_names(self, repo: str, sha: str) -> tuple[str, ...]:
-        """Shared MCP server names under `mcp/` at `sha`, from `<name>.yaml` file stems.
+        """Server names `.mcp.json` or `.mcp.json.example` already holds at `sha`, so the
+        catalog never proposes the example over the repo's own.
 
-        Files rather than folders, unlike agents and skills: the file stem IS the server name
-        and the tool prefix (design.md §7.5). A `<name>.yaml.example` counts too, because this is
-        read only to keep the catalog off a file the repo already holds for that name.
+        An example that does not parse names `MCP_ANY`: what it holds is unknown, so every
+        server counts as present rather than as absent. A broken `.mcp.json` names none, since
+        the catalog never writes that file and the loader reports it.
         """
-        try:
-            entries = await self._contents.list_dir(repo, f"{self._config_dir}/{MCP_DIR}", sha)
-        except ContentsNotFound:
-            return ()
+        names: set[str] = set()
+        for file in (MCP_JSON_FILE, MCP_JSON_EXAMPLE):
+            try:
+                text = await self._contents.read_text(repo, f"{self._config_dir}/{file}", sha)
+                servers = json.loads(text).get("mcpServers")
+                names.update(str(name) for name in servers)
+            except ContentsNotFound:
+                continue
+            except (ValueError, AttributeError, TypeError):  # not text, or not the shape
+                if file == MCP_JSON_EXAMPLE:
+                    names.add(MCP_ANY)
+        return tuple(sorted(names))
+
+    async def legacy_mcp_paths(self, repo: str, sha: str) -> tuple[str, ...]:
+        """Files at `sha` in a legacy `mcp/` folder, which new config no longer reads."""
+        root = await self.resolve_dir(repo, sha)
         return tuple(
-            sorted(
-                {
-                    entry.name.removesuffix(MCP_EXAMPLE_SUFFIX).removesuffix(MCP_SUFFIX)
-                    for entry in entries
-                    if entry.type == "file"
-                    and entry.name.endswith((MCP_SUFFIX, MCP_EXAMPLE_SUFFIX))
-                }
-            )
+            entry.path
+            for entry in await self._contents.list_tree(repo, root, sha)
+            if is_legacy_mcp_path(entry.path[len(root) + 1 :])
         )
 
     # --- listing ----------------------------------------------------------------------------
 
     async def list_files(self, repo: str, sha: str) -> tuple[TreeEntry, ...]:
-        """Every file under the config folder this repo has at `sha`, with its blob sha.
-
-        The folder is whichever of `CONFIG_DIRS` the commit carries, so a repo still on `.adlc/`
-        lists its own files rather than an empty `.factorial/`.
-        """
+        """Every file under the config folder at `sha`, with its blob sha."""
         root = await self.resolve_dir(repo, sha)
         return tuple(await self._contents.list_tree(repo, root, sha))
 
@@ -185,35 +207,11 @@ class RepoConfigSource:
     # --- refs -------------------------------------------------------------------------------
 
     async def resolve_dir(self, repo: str, sha: str) -> str:
-        """Which config folder this repo has at `sha`.
-
-        `list_dir` answers () for an absent folder instead of raising, so the memo keeps the
-        miss too: a repo that has not moved to `.factorial/` yet costs one extra call per
-        commit, not one per caller. An explicit `config_dir` is an operator's override and is
-        never second-guessed.
-        """
-        if self._config_dir not in CONFIG_DIRS:
-            return self._config_dir
-        for candidate in CONFIG_DIRS:
-            if await self._contents.list_dir(repo, candidate, sha):
-                return candidate
-        # Neither exists. Answer with the name a repo should have, so the caller's own read
-        # raises a labelled ConfigError naming the file to create — more use than "no folder",
-        # and it points an operator at `.factorial/` rather than the name being retired.
-        return CONFIG_DIRS[0]
-
-    async def default_head(self, repo: str) -> tuple[str, str]:
-        """The default branch's name and its head sha, as the seed would read them."""
-        branch = await self._contents.default_branch(repo)
-        return branch, await self._contents.resolve_ref(repo, branch)
-
-    async def present_dir(self, repo: str, sha: str) -> str | None:
-        """The first of `CONFIG_DIRS` that `sha` has, or None. Unlike `resolve_dir`, absence is an
-        answer: the seed copies nothing when neither folder exists."""
-        for candidate in CONFIG_DIRS:
-            if await self._contents.list_dir(repo, candidate, sha):
-                return candidate
-        return None
+        """The config folder: `.factorial`, or an operator's `config_dir` override. With one
+        folder there is nothing to probe; an absent one makes the caller's own read raise a
+        ConfigError naming the file to create."""
+        del repo, sha
+        return self._config_dir
 
     async def resolve_ref(self, repo: str, ref: str | None) -> str:
         """A branch/tag/sha -> a concrete sha. `None` means the `factorial` config branch, by its
@@ -245,12 +243,11 @@ class RepoConfigSource:
     async def process_names(self, repo: str, sha: str) -> tuple[str, ...]:
         """Lane keys under `processes/` at `sha`, from `process-<key>.yaml` file stems.
 
-        File stems rather than folders, like `mcp_server_names`: the stem minus its prefix IS
+        File stems rather than folders: the stem minus its prefix IS
         the lane key. Anything else in the folder is refused rather than skipped — a lane an
         operator believes they added must never be silently absent (`loader.load_processes`).
 
-        Empty means the commit is on the legacy layout, or has no config at all; `load_processes`
-        is what tells those two apart.
+        Empty means the commit has no process, which `load_processes` refuses.
         """
         root = await self.resolve_dir(repo, sha)
         try:
@@ -273,42 +270,18 @@ class RepoConfigSource:
             )
         return tuple(sorted(keys))
 
-    async def process_path_at(self, repo: str, key: str, sha: str) -> str:
-        """Where lane `key`'s file was at `sha` — the layout that commit had, not today's.
-
-        A version registered under the new layout reads `processes/process-<key>.yaml`; one
-        registered before it reads the root `process.yaml`. The row knows which because the row
-        knows its own sha, which is why no column records the path.
-        """
-        root = await self.resolve_dir(repo, sha)
-        if key in await self.process_names(repo, sha):
-            return self.process_path(key, root=root)
-        return f"{root}/{PROCESS_FILE}"
-
     async def load_processes(self, repo: str, sha: str) -> dict[str, ProcessConfig]:
-        """Every lane at `sha`, by key — both layouts, exactly as `loader.load_config_folder`
-        reads them on disk, including the refusal of a repo carrying both.
-
-        The legacy root file keeps whatever `name:` it has: `check_process_key` guards a NEW
-        identity, and a repo that predates the folder is not asked to rename its lane.
-        """
+        """Every lane at `sha`, by key, from `processes/`. A commit with none is refused: an
+        empty dict would retire every lane at sync."""
         root = await self.resolve_dir(repo, sha)
         keys = await self.process_names(repo, sha)
         if not keys:
-            one = await self.load_process(repo, sha)
-            return {one.name: one}
-
-        legacy = f"{root}/{PROCESS_FILE}"
-        try:
-            await self._contents.read_text(repo, legacy, sha)
-        except ContentsNotFound:
-            pass
-        else:
+            folder = f"{root}/{PROCESSES_DIR}"
+            legacy = await self.legacy_layout(repo, sha)
             raise ConfigError(
-                _origin(repo, legacy, sha),
-                f"This repository has both layouts: {PROCESSES_DIR}/ holds {', '.join(keys)}, "
-                f"and {PROCESS_FILE} is still here. Delete {PROCESS_FILE}. The {PROCESSES_DIR}/ "
-                "folder replaces it.",
+                _origin(repo, folder, sha),
+                legacy
+                or f"No process file found. Add {folder}/{PROCESS_PREFIX}<name>{PROCESS_SUFFIX}.",
             )
 
         texts = await asyncio.gather(
@@ -330,19 +303,38 @@ class RepoConfigSource:
             for key, text in zip(keys, texts, strict=True)
         }
 
-    async def load_process(self, repo: str, sha: str) -> ProcessConfig:
-        """The legacy root `process.yaml` at `sha`. `load_processes` falls back to it."""
-        path = f"{await self.resolve_dir(repo, sha)}/{PROCESS_FILE}"
-        origin = _origin(repo, path, sha)
-        return parse_process(
-            await self._read(repo, path, sha, origin=origin, label="process config"), origin=origin
+    async def legacy_layout(self, repo: str, sha: str) -> str | None:
+        """Why a commit with no `processes/` file has none, when it still holds a layout that is
+        no longer read: `.adlc/`, or a `process.yaml` at the repo root or the config root. A
+        `factorial` branch seeded by byte-copy can carry either."""
+        root = await self.resolve_dir(repo, sha)
+        found: str | None = None
+        for path in (f"{root}/{PROCESS_FILE}", PROCESS_FILE, f".adlc/{PROCESS_FILE}"):
+            try:
+                await self._contents.read_text(repo, path, sha)
+            except ContentsNotFound:
+                continue
+            found = path
+            break
+        if found is None and await self._contents.list_dir(repo, ".adlc", sha):
+            found = ".adlc/"
+        if found is None:
+            return None
+        target = f"{root}/{PROCESSES_DIR}/{PROCESS_PREFIX}<name>{PROCESS_SUFFIX}"
+        source = found if found != ".adlc/" else f".adlc/{PROCESS_FILE}"
+        rest = ""
+        if found.startswith(".adlc"):
+            rest = f" Move the rest of .adlc/ into {root}/ the same way."
+        return (
+            f"No process file found under {root}/{PROCESSES_DIR}/. {repo} still holds {found}, "
+            f"a layout Factorial no longer reads. Move it:\n  git mv {source} {target}\n"
+            f"Here <name> is the file's own `name:` field.{rest}"
         )
 
     async def read_process_text(self, repo: str, path: str, sha: str) -> str:
         """The raw text of one process file at `sha` — for editors that must preserve comments.
 
-        Takes the path rather than deriving it: which file a version came from is a property of
-        its own commit, and `process_path_at` is what answers that.
+        Takes the path, from `process_path`, so a caller can read a historical commit.
         """
         return await self._read(
             repo, path, sha, origin=_origin(repo, path, sha), label="process config"
@@ -351,7 +343,13 @@ class RepoConfigSource:
     # --- agents -----------------------------------------------------------------------------
 
     async def load_agent(self, repo: str, manifest_path: str, sha: str) -> ResolvedAgent:
-        """Parse the manifest at `manifest_path`, plus its prompts and skills, all at `sha`."""
+        """Parse the manifest at `manifest_path`, plus its prompts, skills and MCP servers, all at
+        `sha`.
+
+        Both MCP layouts resolve here, because this is also the read of a pinned snapshot: an
+        agent pinned before `.mcp.json` keeps its `mcp: {local, shared}` and `mcp/*.yaml`. New
+        config is held to the list form by the loader and the sync warnings, not by this read.
+        """
         path = _manifest_path(manifest_path)
         origin = _origin(repo, path, sha)
         folder = posixpath.dirname(path)
@@ -375,7 +373,12 @@ class RepoConfigSource:
         # looks for a file that pin never contained.
         root = posixpath.dirname(posixpath.dirname(folder))
         skill_paths = self._skill_paths(manifest, folder=folder, root=root)
-        mcp_paths = self._mcp_paths(manifest, folder=folder, root=root)
+        if isinstance(manifest.mcp, McpRefs):
+            mcp_paths = self._mcp_paths(manifest.mcp, folder=folder, root=root)
+        elif manifest.mcp:
+            mcp_paths = (("", "repo", f"{root}/{MCP_JSON_FILE}"),)
+        else:
+            mcp_paths = ()
         # 3-6 independent reads, serially 3-6 round trips of pure latency. Each read converts
         # its own 404 into a labelled ConfigError, so a failure still names the file.
         system, instructions, *texts = await asyncio.gather(
@@ -398,12 +401,42 @@ class RepoConfigSource:
                 for name, scope, path_ in skill_paths
             ),
             *(
-                self._read(repo, path_, sha, origin=origin, label=f"{scope} mcp server {name!r}")
+                self._read(
+                    repo,
+                    path_,
+                    sha,
+                    origin=origin,
+                    label=f"{scope} mcp {name!r}" if name else "the agent's mcp: list",
+                )
                 for name, scope, path_ in mcp_paths
             ),
         )
         skill_texts = texts[: len(skill_paths)]
         mcp_texts = texts[len(skill_paths) :]
+        references = await asyncio.gather(
+            *(
+                self._references(repo, posixpath.dirname(path_), sha, origin=origin)
+                for _, _, path_ in skill_paths
+            )
+        )
+        if isinstance(manifest.mcp, McpRefs):
+            mcp_servers = tuple(
+                ResolvedMcpServer(
+                    name=name,
+                    manifest=parse_mcp_server(text, name=name, origin=_origin(repo, path_, sha)),
+                    scope=scope,
+                )
+                for (name, scope, path_), text in zip(mcp_paths, mcp_texts, strict=True)
+            )
+        else:
+            mcp_servers = self._mcp_json_servers(
+                repo,
+                manifest.mcp,
+                mcp_texts,
+                path=f"{root}/{MCP_JSON_FILE}",
+                sha=sha,
+                origin=origin,
+            )
 
         return ResolvedAgent(
             name=manifest.name,
@@ -413,18 +446,107 @@ class RepoConfigSource:
             system_prompt=system,
             instructions=instructions,
             skills=tuple(
-                ResolvedSkill(name=name, content=text, scope=scope)
-                for (name, scope, _), text in zip(skill_paths, skill_texts, strict=True)
-            ),
-            mcp_servers=tuple(
-                ResolvedMcpServer(
-                    name=name,
-                    manifest=parse_mcp_server(text, name=name, origin=_origin(repo, path_, sha)),
-                    scope=scope,
+                ResolvedSkill(name=name, content=text, scope=scope, references=refs)
+                for (name, scope, _), text, refs in zip(
+                    skill_paths, skill_texts, references, strict=True
                 )
-                for (name, scope, path_), text in zip(mcp_paths, mcp_texts, strict=True)
             ),
+            mcp_servers=mcp_servers,
         )
+
+    def _mcp_json_servers(
+        self,
+        repo: str,
+        names: tuple[str, ...],
+        texts: Sequence[str],
+        *,
+        path: str,
+        sha: str,
+        origin: str,
+    ) -> tuple[ResolvedMcpServer, ...]:
+        if not names:
+            return ()
+        servers: dict[str, McpServerManifest] = parse_mcp_json(
+            texts[0], origin=_origin(repo, path, sha), only=names
+        )
+        missing = [name for name in names if name not in servers]
+        if missing:
+            raise ConfigError(
+                origin,
+                f"mcp names {', '.join(repr(name) for name in missing)}, which "
+                f"{_origin(repo, path, sha)} does not define",
+            )
+        return tuple(
+            ResolvedMcpServer(name=name, manifest=servers[name], scope="repo") for name in names
+        )
+
+    async def _references(
+        self, repo: str, skill_dir: str, sha: str, *, origin: str
+    ) -> dict[str, bytes]:
+        """A skill's `references/` files at `sha`, as bytes, by path under that folder.
+
+        Every file is copied whatever its type, and a symlink is copied as the file it names
+        when that stays inside the repo. Extra reading never blocks a ticket: what cannot be
+        copied (a submodule, a link out of the repo or to a folder, a folder past the caps) is
+        left out with a warning.
+        """
+        folder = f"{skill_dir}/{REFERENCES_DIR}"
+        where = _origin(repo, folder, sha)
+        try:
+            entries = await self._reference_entries(repo, folder, sha, where)
+        except ContentsNotFound:
+            return {}
+        except (ConfigError, NotADirectoryError, OSError) as exc:
+            logger.warning("%s: %s left out: %s", origin, where, exc)
+            return {}
+        found: dict[str, bytes] = {}
+        total = 0
+        for rel, entry in entries:
+            try:
+                data = await self._reference_bytes(repo, f"{folder}/{rel}", entry, sha)
+            except (ValueError, ContentsNotFound, OSError) as exc:
+                logger.warning("%s: %s/%s skipped: %s", origin, where, rel, exc)
+                continue
+            total += len(data)
+            if total > MAX_REFERENCE_BYTES:
+                logger.warning(
+                    "%s: %s left out: more than %d bytes", origin, where, MAX_REFERENCE_BYTES
+                )
+                return {}
+            found[rel] = data
+        return found
+
+    async def _reference_entries(
+        self, repo: str, folder: str, sha: str, where: str
+    ) -> list[tuple[str, DirEntry]]:
+        found: list[tuple[str, DirEntry]] = []
+        pending = [folder]
+        while pending:
+            current = pending.pop()
+            for entry in await self._contents.list_dir(repo, current, sha):
+                rel = f"{current}/{entry.name}"[len(folder) + 1 :]
+                if not reference_path_ok(rel):
+                    raise ConfigError(where, f"holds a path Factorial refuses: {rel!r}.")
+                if entry.type == "dir":
+                    pending.append(f"{current}/{entry.name}")
+                else:
+                    found.append((rel, entry))
+                if len(found) > MAX_REFERENCE_FILES:
+                    raise ConfigError(where, f"holds more than {MAX_REFERENCE_FILES} files.")
+        return found
+
+    async def _reference_bytes(self, repo: str, path: str, entry: DirEntry, sha: str) -> bytes:
+        """One reference's bytes. A symlink is read as its target, which must be a file in the
+        repo: what the agent gets is a copy, so a link can never point it outside its folder."""
+        if entry.type == "file":
+            return await self._contents.read_bytes(repo, path, sha)
+        if entry.type != "symlink" or not entry.sha:
+            raise ValueError(f"a {entry.type} has no content to copy")
+        target = (await self._contents.read_blob(repo, entry.sha)).decode()
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+        if target.startswith("/") or resolved.startswith("../") or resolved == "..":
+            raise ValueError(f"links outside the repo, to {target!r}")
+        return await self._contents.read_bytes(repo, resolved, sha)
 
     # --- internals --------------------------------------------------------------------------
 
@@ -445,19 +567,13 @@ class RepoConfigSource:
         )
 
     def _mcp_paths(
-        self, manifest: AgentManifest, *, folder: str, root: str
+        self, refs: McpRefs, *, folder: str, root: str
     ) -> tuple[tuple[str, str, str], ...]:
-        """`(name, scope, path)` for every declared MCP server, local first. The manifest model
-        already refused a name declared in both scopes."""
+        """`(name, scope, path)` for every server a legacy pin declares, local first. The
+        manifest model already refused a name declared in both scopes."""
         return (
-            *(
-                (name, "local", f"{folder}/{MCP_DIR}/{name}{MCP_SUFFIX}")
-                for name in manifest.mcp.local
-            ),
-            *(
-                (name, "shared", f"{root}/{MCP_DIR}/{name}{MCP_SUFFIX}")
-                for name in manifest.mcp.shared
-            ),
+            *((name, "local", f"{folder}/{MCP_DIR}/{name}{MCP_SUFFIX}") for name in refs.local),
+            *((name, "shared", f"{root}/{MCP_DIR}/{name}{MCP_SUFFIX}") for name in refs.shared),
         )
 
     async def _read(self, repo: str, path: str, sha: str, *, origin: str, label: str) -> str:
@@ -469,6 +585,13 @@ class RepoConfigSource:
             raise ConfigError(
                 origin, f"{label} points at missing file {_origin(repo, path, sha)}"
             ) from exc
+
+
+def reference_path_ok(rel: str) -> bool:
+    """A path under `references/` that stays there: relative, no empty, `.` or `..` segment."""
+    if not rel or rel.startswith("/") or "\\" in rel:
+        return False
+    return all(part not in ("", ".", "..") for part in rel.split("/"))
 
 
 def _manifest_path(manifest_path: str) -> str:

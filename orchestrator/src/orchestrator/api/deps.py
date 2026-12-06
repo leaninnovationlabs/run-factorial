@@ -25,41 +25,46 @@ from githubkit.exception import RequestFailed
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_object_session
 
-from orchestrator.adapters.bindings import Bindings
-from orchestrator.adapters.registry import host_registries, resolve_bindings
+from orchestrator.adapters.bindings import ProjectBindings, TrackerPort
+from orchestrator.adapters.display import GITHUB_NOT_CONNECTED, GITLAB_NOT_CONFIGURED
+from orchestrator.adapters.registry import (
+    ForgeFactory,
+    TrackerFactory,
+    host_registries,
+    project_display,
+    project_forge,
+    resolve_project_bindings,
+    tracker_kind_for,
+    unbound_reason,
+)
 from orchestrator.api.runtimes_probe import TIMEOUT_SECONDS as PROBE_TIMEOUT_SECONDS
-from orchestrator.api.services.github_connection import github_repos
+from orchestrator.api.services.errors import Invalid
 from orchestrator.db.models import (
     Organization,
     Project,
     Runtime,
     StepRun,
     Ticket,
-    TicketSource,
-    TicketSourceKind,
 )
 from orchestrator.db.session import session_scope
-from orchestrator.factorial import CONFIG_BRANCH, CONFIG_DIRS, RepoConfigSource
+from orchestrator.factorial import CONFIG_BRANCH, DEFAULT_CONFIG_DIR, RepoConfigSource
 from orchestrator.factorial.runtimes import SLUG_RE
+from orchestrator.forge.host import tls_verify as forge_tls_verify
 from orchestrator.github import (
     ConfigBranchRules,
     GitHubClient,
-    GitHubStateSource,
     InstallationAccess,
     IssueState,
     RepoContents,
     StateSource,
     commit_config_files,
     config_branch_rules,
-    create_repo_label,
     repo_branch_protection,
-    repo_issue,
-    repo_labels,
     seed_config_branch,
 )
-from orchestrator.github.client import GITHUB_API_URL, ReadToken, split_repo
-from orchestrator.github.connection import GitHubConnection, project_bot_login
-from orchestrator.github.issues import GitHubIssueWriter, IssueWriter
+from orchestrator.github.app_owner import AppOwner, deployment_app_owner
+from orchestrator.github.client import ReadToken, split_repo
+from orchestrator.github.connection import GitHubConnection, github_repos, project_bot_login
 from orchestrator.github.pool import pool
 from orchestrator.github.read_token import read_token_for
 from orchestrator.gitlab.client import GitLabClient, tls_verify
@@ -77,11 +82,13 @@ from runtime.contract import AdapterUnavailable, RuntimeAdapter
 
 __all__ = [
     "GITHUB_NOT_CONNECTED",
+    "GITLAB_NOT_CONFIGURED",
     "AccessReader",
     "AccessReaderDep",
     "AccountSessions",
     "AccountSessionsDep",
     "ApiGitHub",
+    "AppOwnerDep",
     "ConfigBranchReader",
     "ConfigBranchReaderDep",
     "ConfigBranchSeeder",
@@ -92,6 +99,7 @@ __all__ = [
     "ConfigSourceOptionalDep",
     "GitHubFor",
     "GitHubForDep",
+    "GitHubProxyHttp",
     "GitHubProxyHttpDep",
     "GitLabProxyHttp",
     "GitLabProxyHttpDep",
@@ -122,24 +130,23 @@ __all__ = [
     "RuntimeAdapterDep",
     "SessionDep",
     "SettingsDep",
+    "TrackerDep",
     "WorkflowsReader",
     "WorkflowsReaderDep",
     "access_reader_dependency",
     "access_reader_for",
     "account_sessions_dependency",
+    "app_owner_dependency",
     "config_branch_reader_dependency",
     "config_branch_seeder_dependency",
     "config_commit_writer_dependency",
     "config_source_dependency",
     "config_source_optional_dependency",
     "get_db_session",
-    "github_config_commit_writer",
     "github_config_source",
     "github_for",
     "github_for_dependency",
-    "github_issue_writer",
     "github_proxy_http_dependency",
-    "github_repo_reader",
     "gitlab_proxy_http_dependency",
     "issue_reader_dependency",
     "label_reader_dependency",
@@ -154,28 +161,22 @@ __all__ = [
     "project_config_commit_writer",
     "project_github",
     "project_gitlab",
-    "project_issue_writer",
     "protection_reader_dependency",
     "read_bindings",
     "read_token_minter_dependency",
+    "read_tracker",
     "repo_reader_dependency",
+    "repo_reader_over",
     "run_observer_dependency",
     "runtime_adapter_dependency",
     "settings_dependency",
+    "tracker_dependency",
     "workflows_reader_dependency",
 ]
 
 log = logging.getLogger(__name__)
 
 PROXY_TIMEOUT_SECONDS: Final = 30.0
-
-#: What a route says when it needs the project's GitHub and the project has no connection.
-GITHUB_NOT_CONNECTED: Final = (
-    "This project has no GitHub connection. Connect it with an App or a token on Ticket source."
-)
-GITLAB_NOT_CONFIGURED: Final = (
-    "GitLab is not configured for this project. Set settings.gitlab.base_url and save GITLAB_TOKEN."
-)
 
 
 async def get_db_session() -> AsyncIterator[AsyncSession]:
@@ -314,48 +315,28 @@ async def github_config_source(project: Project) -> RepoConfigSource | None:
     return None if github is None else RepoConfigSource(github.contents)
 
 
-async def github_config_commit_writer(project: Project) -> ConfigCommitWriter | None:
-    github = await project_github(project)
-    return None if github is None else partial(commit_config_files, github.client)
+async def _forge_clients(
+    session: AsyncSession, project: Project | None, github_for: GitHubFor
+) -> tuple[GitLabClient | None, ApiGitHub | None]:
+    """`(gitlab, None)` on a GitLab project and `(None, github)` on a GitHub one, never the
+    other host's. Both are None when the project's forge is not configured."""
+    from orchestrator.gitlab.project_client import client_for_project
 
-
-async def github_issue_writer(project: Project) -> IssueWriter | None:
-    """`None` without a connection, and `create_ticket` then refuses."""
-    github = await project_github(project)
-    return None if github is None else GitHubIssueWriter(github.client)
-
-
-async def _gitlab_source(project: Project) -> bool:
-    kind = await _session_of(project).scalar(
-        select(TicketSource.kind).where(TicketSource.project_id == project.id)
-    )
-    return kind == TicketSourceKind.GITLAB
-
-
-async def project_issue_writer(project: Project) -> IssueWriter | None:
-    """The writer that opens an issue where this project's tickets live; None unconfigured. A
-    GitLab source never falls back to GitHub (tech-stack decision 64)."""
-    if not await _gitlab_source(project):
-        return await github_issue_writer(project)
-    from orchestrator.gitlab.issues import GitLabIssueWriter
-
-    client = await project_gitlab(project)
-    return None if client is None else GitLabIssueWriter(client)
+    if project is None:
+        return None, None
+    if await project_forge(session, project) == "gitlab":
+        return await client_for_project(session, project), None
+    return None, await github_for(project)
 
 
 async def project_config_commit_writer(project: Project) -> ConfigCommitWriter | None:
     """`config_commit_writer_dependency` in the session that loaded `project`."""
-    if not await _gitlab_source(project):
-        return await github_config_commit_writer(project)
     from orchestrator.gitlab.files_commit import commit_config_files as gitlab_commit
 
-    client = await project_gitlab(project)
-    return None if client is None else partial(gitlab_commit, client)
-
-
-async def github_repo_reader(project: Project) -> RepoReader | None:
-    github = await project_github(project)
-    return None if github is None else partial(GitHubStateSource, github.client)
+    gitlab, github = await _forge_clients(_session_of(project), project, project_github)
+    if gitlab is not None:
+        return partial(gitlab_commit, gitlab)
+    return None if github is None else partial(commit_config_files, github.client)
 
 
 #: `(client, one owner's repos) -> a read-only token over the ones its installation holds`
@@ -371,16 +352,26 @@ def read_token_minter_dependency() -> ReadTokenMinter:
 ReadTokenMinterDep = Annotated[ReadTokenMinter, Depends(read_token_minter_dependency)]
 
 
-async def github_proxy_http_dependency() -> AsyncIterator[httpx.AsyncClient]:
-    """The client the assistant's read proxy calls GitHub through, so a test answers with a
-    mock."""
-    async with httpx.AsyncClient(
-        base_url=GITHUB_API_URL, timeout=PROXY_TIMEOUT_SECONDS, follow_redirects=False
-    ) as client:
-        yield client
+#: `(a project's GitHub connection) -> the client the assistant's read proxy calls GitHub with`.
+GitHubProxyHttp = Callable[[GitHubConnection], httpx.AsyncClient]
 
 
-GitHubProxyHttpDep = Annotated[httpx.AsyncClient, Depends(github_proxy_http_dependency)]
+def github_proxy_http_dependency() -> GitHubProxyHttp:
+    """A factory rather than a client: the upstream is the connection's checked host, never
+    anything the request names."""
+
+    def open_client(connection: GitHubConnection) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=connection.host.api_url,
+            timeout=PROXY_TIMEOUT_SECONDS,
+            follow_redirects=False,
+            verify=forge_tls_verify(connection.host),
+        )
+
+    return open_client
+
+
+GitHubProxyHttpDep = Annotated[GitHubProxyHttp, Depends(github_proxy_http_dependency)]
 
 #: `(a project's GitLab settings) -> the client the assistant's GitLab read proxy calls it with`.
 GitLabProxyHttp = Callable[[GitLabSettings], httpx.AsyncClient]
@@ -403,38 +394,26 @@ def gitlab_proxy_http_dependency() -> GitLabProxyHttp:
 GitLabProxyHttpDep = Annotated[GitLabProxyHttp, Depends(gitlab_proxy_http_dependency)]
 
 
-async def _github_of(
-    session: AsyncSession, project_id: int, github_for: GitHubFor
-) -> ApiGitHub | None:
-    project = await session.get(Project, project_id)
-    return None if project is None else await github_for(project)
-
-
-async def _ticket_github(
-    session: AsyncSession, ticket_id: int, github_for: GitHubFor
-) -> ApiGitHub | None:
-    project = (
+async def _ticket_project(session: AsyncSession, ticket_id: int) -> Project | None:
+    return (
         await session.execute(
             select(Project)
             .join(Ticket, Ticket.project_id == Project.id)
             .where(Ticket.id == ticket_id)
         )
     ).scalar_one_or_none()
-    return None if project is None else await github_for(project)
 
 
-async def _ticket_source_kind(session: AsyncSession, project_id: int) -> str | None:
-    row = (
-        await session.execute(select(TicketSource).where(TicketSource.project_id == project_id))
-    ).scalar_one_or_none()
-    return None if row is None else str(row.kind)
+async def _not_configured(session: AsyncSession, project: Project | None) -> str:
+    """The 503's detail: which host this project's forge reads go to, and that it is unset."""
+    if project is None:
+        return GITHUB_NOT_CONNECTED
+    return (await project_display(session, project)).unconfigured
 
 
 async def _config_source_for_request(
     session: AsyncSession, project_id: int, github_for: GitHubFor
 ) -> RepoConfigSource | None:
-    """GitLab ticket sources read `.factorial/` with the project token, GitHub ones with the
-    project's connection."""
     from orchestrator.gitlab.project_client import config_source_for
 
     project = await session.get(Project, project_id)
@@ -456,12 +435,11 @@ async def config_source_dependency(
     Without credentials the source would raise from deep inside the forge client, indistinguishable
     from "that repo has no `.factorial/`". A 503 naming the missing configuration is the honest
     answer.
-    A GitLab ticket source does not require a GitHub connection.
+    A GitLab project does not require a GitHub connection.
     """
     source = await _config_source_for_request(session, project_id, github_for)
     if source is None:
-        kind = await _ticket_source_kind(session, project_id)
-        detail = GITLAB_NOT_CONFIGURED if kind == TicketSourceKind.GITLAB else GITHUB_NOT_CONNECTED
+        detail = await _not_configured(session, await session.get(Project, project_id))
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
     return source
 
@@ -486,44 +464,46 @@ ConfigSourceOptionalDep = Annotated[
     RepoConfigSource | None, Depends(config_source_optional_dependency)
 ]
 
-#: `repo -> label names defined on it`. A callable rather than a client so a stand-in needs no
-#: githubkit call chain.
-LabelReader = Callable[[str], Awaitable[frozenset[str]]]
-
-
-async def _gitlab_for_project(
-    session: AsyncSession, project_id: int
-) -> tuple[bool, GitLabClient | None]:
-    """`(is_gitlab, client)`. The client is None when GitLab is the ticket source but has no
-    URL or token. A GitHub source is `(False, None)` and the caller uses the project's GitHub."""
-    from orchestrator.gitlab.project_client import client_for_project
-
-    project = await session.get(Project, project_id)
-    if project is None:
-        return False, None
-    row = (
-        await session.execute(select(TicketSource).where(TicketSource.project_id == project.id))
-    ).scalar_one_or_none()
-    if row is None or row.kind != TicketSourceKind.GITLAB:
-        return False, None
-    client: GitLabClient | None = await client_for_project(session, project)
-    return True, client
-
-
-async def label_reader_dependency(
+async def tracker_dependency(
     project_id: Annotated[int, PathParam(ge=1)],
     session: SessionDep,
     github_for: GitHubForDep,
-) -> LabelReader | None:
-    """`None` when this project's forge is not configured — same fail-open contract as the
-    optional source. A GitLab ticket source reads labels with the project token."""
-    from orchestrator.gitlab.readiness import repo_labels as gitlab_labels
+) -> TrackerPort | None:
+    """The project's tracker; None when it is not installed or not connected. Resolved once per
+    request, so a route's label read and label write share it.
 
-    gitlab, client = await _gitlab_for_project(session, project_id)
-    if gitlab:
-        return partial(gitlab_labels, client) if client is not None else None
-    github = await _github_of(session, project_id, github_for)
-    return None if github is None else partial(repo_labels, github.client)
+    A connection that fails to resolve (a credential that will not decrypt, say) is None too:
+    the routes then answer as for a missing connection, never a 500. Only the exception's type
+    is logged, since a tracker's may quote its credential.
+    """
+    project = await session.get(Project, project_id)
+    if project is None:
+        return None
+    kind = await tracker_kind_for(session, project)
+    try:
+        return await read_tracker(session, project, kind, github_for)
+    except Exception as exc:
+        log.warning(
+            "the %s tracker of project %s did not resolve (%s)",
+            kind,
+            project.id,
+            type(exc).__name__,
+        )
+        return None
+
+
+TrackerDep = Annotated[TrackerPort | None, Depends(tracker_dependency)]
+
+#: `ref -> the label names the project's tracker defines there`. A callable rather than a port
+#: so a stand-in needs no host.
+LabelReader = Callable[[str], Awaitable[frozenset[str]]]
+
+
+async def label_reader_dependency(tracker: TrackerDep) -> LabelReader | None:
+    """`None` when this project's tracker is not connected — same fail-open contract as the
+    optional source. Labels are the tracker's, so a GitLab project reads them with its project
+    token and a tracker that is not the code host with its own connection."""
+    return None if tracker is None else tracker.labels
 
 
 LabelReaderDep = Annotated[LabelReader | None, Depends(label_reader_dependency)]
@@ -540,13 +520,14 @@ async def workflows_reader_dependency(
     github_for: GitHubForDep,
 ) -> WorkflowsReader | None:
     """`None` when this project's forge is not configured — same fail-open contract as the
-    optional source. A GitLab ticket source looks for the project's CI config file."""
+    optional source. A GitLab project looks for its CI config file."""
     from orchestrator.gitlab.readiness import repo_ci_files
 
-    gitlab, client = await _gitlab_for_project(session, project_id)
-    if gitlab:
-        return partial(repo_ci_files, client) if client is not None else None
-    github = await _github_of(session, project_id, github_for)
+    gitlab, github = await _forge_clients(
+        session, await session.get(Project, project_id), github_for
+    )
+    if gitlab is not None:
+        return partial(repo_ci_files, gitlab)
     if github is None:
         return None
     contents = github.contents
@@ -613,36 +594,27 @@ async def protection_reader_dependency(
     *permitted*: reading GitHub protection needs `administration: read`, which the installation
     may not hold, and that comes back as a 403 from the reader rather than a `None` here. Both
     degrade to "not checked" — the checklist must never report an unreadable branch as an
-    unprotected one. A GitLab ticket source reads protected branches with the project token."""
+    unprotected one. A GitLab project reads protected branches with the project token."""
     from orchestrator.gitlab.readiness import repo_branch_protection as gitlab_protection
 
-    gitlab, client = await _gitlab_for_project(session, project_id)
-    if gitlab:
-        return partial(gitlab_protection, client) if client is not None else None
-    github = await _github_of(session, project_id, github_for)
+    gitlab, github = await _forge_clients(
+        session, await session.get(Project, project_id), github_for
+    )
+    if gitlab is not None:
+        return partial(gitlab_protection, gitlab)
     return None if github is None else partial(repo_branch_protection, github.client)
 
 
 ProtectionReaderDep = Annotated[ProtectionReader | None, Depends(protection_reader_dependency)]
 
-#: `(repo, name, colour, description) -> None`. The one repo-side write the checklist offers.
+#: `(ref, name, colour, description) -> None`. The one tracker-side write the checklist offers.
 LabelWriter = Callable[[str, str, str, str], Awaitable[None]]
 
 
-async def label_writer_dependency(
-    project_id: Annotated[int, PathParam(ge=1)],
-    session: SessionDep,
-    github_for: GitHubForDep,
-) -> LabelWriter | None:
-    """`None` when this project's forge is not configured; the route then refuses rather than
-    pretending. A GitLab ticket source creates labels with the project token."""
-    from orchestrator.gitlab.readiness import create_repo_label as gitlab_create_label
-
-    gitlab, client = await _gitlab_for_project(session, project_id)
-    if gitlab:
-        return partial(gitlab_create_label, client) if client is not None else None
-    github = await _github_of(session, project_id, github_for)
-    return None if github is None else partial(create_repo_label, github.client)
+async def label_writer_dependency(tracker: TrackerDep) -> LabelWriter | None:
+    """`None` when this project's tracker is not connected; the route then refuses rather than
+    pretending."""
+    return None if tracker is None else tracker.create_label
 
 
 LabelWriterDep = Annotated[LabelWriter | None, Depends(label_writer_dependency)]
@@ -666,23 +638,16 @@ async def config_commit_writer_dependency(
 ) -> ConfigCommitWriter | None:
     """The forge that receives the dashboard's config commit.
 
-    A GitLab ticket source commits with the project token. `None` means that forge is not
+    A GitLab project commits with the project token. `None` means that forge is not
     configured; the route refuses rather than pretending the write happened.
     """
     from orchestrator.gitlab.files_commit import commit_config_files as gitlab_commit
-    from orchestrator.gitlab.project_client import client_for_project
 
-    project = await session.get(Project, project_id)
-    if project is not None:
-        row = (
-            await session.execute(select(TicketSource).where(TicketSource.project_id == project.id))
-        ).scalar_one_or_none()
-        if row is not None and row.kind == TicketSourceKind.GITLAB:
-            client = await client_for_project(session, project)
-            if client is None:
-                return None
-            return partial(gitlab_commit, client)
-    github = None if project is None else await github_for(project)
+    gitlab, github = await _forge_clients(
+        session, await session.get(Project, project_id), github_for
+    )
+    if gitlab is not None:
+        return partial(gitlab_commit, gitlab)
     return None if github is None else partial(commit_config_files, github.client)
 
 
@@ -690,9 +655,9 @@ ConfigCommitWriterDep = Annotated[
     ConfigCommitWriter | None, Depends(config_commit_writer_dependency)
 ]
 
-#: `(repo, record, empty) -> the sha of the orphan commit a new config branch points at`;
+#: `(repo, record) -> the sha of the commit a new, empty config branch points at`;
 #: `record` is awaited with that sha before the branch exists. Raises `ConfigBranchExists`.
-ConfigBranchSeeder = Callable[[str, Callable[[str], Awaitable[None]], bool], Awaitable[str]]
+ConfigBranchSeeder = Callable[[str, Callable[[str], Awaitable[None]]], Awaitable[str]]
 
 
 async def config_branch_seeder_dependency(
@@ -702,33 +667,22 @@ async def config_branch_seeder_dependency(
 ) -> ConfigBranchSeeder | None:
     """`None` when the forge this project writes config to is not configured."""
     from orchestrator.gitlab.files_commit import seed_config_branch as gitlab_seed
-    from orchestrator.gitlab.project_client import client_for_project
 
-    project = await session.get(Project, project_id)
-    if project is not None:
-        row = (
-            await session.execute(select(TicketSource).where(TicketSource.project_id == project.id))
-        ).scalar_one_or_none()
-        if row is not None and row.kind == TicketSourceKind.GITLAB:
-            client = await client_for_project(session, project)
-            if client is None:
-                return None
+    gitlab, github = await _forge_clients(
+        session, await session.get(Project, project_id), github_for
+    )
+    if gitlab is not None:
 
-            async def seed(repo: str, record: Callable[[str], Awaitable[None]], empty: bool) -> str:
-                return await gitlab_seed(
-                    client, repo, CONFIG_BRANCH, CONFIG_DIRS, record, empty=empty
-                )
+        async def seed(repo: str, record: Callable[[str], Awaitable[None]]) -> str:
+            return await gitlab_seed(gitlab, repo, CONFIG_BRANCH, DEFAULT_CONFIG_DIR, record)
 
-            return seed
-    github = None if project is None else await github_for(project)
+        return seed
     if github is None:
         return None
     client = github.client
 
-    async def seed(repo: str, record: Callable[[str], Awaitable[None]], empty: bool) -> str:
-        return await seed_config_branch(
-            client, repo, CONFIG_BRANCH, CONFIG_DIRS, record, empty=empty
-        )
+    async def seed(repo: str, record: Callable[[str], Awaitable[None]]) -> str:
+        return await seed_config_branch(client, repo, CONFIG_BRANCH, DEFAULT_CONFIG_DIR, record)
 
     return seed
 
@@ -748,23 +702,16 @@ async def config_branch_reader_dependency(
 ) -> ConfigBranchReader | None:
     """`None` when the forge this project reads config from is not configured."""
     from orchestrator.gitlab.files_commit import config_branch_rules as gitlab_rules
-    from orchestrator.gitlab.project_client import client_for_project
 
-    project = await session.get(Project, project_id)
-    if project is not None:
-        row = (
-            await session.execute(select(TicketSource).where(TicketSource.project_id == project.id))
-        ).scalar_one_or_none()
-        if row is not None and row.kind == TicketSourceKind.GITLAB:
-            client = await client_for_project(session, project)
-            if client is None:
-                return None
+    gitlab, github = await _forge_clients(
+        session, await session.get(Project, project_id), github_for
+    )
+    if gitlab is not None:
 
-            async def read(repo: str) -> ConfigBranchRules | None:
-                return await gitlab_rules(client, repo, CONFIG_BRANCH)
+        async def read(repo: str) -> ConfigBranchRules | None:
+            return await gitlab_rules(gitlab, repo, CONFIG_BRANCH)
 
-            return read
-    github = None if project is None else await github_for(project)
+        return read
     if github is None:
         return None
     client = github.client
@@ -782,10 +729,10 @@ ConfigBranchReaderDep = Annotated[
 @dataclass(frozen=True, slots=True)
 class AccessReader:
     """What the `app_access` row reads of one project's reach: an App's installation per repo,
-    or what GitHub answers the stored token for each repo. Two seams, one per mode, so token
+    or what GitHub answers the stored token for each repo. Two seams, so token
     mode never reaches an App-only endpoint."""
 
-    mode: Literal["app", "token"]
+    mode: Literal["app", "token", "factorial"]
     #: The project's own repo first, then its GitHub intake repo when that is another.
     repos: tuple[str, ...]
     #: App: the installation on the repo's owner, and whether the repo is inside it.
@@ -827,26 +774,48 @@ async def access_reader_dependency(
 
 AccessReaderDep = Annotated[AccessReader | None, Depends(access_reader_dependency)]
 
-#: `(repo, issue number) -> that issue as GitHub has it`. A callable rather than a client, for the
-#: same reason as `LabelReader`: a stand-in needs no githubkit call chain.
-IssueReader = Callable[[str, int], Awaitable[IssueState]]
+@dataclass(frozen=True, slots=True)
+class IssueReader:
+    """A ticket's tracker at the reference it keeps the ticket under: what the description route
+    reads the ticket from, refuses a key by, and links to. A stand-in tracker needs no host."""
+
+    tracker: TrackerPort
+    tracker_ref: str
+
+    async def __call__(self, key: str) -> IssueState | None:
+        return await self.tracker.ticket(self.tracker_ref, key)
 
 
 async def issue_reader_dependency(
     ticket_id: Annotated[int, PathParam()], session: SessionDep, github_for: GitHubForDep
 ) -> IssueReader | None:
-    """The GitHub issue reader for the ticket's project. The route resolves an explicit GitLab
-    source per project."""
-    github = await _ticket_github(session, ticket_id, github_for)
-    return None if github is None else partial(repo_issue, github.client)
+    """The ticket's reader through its project's bindings; None when its tracker or forge is
+    not connected."""
+    project = await _ticket_project(session, ticket_id)
+    bindings = None if project is None else await read_bindings(session, project, github_for)
+    if bindings is None:
+        return None
+    return IssueReader(bindings.tracker, bindings.tracker_ref)
 
 
 IssueReaderDep = Annotated[IssueReader | None, Depends(issue_reader_dependency)]
 
-#: `(repo, issue number) -> the observer one worker tick builds`: the issue, the repo's branches
-#: and its pull requests, each read once. The worker's own `state_source` shape, so a stand-in is
-#: a `SnapshotState`.
-RepoReader = Callable[[str, int], StateSource]
+#: `ticket key -> the observer one worker tick builds`: the ticket at its tracker's reference,
+#: the branches and pull requests at the project's repository, each read once. A stand-in is a
+#: `SnapshotState`.
+RepoReader = Callable[[str], StateSource]
+
+
+def _observe(bindings: ProjectBindings, key: str) -> StateSource:
+    """`bindings`' snapshot of `key`. A key its tracker never writes is the caller's 422; the
+    adapter would raise it as a `ValueError`, a 500."""
+    if bindings.tracker.keys.parse(key) != key:
+        raise Invalid(f"Ticket key {key!r} is not an issue number.")
+    return bindings.snapshot(key)
+
+
+def repo_reader_over(bindings: ProjectBindings) -> RepoReader:
+    return partial(_observe, bindings)
 
 
 async def repo_reader_dependency(
@@ -854,30 +823,46 @@ async def repo_reader_dependency(
 ) -> RepoReader:
     """Fail closed, as the issue read does: the restart preview's read is the request, and a
     preview with nothing to close or delete would read as a restart that loses nothing."""
-    github = await _ticket_github(session, ticket_id, github_for)
-    if github is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=GITHUB_NOT_CONNECTED
+    project = await _ticket_project(session, ticket_id)
+    bindings = None if project is None else await read_bindings(session, project, github_for)
+    if bindings is None:
+        detail = (
+            GITHUB_NOT_CONNECTED if project is None else await unbound_reason(session, project)
         )
-    return partial(GitHubStateSource, github.client)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+    return repo_reader_over(bindings)
 
 
 RepoReaderDep = Annotated[RepoReader, Depends(repo_reader_dependency)]
 
-async def read_bindings(
-    session: AsyncSession, project: Project, github_for: GitHubFor
-) -> Bindings | None:
-    """The project's tracker and forge over the API's GitHub reads, for reading only; None when
-    either is not connected."""
-
+def _registries(
+    github_for: GitHubFor,
+) -> tuple[dict[str, TrackerFactory], dict[str, ForgeFactory]]:
     async def github(_session: AsyncSession, found: Project) -> ProjectGitHub | None:
         api = await github_for(found)
         if api is None:
             return None
         return ProjectGitHub.over(api.client, api.contents, bot_login=api.bot_login)
 
-    trackers, forges = host_registries(github)
-    return await resolve_bindings(session, project, trackers=trackers, forges=forges)
+    return host_registries(github)
+
+
+async def read_bindings(
+    session: AsyncSession, project: Project, github_for: GitHubFor
+) -> ProjectBindings | None:
+    """The project's tracker and forge over the API's GitHub reads, for reading only; None when
+    either is not connected."""
+    trackers, forges = _registries(github_for)
+    return await resolve_project_bindings(session, project, trackers=trackers, forges=forges)
+
+
+async def read_tracker(
+    session: AsyncSession, project: Project, kind: str, github_for: GitHubFor
+) -> TrackerPort | None:
+    """The project's `kind` tracker alone, for a read that needs no code host; None when it is
+    not installed or not connected."""
+    factory = _registries(github_for)[0].get(kind)
+    return None if factory is None else await factory(session, project)
 
 
 #: `() -> what a worker tick observes of a run's ticket`, through its project's own tracker and
@@ -904,7 +889,7 @@ def run_observer_dependency(
         bindings = await read_bindings(session, project, github_for)
         if bindings is None:
             return None
-        return bindings.snapshot(project.github_repo, ticket.external_key)
+        return bindings.snapshot(ticket.external_key)
 
     return observe
 
@@ -982,6 +967,14 @@ ProbeHttpDep = Annotated[httpx.AsyncClient, Depends(probe_http_dependency)]
 #: `(connection) -> a client for it`: the seam saving a GitHub connection looks the App up
 #: through, so a test answers with a client that reaches no GitHub.
 ConnectionClientFactory = Callable[[GitHubConnection], GitHubClient]
+
+
+def app_owner_dependency(settings: SettingsDep) -> AppOwner | None:
+    """None when the deployment has no GitHub App."""
+    return deployment_app_owner(settings.github_app)
+
+
+AppOwnerDep = Annotated[AppOwner | None, Depends(app_owner_dependency)]
 
 
 def connection_client_dependency() -> ConnectionClientFactory:

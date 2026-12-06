@@ -1,7 +1,8 @@
 import { useId, useState } from "react";
+import { createPortal } from "react-dom";
 import { useCan } from "../../api/organizationQueries";
-import { useDefaultBranchConfig, useProcessTemplates, useRuntimes } from "../../api/queries";
-import type { AgentDetail, ProjectDetail, Runtime } from "../../api/types";
+import { useProcessTemplates, useRuntimes } from "../../api/queries";
+import type { AgentDetail, ProjectDetail } from "../../api/types";
 import { plural } from "../../format";
 import { listSetting, RUNTIME_ALLOWLIST } from "../configuration/PermitsBody";
 import { isProcessConfigLike } from "../flow";
@@ -21,7 +22,9 @@ import {
 import type { AgentsSource } from "./AgentCards";
 import { laneCounts } from "./agentSteps";
 import { LaneView } from "./LaneView";
-import { laneNameFor } from "./laneName";
+import { laneNameFor, withLaneName } from "./laneName";
+import { withRuntimeLine } from "./runtimeLine";
+import { runtimeOptions } from "./runtimeOptions";
 import { permitsToAdd } from "./runtimePermit";
 
 export const GALLERY_SLOTS = 4;
@@ -29,19 +32,24 @@ export const GALLERY_SLOTS = 4;
 export type GalleryMode = "branch-missing" | "new-lane";
 
 /** What an import brings in: one template's lanes, each under the name it takes by default and
- *  on the runtime picked for them, with the permits that runtime still needs; or the default
- *  branch's folder as it is. */
-export type GalleryChoice =
-  | {
-      kind: "template";
-      title: string;
-      lanes: { name: string; yaml: string }[];
-      runtime: string;
-      permit: string[];
-    }
-  | { kind: "default-branch" };
+ *  set to the runtime picked for them, with the permits that runtime still needs. */
+export type GalleryChoice = {
+  kind: "template";
+  title: string;
+  lanes: { name: string; content: string }[];
+  permit: string[];
+};
 
 type RuntimePick = { slug: string; permit: string[] };
+
+/** The words a host page puts on the gallery when the import is part of a larger action, as
+ *  Initialize project's is: its heading, the line under it, and its two buttons. */
+export type GalleryCopy = {
+  title: string;
+  intro: string;
+  action: string;
+  cancel: string;
+};
 
 type CardLane = { key: string; content: Record<string, unknown>; agents: AgentDetail[] };
 
@@ -51,14 +59,9 @@ type Card = {
   title: string;
   description: string;
   lanes: CardLane[];
-  /** Why the default branch's folder does not parse; the copy is still allowed. */
-  error?: string | null;
-  /** Null while the choice still lacks the runtime it needs. */
+  /** Null while the choice still lacks the runtime it needs: a template leaves its `runtime:`
+   *  line commented out, and the server refuses a lane that names none. */
   choice: (taken: readonly string[], runtime: RuntimePick | null) => GalleryChoice | null;
-  importLabel: string;
-  /** A template leaves its `runtime:` line commented out, and the server refuses a lane that
-   *  names none; the default branch's files carry their own. */
-  needsRuntime: boolean;
 };
 
 const ready = (list: AgentsSource["list"]): AgentsSource => ({ list, pending: false, error: null });
@@ -71,7 +74,6 @@ function counts(content: Record<string, unknown>): string {
 
 /** A card's one-line size: a lone lane's steps, agents and gates, or how many lanes it holds. */
 function size(card: Card): string {
-  if (card.error) return card.error;
   const [only] = card.lanes;
   return card.lanes.length === 1 && only
     ? counts(only.content)
@@ -86,10 +88,6 @@ function presetRuntime(slugs: readonly string[], permitted: readonly string[]): 
   return only ?? null;
 }
 
-function runtimeLabel(runtime: Runtime): string {
-  return runtime.name === runtime.slug ? runtime.slug : `${runtime.name} · ${runtime.slug}`;
-}
-
 /** Each lane's name, in order: its own key, or the next free one — counting the lanes the
  *  project has and the names earlier lanes of the same import took. */
 export function defaultLaneNames(keys: readonly string[], taken: readonly string[]): string[] {
@@ -102,8 +100,7 @@ export function defaultLaneNames(keys: readonly string[], taken: readonly string
 }
 
 /**
- * Where processes come from: one template — a folder of lanes, imported together — or the
- * default branch's folder as it is. Four slots always, so the row reads as a shelf with room on
+ * Where processes come from: one template, a folder of lanes imported together. Four slots always, so the row reads as a shelf with room on
  * it; a vacant slot is decoration, never a control. Nothing is written here — `onImport` hands
  * the choice to the section, which commits it.
  */
@@ -114,6 +111,10 @@ export function ConfigGallery({
   error,
   onImport,
   onCancel,
+  copy,
+  initialPick = null,
+  actionsSlot,
+  setup = false,
 }: {
   project: ProjectDetail;
   mode: GalleryMode;
@@ -121,30 +122,29 @@ export function ConfigGallery({
   error: unknown;
   onImport: (choice: GalleryChoice) => void;
   onCancel?: () => void;
+  copy?: GalleryCopy;
+  /** A card picked from the start, by id (`template:<key>`). */
+  initialPick?: string | null;
+  /** Where the cancel and import buttons go when the host page draws them in its header, as the
+   *  Process page's own actions do; the runtime stays beside the heading, with the templates it
+   *  applies to. Undefined keeps the buttons there too; null while the host's element is not
+   *  mounted yet draws them nowhere. */
+  actionsSlot?: HTMLElement | null;
+  /** The host applies the whole choice, as Initialize project does, and says for itself that the
+   *  runtime is permitted, so the gallery's own note about it is left out. */
+  setup?: boolean;
 }) {
   const templates = useProcessTemplates();
-  const fromBranch = useDefaultBranchConfig(project.id, mode === "branch-missing");
   const taken = project.processes.map((lane) => lane.process_key);
-  // Its slot is held while it loads: a template picked first seeds an empty branch, and the copy
-  // is never offered again.
-  const reading = mode === "branch-missing" && fromBranch.isLoading;
 
-  const branchConfig = mode === "branch-missing" ? fromBranch.data : undefined;
+  // The runtimes route needs `runtimes:manage`. A reader without it is offered the runtimes the
+  // project already permits, which are the only ones such a reader could name in any case.
+  const canRuntimes = useCan("runtimes:manage");
+  const runtimes = useRuntimes({ enabled: canRuntimes });
+  const permitted = listSetting(project.settings, RUNTIME_ALLOWLIST);
+  const registered = canRuntimes ? (runtimes.data ?? []) : [];
+
   const cards: Card[] = [
-    ...(branchConfig
-      ? [
-          {
-            id: "default-branch",
-            title: `From ${branchConfig.branch}`,
-            description: `Copies the ${branchConfig.config_dir}/ folder from ${branchConfig.branch}, unchanged.`,
-            lanes: branchConfig.lanes,
-            error: branchConfig.error,
-            choice: () => ({ kind: "default-branch" as const }),
-            importLabel: `Import ${branchConfig.branch}'s config`,
-            needsRuntime: false,
-          },
-        ]
-      : []),
     ...(templates.data?.templates ?? []).map((template) => ({
       id: `template:${template.key}`,
       title: template.title,
@@ -159,31 +159,23 @@ export function ConfigGallery({
         return {
           kind: "template",
           title: template.title,
-          lanes: template.lanes.map((lane, index) => ({
-            name: laneNames[index] ?? lane.key,
-            yaml: lane.yaml,
-          })),
-          runtime: runtime.slug,
+          lanes: template.lanes.map((lane, index) => {
+            const name = laneNames[index] ?? lane.key;
+            return { name, content: withRuntimeLine(withLaneName(lane.yaml, name), runtime.slug) };
+          }),
           permit: runtime.permit,
         };
       },
-      importLabel: "Import process template",
-      needsRuntime: true,
     })),
   ];
-  const [pickedId, setPickedId] = useState<string | null>(null);
+  const [chosenId, setPickedId] = useState<string | null>(null);
+  const pickedId = chosenId ?? initialPick;
   const [laneKey, setLaneKey] = useState<string | null>(null);
   const [selectedNode, selectNode] = useState<string | null>(null);
   const picked = cards.find((card) => card.id === pickedId) ?? null;
 
-  // The runtimes route needs `runtimes:manage`. A reader without it is offered the runtimes the
-  // project already permits, which are the only ones such a reader could name in any case.
-  const canRuntimes = useCan("runtimes:manage");
-  const runtimes = useRuntimes({ enabled: canRuntimes });
-  const permitted = listSetting(project.settings, RUNTIME_ALLOWLIST);
-  const registered = canRuntimes ? (runtimes.data ?? []) : [];
   const offered = canRuntimes
-    ? registered.map((rt) => ({ value: rt.slug, label: runtimeLabel(rt) }))
+    ? runtimeOptions(registered)
     : permitted.map((slug) => ({ value: slug, label: slug }));
   const slugs = offered.map((option) => option.value);
   const runtimesFailed = canRuntimes && !runtimes.data ? runtimes.error : null;
@@ -196,7 +188,7 @@ export function ConfigGallery({
       : slugs.includes(chosenRuntime)
         ? chosenRuntime
         : null;
-  const askRuntime = picked?.needsRuntime === true;
+  const askRuntime = picked !== null;
   const runtimeReason =
     !askRuntime || runtimesFailed
       ? undefined
@@ -217,56 +209,76 @@ export function ConfigGallery({
     selectNode(null);
   }
 
+  const cancel = onCancel && <Button onClick={onCancel}>{copy?.cancel ?? "Cancel"}</Button>;
+  const runtimePick = (
+    <>
+      {askRuntime && offered.length > 0 && (
+        <Select
+          aria-label="Runtime"
+          width="medium"
+          value={runtime ?? ""}
+          disabled={busy}
+          onChange={(event) => chooseRuntime(event.target.value || null)}
+          options={[{ value: "", label: "Pick a runtime", isDisabled: true }, ...offered]}
+        />
+      )}
+      {askRuntime && canRuntimes && runtimes.data?.length === 0 && (
+        <LinkButton to="/runtimes/new">Create a runtime</LinkButton>
+      )}
+    </>
+  );
+  const importButton = (
+    <Button
+      appearance="primary"
+      isLoading={busy}
+      isDisabled={picked === null}
+      disabledReason={runtimeReason}
+      aria-disabled={askRuntime && runtimesFailed ? true : undefined}
+      aria-describedby={askRuntime && runtimesFailed ? failedId : undefined}
+      onClick={() => {
+        const choice = picked?.choice(
+          taken,
+          runtime === null ? null : { slug: runtime, permit: toPermit },
+        );
+        if (choice) onImport(choice);
+      }}
+    >
+      {copy?.action ??
+        (toPermit.length > 0
+          ? `Permit ${toPermit.join(", ")} and import`
+          : "Import process template")}
+    </Button>
+  );
+
   return (
     <div>
+      {actionsSlot &&
+        createPortal(
+          <>
+            {cancel}
+            {importButton}
+          </>,
+          actionsSlot,
+        )}
       {/* The import is the page's one action, so it sits with the heading rather than under a
           preview that can run a screen long. */}
       <div className="flex flex-wrap items-start justify-between gap-4 p-4 pb-0">
         <div className="min-w-0 flex-1 space-y-1">
-          <h3 className="text-heading-sm text-default">Import process config</h3>
+          <h3 className="text-heading-sm text-default">{copy?.title ?? "Import process config"}</h3>
           <p className="text-body text-subtle">
-            {mode === "branch-missing"
-              ? "This repository has no factorial branch yet. Pick a template to start from. Nothing is written until you import it."
-              : "Pick a template to add its processes. Nothing is written until you import it."}
+            {copy?.intro ??
+              (mode === "branch-missing"
+                ? "This repository has no factorial branch yet. Pick a template to start from. Nothing is written until you import it."
+                : "Pick a template to add its processes. Nothing is written until you import it.")}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {onCancel && <Button onClick={onCancel}>Cancel</Button>}
-          {askRuntime && offered.length > 0 && (
-            <Select
-              aria-label="Runtime"
-              width="medium"
-              value={runtime ?? ""}
-              disabled={busy}
-              onChange={(event) => chooseRuntime(event.target.value || null)}
-              options={[{ value: "", label: "Pick a runtime", isDisabled: true }, ...offered]}
-            />
-          )}
-          {askRuntime && canRuntimes && runtimes.data?.length === 0 && (
-            <LinkButton to="/runtimes/new">Create a runtime</LinkButton>
-          )}
-          <Button
-            appearance="primary"
-            isLoading={busy}
-            isDisabled={picked === null}
-            disabledReason={runtimeReason}
-            aria-disabled={askRuntime && runtimesFailed ? true : undefined}
-            aria-describedby={askRuntime && runtimesFailed ? failedId : undefined}
-            onClick={() => {
-              const choice = picked?.choice(
-                taken,
-                runtime === null ? null : { slug: runtime, permit: toPermit },
-              );
-              if (choice) onImport(choice);
-            }}
-          >
-            {toPermit.length > 0
-              ? `Permit ${toPermit.join(", ")} and import`
-              : (picked?.importLabel ?? "Import process template")}
-          </Button>
+          {actionsSlot === undefined && cancel}
+          {runtimePick}
+          {actionsSlot === undefined && importButton}
         </div>
       </div>
-      {toPermit.length > 0 && (
+      {toPermit.length > 0 && !setup && (
         <p className="px-4 pt-2 text-body-sm text-subtle">
           The import also permits {toPermit.join(", ")} for this project.
         </p>
@@ -310,33 +322,19 @@ export function ConfigGallery({
               </Pressable>
             </li>
           ))}
-          {reading && (
-            <li aria-busy="true">
-              <div className="flex h-full min-h-24 items-center justify-center rounded-md border border-default p-3 text-body-sm text-subtle">
-                Loading the default branch's config…
+          {Array.from({ length: Math.max(0, GALLERY_SLOTS - cards.length) }, (_, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: vacant slots are interchangeable
+            <li key={`vacant-${index}`} aria-hidden="true">
+              <div
+                data-gallery-vacant
+                aria-hidden="true"
+                className="flex h-full min-h-24 items-center justify-center rounded-md border border-dashed border-default bg-surface-sunken text-body-sm text-disabled"
+              >
+                Empty slot
               </div>
             </li>
-          )}
-          {Array.from(
-            { length: Math.max(0, GALLERY_SLOTS - cards.length - (reading ? 1 : 0)) },
-            (_, index) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: vacant slots are interchangeable
-              <li key={`vacant-${index}`} aria-hidden="true">
-                <div
-                  data-gallery-vacant
-                  aria-hidden="true"
-                  className="flex h-full min-h-24 items-center justify-center rounded-md border border-dashed border-default bg-surface-sunken text-body-sm text-disabled"
-                >
-                  Empty slot
-                </div>
-              </li>
-            ),
-          )}
+          ))}
         </ul>
-      )}
-
-      {mode === "branch-missing" && fromBranch.error && (
-        <ErrorMessage error={fromBranch.error} className="mx-4 mb-4" />
       )}
 
       {picked === null ? (

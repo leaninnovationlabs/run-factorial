@@ -18,17 +18,14 @@ skills:
     - project-constitution
     - spec-page # the summary page, when the step's preview declares one
 
-# MCP servers this agent may call, by name: `.factorial/mcp/<name>.yaml` for shared, this agent's
-# `mcp/<name>.yaml` for local. Naming one here selects it; the project's operator allowlist is what
-# permits it to run. Secrets the server needs are declared in the server file, not
-# here. The orchestrator resolves both lists at spawn.
+# MCP servers this agent may call, by name from `mcpServers` in `.factorial/.mcp.json`. Naming one
+# here selects it; the project's operator allowlist is what permits it to run. Secrets the server
+# needs are declared in its entry, not here. The orchestrator resolves the list at spawn.
 #
 # An example, and off: a server needs a real endpoint, its secret stored, and an allowlist entry.
-# To use `.factorial/mcp/product-docs.yaml.example`, rename it to `product-docs.yaml` and point it
-# at a real server, permit it in the project's MCP allowlist, then uncomment these lines.
-# mcp:
-#   shared:
-#     - product-docs
+# To use `.factorial/.mcp.json.example`, move its `product-docs` entry into `.factorial/.mcp.json`
+# and point it at a real server, permit it in the project's MCP allowlist, then uncomment this line.
+# mcp: [product-docs]
 
 # Concrete model id, never a size alias: an alias resolves to a name the API rejects,
 # and the agent fails on its first turn. A Codex runtime needs a Codex model id.

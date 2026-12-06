@@ -1,16 +1,20 @@
 """The delivery probes both host CLI adapters share, called directly: `discover_artifacts` asks
-a fake `git` and `gh`, and `expectation_verdict` judges what came back. No run is spawned.
+a fake `git`, `gh` and ticket command, and `expectation_verdict` judges what came back. No run
+is spawned.
 """
 
 from __future__ import annotations
 
 import fnmatch
 import json
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
+
+import pytest
 
 from runtime.adapters._cli.probes import (
     ENV_BOT_LOGIN,
@@ -122,9 +126,10 @@ async def probed(
     reason: str | None = None,
     bot_login: str = BOT_LOGIN,
     env: Mapping[str, str] | None = None,
+    ticket: str = "GH-12",
 ) -> tuple[RunStatus, str | None, tuple[Artifact, ...]]:
     """The verdict on a run the CLI ended with `outcome`, and the artifacts it was judged on."""
-    state: ProbedRun = _Probed(expected=expected, bot_login=bot_login)
+    state: ProbedRun = _Probed(expected=expected, ticket=ticket, bot_login=bot_login)
     artifacts = await discover_artifacts(cli, state, env or {}, git_at=())
     verdict, why = expectation_verdict(state, outcome, reason, artifacts)
     return verdict, why, artifacts
@@ -388,3 +393,53 @@ async def test_a_comment_only_expectation_makes_zero_branch_or_pr_calls() -> Non
     assert status is RunStatus.SUCCEEDED
     assert not any("ls-remote" in cmd for cmd in cli.commands)
     assert not any(cmd[0] == "gh" and "list" in cmd for cmd in cli.commands)
+
+
+# ------------------------------------------------------ COMMENT on a ticket the code host lacks
+
+#: What the probe of a run whose ticket is outside its code-host token's repository holds.
+OFF_HOST_ENV: Final = {"FACTORIAL_TICKET_PATH": "none", "FACTORIAL_TICKET_KEY": "REF-12"}
+
+
+@pytest.mark.parametrize("path", ["none", " none\n", "gateway"])
+async def test_off_the_code_host_an_issue_comment_never_delivers(path: str) -> None:
+    """The code repository's issue of the same number is another issue, so a marker the run
+    posted there is not delivery, and nothing else reaches the ticket. `gateway` is the path of a
+    run spawned before the run gateway was removed."""
+    cli = ProbeCli(comments=[_comment("## Evidence Pack")])
+    env = {**OFF_HOST_ENV, "FACTORIAL_TICKET_PATH": path}
+
+    status, _, artifacts = await probed(cli, EVIDENCE, env=env, ticket="REF-12")
+
+    assert status is RunStatus.FAILED
+    assert artifacts == ()
+    assert not any(command[:2] == ("gh", "api") for command in cli.commands)
+    assert not any(command[0] == sys.executable for command in cli.commands)
+
+
+async def test_the_forge_path_keeps_the_rest_comments_probe() -> None:
+    cli = ProbeCli(comments=[_comment("## Evidence Pack")])
+
+    status, _, _ = await probed(cli, EVIDENCE, env={"FACTORIAL_TICKET_PATH": "forge"})
+
+    assert status is RunStatus.SUCCEEDED
+    assert not any(command[0] == sys.executable for command in cli.commands)
+
+
+async def test_a_pull_request_comment_off_the_code_host_is_still_read_from_it() -> None:
+    """A pull request is on the code host whoever holds the ticket."""
+    cli = ProbeCli(
+        pulls=[{"number": 7, "url": "u/7", "headRefName": "spec/12-widget-endpoint"}],
+        comments=[_comment("## Evidence Pack")],
+    )
+    on_the_pr = _expect(
+        ArtifactKind.COMMENT, marker="## Evidence Pack", where="pr", head_glob="spec/12-*"
+    )
+
+    status, _, artifacts = await probed(cli, (on_the_pr,), env=OFF_HOST_ENV, ticket="REF-12")
+
+    assert status is RunStatus.SUCCEEDED
+    assert [artifact.locator for artifact in artifacts] == [
+        {"marker": "## Evidence Pack", "where": "pr", "pr": "7"}
+    ]
+    assert any(command[:2] == ("gh", "api") for command in cli.commands)

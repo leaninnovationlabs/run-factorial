@@ -25,7 +25,7 @@ from typing import Final, Literal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.config import AgentStep, CheckStep
+from orchestrator.config import AgentStep, CheckStep, GateStep
 from orchestrator.db.models import Event, StepKind, StepRun, StepRunStatus
 from orchestrator.events import EventType
 from orchestrator.events.types import REQUESTED_VIA_WORDS, requested_via
@@ -41,8 +41,8 @@ from orchestrator.worker.acceptance import (
 from orchestrator.worker.agent_steps import _emit_completed, _record_result
 from orchestrator.worker.check_steps import check_accepted
 from orchestrator.worker.exits import pending_request, request_run
-from orchestrator.worker.inputs import release_run_credential
 from orchestrator.worker.interrupts import park_interrupted, pending_resume_request
+from orchestrator.worker.run_credentials import release_run_credentials
 from orchestrator.worker.runtime_adapters import RuntimeRefused
 from orchestrator.worker.tick_context import (
     _EvaluationUnavailable,
@@ -165,6 +165,7 @@ _FORCEABLE: Final[Mapping[str, frozenset[StepRunStatus]]] = {
             StepRunStatus.RUNNING,
         }
     ),
+    StepKind.HUMAN_GATE: frozenset({StepRunStatus.WAITING}),
 }
 
 
@@ -242,12 +243,12 @@ async def answer_completion(tick: _Tick, request: Event) -> bool:
         )
         return False
     step = tick.config.find_step(run.step_name)
-    if not isinstance(step, AgentStep | CheckStep):
+    if not isinstance(step, AgentStep | CheckStep | GateStep):
         await refuse_completion(
             tick,
             request,
             CompletionRefusal.NOT_FORCEABLE,
-            "only agent and check steps can be forced",
+            "only agent, check and gate steps can be forced",
         )
         return False
     if (
@@ -273,6 +274,8 @@ async def answer_completion(tick: _Tick, request: Event) -> bool:
         )
         return False
 
+    if isinstance(step, GateStep):
+        return await _force_gate(tick, step, run, request)
     if isinstance(step, AgentStep):
         verdict = await acceptance_verdict(tick, step, run, every_leaf=True)
     else:
@@ -314,6 +317,37 @@ async def answer_completion(tick: _Tick, request: Event) -> bool:
         verdict.failures,
     )
     return False
+
+
+async def _force_gate(tick: _Tick, step: GateStep, run: StepRun, request: Event) -> bool:
+    """Force a waiting gate on the first request: it has no postconditions to read first."""
+    from orchestrator.worker.gates import force_gate
+
+    by = request.details.get("requested_by")
+    if not isinstance(by, str):
+        await refuse_completion(
+            tick, request, CompletionRefusal.STALE, "the request names nobody who asked"
+        )
+        return False
+    await tick.emit(
+        EventType.STEP_FORCED,
+        run=run,
+        step=step.name,
+        attempt=run.attempt,
+        request_id=request.id,
+        requested_by=by,
+        requested_via=request.details.get("requested_via"),
+        from_status=run.status,
+        failures=[],
+    )
+    tick.deps.unreadable_requests.pop(request.id, None)
+    pull_request = await force_gate(tick, step, run, by)
+    said = f"`{step.name}` (attempt {run.attempt}) was forced complete by {by} from the dashboard."
+    if pull_request is not None:
+        merged = "was already merged" if pull_request.merged else "was not merged"
+        said += f" Its pull request {pull_request.url} {merged}."
+    tick.plan.comments.append(said)
+    return True
 
 
 async def _mid_turn(tick: _Tick, run: StepRun) -> tuple[CompletionRefusal, str] | None:
@@ -427,7 +461,7 @@ async def _end_session(
         )
         return "refused"
     if from_status == StepRunStatus.IDLE:
-        await release_run_credential(tick, run.id)
+        await release_run_credentials(tick, run.id)
     try:
         result = await adapter.result(run.runtime_run_id)
     except (AgentRuntimeError, RuntimeRefused) as exc:

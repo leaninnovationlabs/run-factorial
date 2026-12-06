@@ -1,8 +1,9 @@
 import { Link } from "react-router-dom";
-import type { TicketListItem } from "../../api/types";
+import type { TicketListItem, TrackerDisplay } from "../../api/types";
 import type { ForgeHost } from "../../forge";
 import { figureSizers, formatCost, formatTokens, NO_VALUE } from "../../format";
 import { CONDITION_LABELS, conditionOf, LABEL_VARIANTS } from "../../status";
+import { ticketLabel } from "../../ticketKey";
 import {
   Button,
   Code,
@@ -30,6 +31,11 @@ import { IssueActions } from "./IssueActions";
  * all (decision 31) — a quarantined ticket keeps whatever status it had — so a filter here could
  * not select on it without lying about what it selects. The row's lozenge still says so.
  *
+ * Admitted and Retrying are the factory board's lanes, not statuses: both are `running` tickets,
+ * which the board tells apart by their runs. A lane on a project's card opens this filter
+ * (`lane.ts`), and those two lanes have no status to open, so each is an option here, narrowed
+ * from Running. The options run in the board's lane order.
+ *
  * `admission` is the exception the rule allows: its rows are not tickets at all but the open
  * issues that are not tickets YET, which is why it sits in a group of its own at the end rather
  * than among the statuses. The table swaps its columns for it — see `AdmissionTable`.
@@ -39,9 +45,11 @@ import { IssueActions } from "./IssueActions";
  */
 const FILTERS: { label: string; status?: TicketFilter }[] = [
   { label: "All" },
+  { label: CONDITION_LABELS.admitted, status: "admitted" },
   { label: CONDITION_LABELS.running, status: "running" },
   { label: CONDITION_LABELS.waiting_gate, status: "waiting_gate" },
   { label: LABEL_VARIANTS.statusFilter.blocked, status: "blocked" },
+  { label: CONDITION_LABELS.retrying, status: "retrying" },
   { label: CONDITION_LABELS.done, status: "done" },
   { label: CONDITION_LABELS.exited, status: "exited" },
   { label: "Admission", status: ADMISSION },
@@ -102,43 +110,97 @@ const COMPARE: Record<TicketSort, (a: TicketListItem, b: TicketListItem) => numb
 
 export const TICKETS_PER_PAGE = 25;
 
-export function TicketTable({
-  tickets,
-  repo,
-  forge,
-  isLoading,
-  isFiltered = false,
-  onClearFilter,
-  sort = null,
-  order = "desc",
-  onSort,
-  page = 1,
-  onSetPage,
-}: {
+/** What the table and the cards (`TicketCards`) are both drawn from. */
+export type TicketViewProps = {
   tickets: TicketListItem[] | undefined;
-  repo: string;
-  forge?: ForgeHost;
+  tracker: TrackerDisplay | null;
+  forge: ForgeHost;
   isLoading: boolean;
   isFiltered?: boolean;
   onClearFilter?: () => void;
+  /** The filter is Admitted or Retrying, so a running ticket's status is worded as the board
+   *  words it: see `ticketCondition`. */
+  splitsRunning?: boolean;
+  /** Narrows the tickets once the sort has ranked them all, so a ticket that a wider view brings
+   *  back has its place in the sort. */
+  only?: (ticket: TicketListItem) => boolean;
   /** Null keeps the API's own order — newest first, stable under polling. */
   sort?: TicketSort | null;
   order?: SortOrder;
   onSort?: (sort: TicketSort, order: SortOrder) => void;
   page?: number;
   onSetPage?: (page: number) => void;
-}) {
+};
+
+/** The tickets in the order the sort ranks them, narrowed by `only` after. */
+export function useTicketRows(
+  tickets: TicketListItem[] | undefined,
+  only: ((ticket: TicketListItem) => boolean) | undefined,
+  sort: TicketSort | null,
+  order: SortOrder,
+): TicketListItem[] | undefined {
   const compare = sort
     ? order === "asc"
       ? COMPARE[sort]
       : (a: TicketListItem, b: TicketListItem) => COMPARE[sort](b, a)
     : null;
-  const rows = useStableOrder(tickets, (ticket) => ticket.id, compare, `${sort}-${order}`);
+  const ranked = useStableOrder(tickets, (ticket) => ticket.id, compare, `${sort}-${order}`);
+  return only ? ranked?.filter(only) : ranked;
+}
+
+/**
+ * No run counts under the status filter, on purpose: `admitted` and `retrying` are the board's
+ * lanes, and a ticket reading "Admitted" under a filter reading "Running" would be the very
+ * mismatch the filter was relabelled to avoid. Under Admitted or Retrying it is the other way
+ * round — a ticket reading "Running" under "Admitted" — so there they are passed.
+ */
+export function ticketCondition(ticket: TicketListItem, splitsRunning: boolean) {
+  return conditionOf({
+    status: ticket.status,
+    latestRunStatus: ticket.latest_run_status,
+    parkReason: ticket.park_reason,
+    quarantined: ticket.quarantined_at !== null,
+    ...(splitsRunning && { runs: ticket.attempts, attempt: ticket.attempt }),
+  });
+}
+
+export const NO_TICKETS = (
+  <EmptyState
+    header="No tickets yet"
+    description="Issues appear here once the project is active and an issue meets the process's entry rule. The Admission filter shows issues that are still waiting."
+  />
+);
+
+export function NoTicketsMatch({ onClearFilter }: { onClearFilter?: () => void }) {
+  return (
+    <EmptyState
+      header="No tickets match this filter"
+      primaryAction={onClearFilter && <Button onClick={onClearFilter}>Clear filter</Button>}
+    />
+  );
+}
+
+export function TicketTable({
+  tickets,
+  tracker,
+  forge,
+  isLoading,
+  isFiltered = false,
+  onClearFilter,
+  splitsRunning = false,
+  only,
+  sort = null,
+  order = "desc",
+  onSort,
+  page = 1,
+  onSetPage,
+}: TicketViewProps) {
+  const rows = useTicketRows(tickets, only, sort, order);
 
   // One set of sizers for the whole table: `Metric` lays every figure of a unit into the same
   // cell, so a column of costs comes out one width and lines up on the digits a reader is
   // comparing down it, instead of each row hugging its own figure.
-  const sizers = figureSizers((tickets ?? []).flatMap((ticket) => Object.values(spendOf(ticket))));
+  const sizers = figureSizers((rows ?? []).flatMap((ticket) => Object.values(spendOf(ticket))));
 
   return (
     <DataTable
@@ -158,18 +220,8 @@ export function TicketTable({
       sortOrder={order}
       onSort={onSort ? (key, next) => onSort(key as TicketSort, next) : undefined}
       isFiltered={isFiltered}
-      emptyView={
-        <EmptyState
-          header="No tickets yet"
-          description="Issues appear here once the project is active and an issue meets the process's entry rule. The Admission filter shows issues that are still waiting."
-        />
-      }
-      noResultsView={
-        <EmptyState
-          header="No tickets match this filter"
-          primaryAction={onClearFilter && <Button onClick={onClearFilter}>Clear filter</Button>}
-        />
-      }
+      emptyView={NO_TICKETS}
+      noResultsView={<NoTicketsMatch onClearFilter={onClearFilter} />}
       cells={(ticket) => {
         const spend = spendOf(ticket);
         return {
@@ -177,14 +229,14 @@ export function TicketTable({
             <div className="min-w-0">
               <span className="inline-flex items-center gap-1">
                 <Link to={`/tickets/${ticket.id}`} className="font-medium hover:underline">
-                  #{ticket.external_key}
+                  {ticketLabel(ticket.external_key)}
                 </Link>
                 {/* The issue is the ticket's real home; the orchestrator is a projection of it.
                     Its own controls, so `useRowLink` leaves these clicks alone. */}
                 <IssueActions
                   ticketId={ticket.id}
                   externalKey={ticket.external_key}
-                  repo={repo}
+                  tracker={tracker}
                   forge={forge}
                 />
               </span>
@@ -200,19 +252,7 @@ export function TicketTable({
           // unique even within one project, so the reader needs to know which lane it is in.
           process: <Tag>{ticket.process_key}</Tag>,
           step: <Code>{ticket.current_step}</Code>,
-          // No run counts passed on purpose: `admitted` and `retrying` are the board's lanes, and
-          // a row reading "Admitted" under a filter reading "Running" would be the very mismatch
-          // the filter was relabelled to avoid. The blocked split is what this row needs.
-          status: (
-            <StatusLozenge
-              status={conditionOf({
-                status: ticket.status,
-                latestRunStatus: ticket.latest_run_status,
-                parkReason: ticket.park_reason,
-                quarantined: ticket.quarantined_at !== null,
-              })}
-            />
-          ),
+          status: <StatusLozenge status={ticketCondition(ticket, splitsRunning)} />,
           owner: <span className="text-subtle">{ticket.owner_at_admission || NO_VALUE}</span>,
           runs: ticket.attempts,
           tokens: (

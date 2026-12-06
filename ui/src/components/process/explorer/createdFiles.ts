@@ -65,7 +65,8 @@ export function newPathProblem(
 ): string | null {
   const prefix = `${configDir}/`;
   const segments = path.startsWith(prefix) ? path.slice(prefix.length).split("/") : [];
-  if (segments.length === 0 || segments.some((segment) => !SAFE_NAME.test(segment))) {
+  const mcpJson = segments.length === 1 && segments[0] === ".mcp.json";
+  if (!mcpJson && (segments.length === 0 || segments.some((s) => !SAFE_NAME.test(s)))) {
     return UNSAFE_NAME;
   }
   if (taken.includes(path)) return "A file with that name is already here.";

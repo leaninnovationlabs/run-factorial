@@ -20,6 +20,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from orchestrator.adapters.people import IDENTITY
 from orchestrator.config import Condition, ProcessConfig
 from orchestrator.db.models import Event, ProcessVersion, Project, Ticket, TicketSource
 from orchestrator.factorial import DEFAULT_KEY
@@ -220,6 +221,7 @@ async def _pending(world: World) -> list[Any]:
                 candidates,
                 world.project_github.state_source,
                 world.project_github.bot_login,
+                people=IDENTITY,
             )
         )
 
@@ -233,9 +235,10 @@ async def _pending_one(world: World) -> Any:
             session,
             project,
             source,
-            world.github.issue.number,
+            world.github.issue.key,
             world.project_github.state_source,
             world.project_github.bot_login,
+            people=IDENTITY,
         )
 
 
@@ -494,7 +497,7 @@ async def test_a_retired_lane_is_not_offered_and_does_not_disturb_its_tickets(
     assert still.process_version_id == hotfix_id
 
     # A second issue naming the retired lane is refused rather than defaulted.
-    world.github.issue = replace(world.github.issue, number=99)
+    world.github.issue = replace(world.github.issue, key="99")
     assert await _pass(world) == []
     assert [p.reason for p in await _pending(world)] == ["unknown_process"]
 

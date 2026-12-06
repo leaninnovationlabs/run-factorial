@@ -3,7 +3,7 @@
  * see there for why the lanes are ticket state and not ADLC steps.
  */
 
-import type { TicketStatus } from "../../api/types";
+import type { SandboxWait, TicketStatus } from "../../api/types";
 import { conditionOf, type TicketCondition } from "../../status";
 
 /**
@@ -88,10 +88,10 @@ export interface IssueNode {
    */
   parkReason?: string | null;
   /**
-   * `OverviewTicket.sandbox_wait !== null`: the ticket's start waits on the Factorial-managed
-   * key's limit. Never changes the lane. Optional like `quarantined`.
+   * `OverviewTicket.sandbox_wait.scope`: which of the Factorial Managed Key's limits the ticket's
+   * start waits on, null for none. Never changes the lane. Optional like `quarantined`.
    */
-  sandboxWaiting?: boolean;
+  sandboxWaiting?: SandboxWait["scope"] | null;
   /**
    * `OverviewTicket.runs`. Only the 0 case is load-bearing here: 0 is exactly "admitted but
    * never run". See `attempt` below for why this is not the retry signal.
@@ -158,11 +158,17 @@ const LANE_OF_CONDITION: Record<TicketCondition, Lane> = {
   exited: "done",
 };
 
+/** What decides a lane. A node carries it, and so does a row of a project's ticket list. */
+export type LaneInput = Pick<
+  IssueNode,
+  "status" | "latestRunStatus" | "parkReason" | "runs" | "attempt" | "quarantined"
+>;
+
 /**
  * The lane a ticket belongs to. Total: every ticket lands in exactly one, which is what lets the
  * board claim to show the whole factory.
  */
-export function laneOf(node: IssueNode): Lane {
+export function laneOf(node: LaneInput): Lane {
   return LANE_OF_CONDITION[
     conditionOf({
       status: node.status,

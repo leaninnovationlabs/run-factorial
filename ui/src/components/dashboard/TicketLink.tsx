@@ -1,11 +1,12 @@
 import { Link } from "react-router-dom";
+import { ticketLabel } from "../../ticketKey";
 import { Tooltip } from "../ui";
 
 /** `#67`, to the ticket page, the way `TicketTable` writes a key. */
 export function TicketLink({ id, external_key }: { id: number; external_key: string }) {
   return (
     <Link to={`/tickets/${id}`} className="font-medium hover:underline">
-      #{external_key}
+      {ticketLabel(external_key)}
     </Link>
   );
 }
@@ -28,7 +29,7 @@ export function TicketLabel({
 }) {
   const link = (
     <Link to={`/tickets/${id}`} className="font-medium hover:underline">
-      #{external_key}
+      {ticketLabel(external_key)}
     </Link>
   );
   return (

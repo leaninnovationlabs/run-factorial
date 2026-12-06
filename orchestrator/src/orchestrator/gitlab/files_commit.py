@@ -7,7 +7,7 @@ after that call rather than before the ref moves.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from urllib.parse import quote
 
 from orchestrator.github import ConfigBranchRules
@@ -75,21 +75,14 @@ async def seed_config_branch(
     client: GitLabClient,
     repo: str,
     branch: str,
-    config_dirs: Sequence[str],
+    config_dir: str,
     record: Callable[[str], Awaitable[None]],
-    *,
-    empty: bool = False,
 ) -> str:
-    """Create `branch` holding the default branch's config folder, or only a README.
+    """Create `branch` with only `{config_dir}/README.md` committed onto the default head.
 
-    GitLab has no orphan-commit API. When the default branch already has one of `config_dirs`
-    and `empty` is false, `branch` is pointed at that head (the config bytes are reused) and
-    `record` runs before the ref exists. When `empty` or the default branch has no config,
-    a README is committed onto a new `branch` started from the default head so the builder
-    has a base. Raises `ConfigBranchExists`.
+    GitLab has no orphan-commit API, so the branch starts from the default head, and the same
+    commit deletes every config file it inherits from there. Raises `ConfigBranchExists`.
     """
-    if not config_dirs:
-        raise GitLabError(f"{repo} has no config folder to seed")
     pid = quote_project(repo)
     quoted = quote(branch, safe="")
     try:
@@ -106,50 +99,26 @@ async def seed_config_branch(
     head = await client.get(f"/projects/{pid}/repository/commits/{quote(default, safe='')}")
     if not isinstance(head, dict) or not isinstance(head.get("id"), str):
         raise GitLabError(f"{repo} has no commit on its default branch")
-    sha = head["id"]
-    folder = None if empty else await _config_dir(client, pid, sha, config_dirs)
-    if folder is not None:
-        await record(sha)
-        await client.request(
-            "POST",
-            f"/projects/{pid}/repository/branches",
-            params={"branch": branch, "ref": sha},
-        )
-        return sha
-    await client.request(
+    readme = f"{config_dir}/README.md"
+    inherited = await _blobs(client, pid, head["id"], config_dir)
+    created = await client.request(
         "POST",
-        f"/projects/{pid}/repository/files/{quote(f'{config_dirs[0]}/README.md', safe='')}",
+        f"/projects/{pid}/repository/commits",
         json={
             "branch": branch,
             "start_branch": default,
-            "content": _EMPTY_README,
-            "commit_message": f"Seed the {branch} config branch empty, to start from a template",
+            "commit_message": f"Seed the {branch} config branch empty",
+            "actions": [
+                _action(readme, _EMPTY_README, present=readme in inherited),
+                *(_action(path, None, present=True) for path in sorted(inherited - {readme})),
+            ],
         },
     )
-    created = await client.get(f"/projects/{pid}/repository/branches/{quoted}")
-    commit = created.get("commit") if isinstance(created, dict) else None
-    new_sha = commit.get("id") if isinstance(commit, dict) else None
+    new_sha = created.get("id") if isinstance(created, dict) else None
     if not isinstance(new_sha, str):
         raise GitLabError(f"{repo} did not return a commit for `{branch}`")
     await record(new_sha)
     return new_sha
-
-
-async def _config_dir(
-    client: GitLabClient, pid: str, sha: str, config_dirs: Sequence[str]
-) -> str | None:
-    try:
-        rows = await client.paginate(f"/projects/{pid}/repository/tree", ref=sha)
-    except GitLabError as exc:
-        if exc.status_code == 404:
-            return None
-        raise
-    names = {
-        row["name"]
-        for row in rows
-        if isinstance(row, dict) and row.get("type") == "tree" and isinstance(row.get("name"), str)
-    }
-    return next((folder for folder in config_dirs if folder in names), None)
 
 
 async def config_branch_rules(
@@ -180,12 +149,14 @@ async def config_branch_rules(
     )
 
 
-async def _blobs(client: GitLabClient, pid: str, sha: str) -> set[str]:
+async def _blobs(
+    client: GitLabClient, pid: str, sha: str, config_dir: str = ".factorial"
+) -> set[str]:
     try:
         rows = await client.paginate(
             f"/projects/{pid}/repository/tree",
             ref=sha,
-            path=".factorial",
+            path=config_dir,
             recursive=True,
         )
     except GitLabError as exc:

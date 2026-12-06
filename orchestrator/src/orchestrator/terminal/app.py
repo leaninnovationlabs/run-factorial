@@ -52,7 +52,10 @@ class SubstrateRelays:
         host: TerminalRelay | None = None,
         e2b: Callable[[str], TerminalRelay] = _e2b_relay,
         managed: ManagedSandbox | None = None,
+        host_refused: bool = False,
     ) -> None:
+        #: The deployment holds its GitHub App's key, so nothing new attaches to its host.
+        self._host_refused = host_refused
         self._host = host or HostTmuxRelay()
         self._e2b = e2b
         self._managed = managed or ManagedSandbox()
@@ -61,6 +64,8 @@ class SubstrateRelays:
         self, session: AsyncSession, run: TerminalRun, target: TerminalTarget
     ) -> TerminalRelay:
         if target.substrate == "host":
+            if self._host_refused:
+                raise ValueError("this deployment opens no terminal on its own host")
             return self._host
         if target.substrate != "e2b":
             raise ValueError(f"no relay attaches to a {target.substrate!r} terminal")
@@ -75,7 +80,7 @@ class SubstrateRelays:
         if team.api_key is None:
             # An operator's fix, not a moment's: retrying cannot reach the sandbox.
             raise ValueError(
-                f"runtime {run.runtime_id} is on the Factorial-managed key, which this "
+                f"runtime {run.runtime_id} is on the Factorial Managed Key, which this "
                 "deployment does not provide"
                 if team.managed
                 else f"runtime {run.runtime_id} holds no {E2B_CREDENTIAL}"
@@ -97,7 +102,10 @@ def create_app(
     gateway = Gateway(
         settings=settings,
         session_factory=session_factory,
-        relays=relays or SubstrateRelays(managed=settings.runtime.e2b.managed),
+        relays=relays
+        or SubstrateRelays(
+            managed=settings.runtime.e2b.managed, host_refused=settings.github_app.configured
+        ),
         timing=timing or Timing(),
     )
 

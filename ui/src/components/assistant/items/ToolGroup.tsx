@@ -25,7 +25,12 @@ const DOING = new Map([
   ["Show", "Showing"],
 ]);
 
-function doing(call: Record<string, unknown>): string {
+/** The row clips its target even raw; only the open `ToolLine` shows it whole. */
+function doing(call: Record<string, unknown>, raw: boolean): string {
+  if (raw) {
+    const about = target(call.input);
+    return `${String(call.name ?? "")}${about ? ` ${about}` : ""}…`;
+  }
   const said = words(call.name);
   const [verb = "", ...rest] = said.split(" ");
   const ing = DOING.get(verb);
@@ -38,10 +43,13 @@ export function ToolGroup({
   calls,
   open,
   onToggle,
+  raw = false,
 }: {
   calls: ChatItem[];
   open: boolean;
   onToggle: () => void;
+  /** Tool names and targets as the agent sent them (`ToolLine`'s `raw`). */
+  raw?: boolean;
 }) {
   const running = calls.find((call) => call.payload.status === "running");
   const failures = calls.filter((call) => failed(call.payload)).length;
@@ -64,7 +72,7 @@ export function ToolGroup({
         </span>
         <span className="min-w-0 flex-1 break-words text-subtle">
           {running
-            ? doing(running.payload)
+            ? doing(running.payload, raw)
             : `Used ${calls.length} ${calls.length === 1 ? "tool" : "tools"}`}
           {failures > 0 && <span className="text-danger"> ({failures} failed)</span>}
           {stopped > 0 && ` (${stopped} stopped)`}
@@ -79,7 +87,7 @@ export function ToolGroup({
         <ul className="ml-2 flex flex-col gap-1 border-l border-default pl-3">
           {calls.map((call) => (
             <li key={call.id}>
-              <ToolLine payload={call.payload} />
+              <ToolLine payload={call.payload} raw={raw} />
             </li>
           ))}
         </ul>

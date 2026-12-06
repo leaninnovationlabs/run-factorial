@@ -68,6 +68,23 @@ class GitLabContents:
             return content
         raise ContentsNotFound(f"{repo}:{path}@{sha}")
 
+    async def read_bytes(self, repo: str, path: str, sha: str) -> bytes:
+        try:
+            payload = await self._client.get(
+                f"/projects/{quote_project(repo)}/repository/files/{quote(path, safe='')}",
+                ref=sha,
+            )
+        except GitLabError as exc:
+            if exc.status_code == 404:
+                raise ContentsNotFound(f"{repo}:{path}@{sha}") from exc
+            raise
+        if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+            raise ContentsNotFound(f"{repo}:{path}@{sha}")
+        content = payload["content"]
+        if payload.get("encoding") == "base64":
+            return base64.b64decode(content)
+        return content.encode()
+
     async def read_blob(self, repo: str, sha: str) -> bytes:
         """One blob's bytes by its git object id."""
         try:
@@ -107,9 +124,16 @@ class GitLabContents:
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("name"), str):
                 continue
-            kind = "dir" if row.get("type") == "tree" else "file"
+            kind = {"tree": "dir", "commit": "submodule"}.get(str(row.get("type")), "file")
+            if kind == "file" and row.get("mode") == "120000":
+                kind = "symlink"
             out.append(
-                DirEntry(name=row["name"], path=str(row.get("path") or row["name"]), type=kind)
+                DirEntry(
+                    name=row["name"],
+                    path=str(row.get("path") or row["name"]),
+                    type=kind,
+                    sha=str(row.get("id") or ""),
+                )
             )
         return tuple(out)
 

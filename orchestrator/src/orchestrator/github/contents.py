@@ -84,7 +84,9 @@ class TreeTruncated(LookupError):
 class DirEntry:
     name: str
     path: str
-    type: str  # "file" | "dir"
+    type: str  # "file" | "dir" | "symlink" | "submodule"
+    #: Git's object id for the entry; a symlink's blob holds its target path.
+    sha: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +159,7 @@ class RepoContents:
         self._client = client
         # Separate memos: `read_text` and `list_dir` share a key shape but not a value type.
         self._files = AsyncKeyedMemo[tuple[str, str, str], str](self._fetch_text)
+        self._raw = AsyncKeyedMemo[tuple[str, str, str], bytes](self._fetch_bytes)
         self._dirs = AsyncKeyedMemo[tuple[str, str, str], tuple[DirEntry, ...]](self._fetch_dir)
         self._trees = AsyncKeyedMemo[tuple[str, str], tuple[TreeEntry, ...]](self._fetch_tree)
         self._parents = AsyncKeyedMemo[tuple[str, str], tuple[str, ...]](self._fetch_parents)
@@ -258,6 +261,10 @@ class RepoContents:
         """File contents at a CONCRETE sha. Raises `ContentsNotFound` if absent."""
         return await self._files.get((repo, path, sha))
 
+    async def read_bytes(self, repo: str, path: str, sha: str) -> bytes:
+        """A file's bytes at a CONCRETE sha, any size or encoding. Raises `ContentsNotFound`."""
+        return await self._raw.get((repo, path, sha))
+
     async def list_dir(self, repo: str, path: str, sha: str) -> Sequence[DirEntry]:
         """Immediate children at a CONCRETE sha. Returns () if the directory does not exist.
 
@@ -322,6 +329,18 @@ class RepoContents:
                 raise ContentsNotFound(f"{_where(repo, path, sha)} not found") from exc
             raise
         return resp.parsed_data
+
+    async def _fetch_bytes(self, key: tuple[str, str, str]) -> bytes:
+        repo, path, sha = key
+        payload = await self._get_content(repo, path, sha)
+        where = _where(repo, path, sha)
+        if isinstance(payload, list):
+            raise IsADirectoryError(f"{where} is a directory, not a file")
+        if payload.type != "file":
+            raise ContentsNotFound(f"{where} is a {payload.type}, not a file")
+        if payload.encoding == "base64":
+            return base64.b64decode(payload.content)
+        return await self.read_blob(repo, payload.sha)  # above 1 MB the contents API sends none
 
     async def _fetch_text(self, key: tuple[str, str, str]) -> str:
         repo, path, sha = key
@@ -434,7 +453,10 @@ class RepoContents:
             raise NotADirectoryError(
                 f"{_where(repo, path, sha)} is a {payload.type}, not a directory"
             )
-        return tuple(DirEntry(name=item.name, path=item.path, type=item.type) for item in payload)
+        return tuple(
+            DirEntry(name=item.name, path=item.path, type=item.type, sha=item.sha)
+            for item in payload
+        )
 
 
 def _where(repo: str, path: str, sha: str) -> str:

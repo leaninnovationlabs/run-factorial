@@ -1,4 +1,4 @@
-"""Readiness probes for a GitLab ticket source.
+"""Readiness probes for a GitLab project.
 
 The checklist's profile stays the one GitHub branch protection is measured against. Each part
 has a GitLab reading: a protected branch, approval rules (or `approvals_before_merge`), code

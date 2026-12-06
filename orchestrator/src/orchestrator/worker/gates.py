@@ -9,6 +9,7 @@ from enum import StrEnum
 from sqlalchemy import BigInteger, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.labels import LABEL_BLOCKED
 from orchestrator.adapters.merges import MergeRefused
 from orchestrator.config import GateStep, expand
 from orchestrator.db.models import (
@@ -20,21 +21,18 @@ from orchestrator.db.models import (
 )
 from orchestrator.events import EventType
 from orchestrator.events.previews import pending_change_request
-from orchestrator.github import (
-    CHANGE_REQUEST_MARKER,
-    LABEL_BLOCKED,
-    PullRequestState,
-)
+from orchestrator.github import CHANGE_REQUEST_MARKER, PullRequestState
 from orchestrator.github.state import RepoPermission, ReviewVerdict
 from orchestrator.predicates import Unmet
 from orchestrator.predicates.words import need
 from orchestrator.worker.exits import _exit
 from orchestrator.worker.failures import template_summary
 from orchestrator.worker.gate_conflicts import (
+    ConflictRefusal,
     forget_mergeability,
     handle_conflict,
     last_mergeability,
-    refuse_pending_as_merged,
+    refuse_pending,
     refused_merge_note,
 )
 from orchestrator.worker.reviewers import (
@@ -98,7 +96,7 @@ async def _gate_step(tick: _Tick, step: GateStep) -> None:
             return
 
     reviewers = gate_reviewers(
-        step.gate, tick.config.roles, tick.values, bot_login=tick.ctx.bot_login
+        step.gate, tick.config.roles, tick.values, bot_login=tick.host().forge.bot_login
     )
 
     async def permission_of(login: str) -> RepoPermission:
@@ -179,7 +177,8 @@ async def _gate_step(tick: _Tick, step: GateStep) -> None:
     if step.gate.on_approve.merge and await handle_conflict(tick, step, latest, pull_request):
         return
 
-    if pull_request is not None and approvals.counted:
+    merge_gate = step.gate.type == "merge"
+    if pull_request is not None and approvals.counted and not merge_gate:
         # Approval wins even when the PR also carries an outstanding changes-requested review from
         # a different approver. A login's latest review is one verdict, so `approvals` and
         # `changes_requested` never name the same person; this is "A approved while B's earlier
@@ -223,17 +222,78 @@ async def _gate_step(tick: _Tick, step: GateStep) -> None:
             )
             return
 
-    # A merged pick with NO qualifying approval — none, or one on an earlier commit than the head
-    # it merged at — falls through every arm. The gate's mandate is a qualifying reviewer's
-    # approval of what merged, and a merge is not one: blessing it would turn the App's tracked
-    # review bypass on `main` into a silent auto-advance for exactly the merges that skipped
-    # review. Nor is it a rejection — that arm means closed-without-merge. The ticket stays
-    # visibly WAITING_GATE and recovers on a retroactive approval, which the arm above honors
-    # without re-merging.
-    if pull_request is not None:
-        await _announce_ignored(
-            tick, step, latest, pull_request, verdict, approvals.ignored, requests.ignored
+    # A merged pick with no qualifying approval (none, or one on an earlier head): the person
+    # who merged it decided, so the gate advances on their merge. The App's own merge is no
+    # person's decision and an unreported merger is nobody's, so both keep the gate waiting,
+    # where a retroactive approval still advances it through the arm above. With no bot login
+    # the App's merge cannot be told from a person's, so that waits too.
+    # A `merge` gate takes any reported merger, the App's login included (tech-stack decision 98).
+    bot_login = tick.host().forge.bot_login
+    if (
+        pull_request is not None
+        and pull_request.merged
+        and (merge_gate or (not approvals.counted and bot_login))
+    ):
+        merger = await _observed(
+            tick.source.pr_merged_by(pull_request.number),
+            what=f"gate {step.name}: merger of PR #{pull_request.number}",
         )
+        if merger and (merge_gate or _merger_counts(merger, reviewers)):
+            await _approve(tick, step, latest, pull_request, merger, Qualification("merged"))
+            return
+        if merger is None:
+            await _announce_merger_unknown(tick, step, latest, pull_request)
+
+    if pull_request is not None:
+        ignored_approvals: Mapping[str, Ignored] = (
+            dict.fromkeys(verdict.approvals_at(pull_request.head_sha), Ignored("merge_gate"))
+            if merge_gate
+            else approvals.ignored
+        )
+        await _announce_ignored(
+            tick, step, latest, pull_request, verdict, ignored_approvals, requests.ignored
+        )
+
+
+def _merger_counts(merger: str, reviewers: GateReviewers) -> bool:
+    """Any person's merge decides a `pr_approval` gate; the App's never does, and another bot's
+    only when `approvers` names it, as for its review (`reviewers.qualify`). A merger is a bare
+    login, so a bot is told by GitHub's `[bot]` suffix."""
+    folded = merger.casefold()
+    if folded == reviewers.bot_login:
+        return False
+    return not folded.endswith("[bot]") or folded in reviewers.named
+
+
+async def _announce_merger_unknown(
+    tick: _Tick, step: GateStep, run: StepRun, pull_request: PullRequestState
+) -> None:
+    """Once per pull request per gate run: the forge reported no merger, so the merge decides
+    nothing and the gate waits for an approval."""
+    announced = await tick.session.scalar(
+        select(Event.id)
+        .where(
+            Event.step_run_id == run.id,
+            Event.type == EventType.GATE_MERGER_UNKNOWN,
+            Event.details["pr_number"].as_integer() == pull_request.number,
+        )
+        .limit(1)
+    )
+    if announced is not None:
+        return
+    await tick.emit(
+        EventType.GATE_MERGER_UNKNOWN,
+        run=run,
+        step=step.name,
+        attempt=run.attempt,
+        pr_number=pull_request.number,
+        head_sha=pull_request.head_sha,
+    )
+    host = tick.host().forge.display.name
+    tick.plan.comments.append(
+        f"{pull_request.url} was merged, but {host} does not say who merged it, so the merge "
+        f"does not decide `{step.name}`. `{step.name}` waits for an approval of the merged head."
+    )
 
 
 async def _open_gate(
@@ -291,11 +351,12 @@ async def _approve(
     # already merged externally.
     merged_sha: str | None = None
     if step.gate.on_approve.merge and not pull_request.merged:
-        projector = tick.projector()
         try:
             # `head_sha` IS the approved commit (`_approvals` weighed it), so the forge merges
             # what was approved or refuses — never a push that landed after the approval.
-            merged_sha = await projector.merge_pr(pull_request.number, sha=pull_request.head_sha)
+            merged_sha = await tick.code_writes().merge_pr(
+                pull_request.number, sha=pull_request.head_sha
+            )
         except MergeRefused as refusal:
             if await _merge_refused(tick, step, run, pull_request, approver, refusal):
                 # Only news: the same refusal every tick (a check still running) would otherwise
@@ -318,9 +379,48 @@ async def _approve(
         qualified_as=qualification.basis,
         permission=qualification.permission,
     )
-    await refuse_pending_as_merged(tick, step, run)
+    await refuse_pending(tick, step, run, ConflictRefusal.ALREADY_MERGED)
     extra = await _pr_values(tick, None, pull_request)
     await _advance(tick, step, run, step.gate.on_approve, extra=extra)
+
+
+async def force_gate(
+    tick: _Tick, step: GateStep, run: StepRun, by: str
+) -> PullRequestState | None:
+    """A person's dashboard Force complete at a waiting gate (decision 78): the ticket moves on
+    and the pull request stays as it is. Never a merge, whatever `onApprove.merge` says: no
+    reviewer approved the head, so nothing qualifies it to land."""
+    pull_request = await _pr_for(tick, step.gate.pr, what=f"gate {step.name}: pull request listing")
+    run.status = StepRunStatus.APPROVED
+    run.decided_by = by
+    run.forced_by = by
+    run.ended_at = tick.now
+    forget_mergeability(tick, run)
+    await tick.emit(
+        EventType.GATE_APPROVED,
+        run=run,
+        step=step.name,
+        attempt=run.attempt,
+        decided_by=by,
+        pr_number=None if pull_request is None else pull_request.number,
+        merged_sha=None,
+        qualified_as="forced",
+        permission=None,
+    )
+    await refuse_pending(tick, step, run, ConflictRefusal.FORCED)
+    while asked := await pending_change_request(tick.session, tick.ticket.id, run.id):
+        await tick.emit(
+            EventType.STEP_CHANGES_REFUSED,
+            run=run,
+            step=step.name,
+            attempt=run.attempt,
+            request_id=asked.id,
+            reason=ChangesRefusal.FORCED,
+            reviewed_step=asked.details.get("reviewed_step"),
+        )
+    extra = await _pr_values(tick, None, pull_request)
+    await _advance(tick, step, run, step.gate.on_approve, extra=extra)
+    return pull_request
 
 
 async def _merge_refused(
@@ -381,8 +481,9 @@ async def _hold_closed(
     """The pick closed without a merge: hold the gate, never reject it (decision 79).
 
     A close is not a review, so nothing is sent back. The gate waits for the pull request to
-    reopen, a Redo or an exit. A closed issue is that exit: decision 29 spares a waiting gate only
-    because a merge closes the issue first, and a pick closed without a merge is not one.
+    reopen, a Redo or an exit. A closed issue is that exit whether or not a merge closes tickets:
+    decision 29 spares a waiting gate only because a merge closes the issue first, and a pick
+    closed without a merge is not one.
     """
     if tick.issue.state == "closed":
         await _exit(tick, via="issue_closed")
@@ -469,6 +570,11 @@ def _ignored_comment(
     why: Ignored,
 ) -> str:
     review = "approval" if kind == "approved" else "request for changes"
+    if why.reason == "merge_gate":
+        return (
+            f"The approval by `{login}` on {pull_request.url} does not decide `{step.name}`: "
+            "this gate moves on when the pull request is merged."
+        )
     if why.reason == "app":
         because = "it comes from the App itself, and the App's reviews never count"
     elif why.reason == "bot":
@@ -662,6 +768,8 @@ class ChangesRefusal(StrEnum):
     NOT_SENT_BACK = "not_sent_back"
     #: A newer attempt of `reviewed_step` than the one reviewed exists.
     NEWER_ATTEMPT = "newer_attempt"
+    #: A person forced the gate complete before the request was answered.
+    FORCED = "forced"
 
 
 async def _change_request_refusal(

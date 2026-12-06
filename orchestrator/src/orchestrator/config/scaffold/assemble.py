@@ -7,7 +7,8 @@ prompt. An edited file must be under `.factorial/` in the config branch's own li
 the request read, and the branch must still hold the blob the edit started from (`EditConflict`
 otherwise), so an edit never overwrites a change it did not see. A created file is the one path
 the client names freely, so it is proven rather than looked up: every segment under
-`.factorial/` a safe name (`_SAFE_NAME`, so no `..` and no dot-folder), and nothing on the branch
+`.factorial/` a safe name (`_SAFE_NAME`, so no `..` and no dot-folder; `.mcp.json` alone is named
+exactly), and nothing on the branch
 at that path, above it or below it — a create never overwrites. A deleted file must be under
 `.factorial/` and, while the branch has it, at the blob the operator saw (`EditConflict`
 otherwise); one the branch no longer has is skipped, so a retried commit stays a no-op. A
@@ -39,6 +40,7 @@ from dataclasses import dataclass
 from orchestrator.config.loader import (
     AGENT_FILE,
     AGENTS_DIR,
+    MCP_JSON_FILE,
     PROCESS_FILE,
     PROCESS_PREFIX,
     PROCESS_SUFFIX,
@@ -122,7 +124,11 @@ class EditConflict(Exception):
 def _check_created(path: str, blobs: Mapping[str, str], proposal: Proposal) -> None:
     prefix = f"{CONFIG_DIR}/"
     segments = path.removeprefix(prefix).split("/") if path.startswith(prefix) else []
-    if not segments or not all(_SAFE_NAME.match(segment) for segment in segments):
+    # The one dotfile a config folder holds, named exactly rather than allowed by pattern.
+    safe = segments == [MCP_JSON_FILE] or (
+        bool(segments) and all(_SAFE_NAME.match(segment) for segment in segments)
+    )
+    if not safe:
         raise SelectionError(
             f"{path} cannot be created: a new file goes under {prefix}, and every folder and "
             f"file name in its path must match {_SAFE_NAME.pattern!r}"

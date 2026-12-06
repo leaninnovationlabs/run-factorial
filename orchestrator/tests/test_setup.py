@@ -31,6 +31,7 @@ def test_setup_writes_keys_the_preflight_accepts(tmp_path: Path) -> None:
         "FACTORIAL_API_TOKEN",
         "FACTORIAL_MASTER_KEY",
         "FACTORIAL_TERMINAL__ENABLED",
+        "FACTORIAL_RUNTIME__ALLOWED_EGRESS",
         "FACTORIAL_DATABASE_URL",
     }
     found = container.problems(
@@ -39,6 +40,16 @@ def test_setup_writes_keys_the_preflight_accepts(tmp_path: Path) -> None:
     )
     assert not [p for p in found if "API_TOKEN" in p or "MASTER_KEY" in p]
     assert (out / "seccomp.json").read_text() == "{}"
+
+
+def test_setup_ships_the_default_egress_hosts_env_example_does(tmp_path: Path) -> None:
+    """Both files ship the same deployment list, empty: each project holds its own hosts."""
+    out = tmp_path / "out"
+    out.mkdir()
+    setup.write_setup(out, seccomp=_seccomp(tmp_path))
+    written = Settings(_env_file=out / "factorial.env")  # pyright: ignore[reportCallIssue]
+    example = Settings(_env_file=REPO_ROOT / ".env.example")  # pyright: ignore[reportCallIssue]
+    assert written.runtime.allowed_egress == example.runtime.allowed_egress
 
 
 def test_setup_names_the_compose_database_with_a_password_of_its_own(tmp_path: Path) -> None:

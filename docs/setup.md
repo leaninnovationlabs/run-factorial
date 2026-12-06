@@ -136,8 +136,8 @@ family has a template. The Sandbox step of the Create runtime page then offers
 sandbox key and no template. At a limit a ticket waits on its step and the ticket page says
 why.
 
-The limits count runs that work. A session that waits for a person does not count, and a
-session that a person resumes is not checked against the limit. So the sandboxes that are alive
+The limits on runs count runs that work. A session that waits for a person does not count, and a
+session that a person resumes is not checked against them. So the sandboxes that are alive
 in E2B can be more than the limit: the active runs, and the sessions that wait at their prompt
 until the idle park pauses them. A resumed session can also take an organization over its limit
 for a time, and new starts wait until the active runs are below it again. The project limit and
@@ -148,6 +148,20 @@ A limit of `0` turns an organization off for new starts. To cut it off at once, 
 its sandboxes in the E2B dashboard: each one has the organization slug in its `factorial_org`
 metadata.
 
+
+### The Factorial Claude key
+
+A deployment can lend one Claude API key to `claude_api` runtimes (tech-stack decision 105). An
+operator selects **Use the Factorial Claude key** on the runtime page. The key is never stored
+for an organization, and no API returns it.
+
+| Variable | What it does | Default |
+|---|---|---|
+| `FACTORIAL_MODEL__MANAGED__ANTHROPIC_API_KEY` | The Claude API key that the deployment lends | unset |
+
+
+### The E2B project of the key
+
 All sandboxes of the key run in one E2B project, and E2B has no restricted keys. The key can
 list, open and read every sandbox in the project. If other runtimes in the same project store
 their own copy of the key, the spending limit also stops them, and a rotation must replace
@@ -156,8 +170,7 @@ their copy too.
 When you rebuild a template:
 
 1. Build the new template with `python -m orchestrator.e2b_template`.
-2. Put the new pin in `FACTORIAL_RUNTIME__E2B__MANAGED__TEMPLATES`. On AWS it is a key of the
-   app secret ([`aws.md`](aws.md#the-app-secret)).
+2. Put the new pin in `FACTORIAL_RUNTIME__E2B__MANAGED__TEMPLATES`.
 3. Deploy again, or start a new task.
 4. Only then delete the old build.
 
@@ -190,22 +203,20 @@ stops work when that person leaves.
 |---|---|
 | Name | a name you choose |
 | Homepage URL | the URL of your repository or deployment |
-| **Webhook → Active** | **Remove the tick** for now. Tick it once the deployment has a public URL. A project's **Ticket source** page shows the webhook URL after you save its connection |
+| **Webhook → Active** | **Remove the tick** for now. Tick it once the deployment has a public URL. A project's **Git source** page shows the webhook URL after you save its connection |
 | Where can this be installed | Only on this account |
 
 ### Step 2 — Set the repository permissions
 
-Set these permissions. Do not set more. This list matches the live installation, read back
-from the GitHub API on 2026-08-21 (see [`bootstrap.md`](bootstrap.md), Step 5).
+Set these permissions. Do not set more. Without the optional one, the list matches the live
+App, read back from the GitHub API on 2026-11-22 (see [`bootstrap.md`](bootstrap.md), Step 5).
 
 | Permission | Level |
 |---|---|
 | Contents | Read & write |
 | Issues | Read & write |
 | Pull requests | Read & write |
-| Webhooks | Read & write |
 | Checks | Read-only |
-| Artifact metadata | Read-only |
 | Metadata | Read (GitHub adds this) |
 | Administration | Read-only — optional, see below |
 | **Workflows** | **Do not set this one.** See step 5 |
@@ -250,7 +261,7 @@ Then send these two items:
 1. the **App ID**, from the General page of the App
 2. the location of the `.pem` file
 
-A person pastes both into the GitHub connection of each project, on its **Ticket source** page.
+A person pastes both into the GitHub connection of each project, on its **Git source** page.
 
 ### Step 5 — Two requests to refuse
 
@@ -274,8 +285,10 @@ token gives access to named repositories only, and to named permissions only.
 
 The private key does not go into an agent container.
 A person pastes it into each project's GitHub connection, and the orchestrator keeps it encrypted
-in the `secret` table, under the project's data key. No deployment setting holds a GitHub
-credential. Never put the key in the repo — `*.pem` is in `.gitignore` — and never in `.env`.
+in the `secret` table, under the project's data key. No deployment setting holds it. Never put
+the key in the repo — `*.pem` is in `.gitignore` — and never in `.env`. An operator who gives the
+deployment an App of its own is the one exception
+([below](#a-github-app-of-the-deployment)).
 
 The environment uses `FACTORIAL_`-prefixed variables. The `SF_` spelling was retired on
 2026-09-06 and is now refused at startup, naming the variables to rename — it is not ignored,
@@ -310,7 +323,7 @@ ceiling and the two-directional check. No adapter mints a token of its own.
 
 | Event | Action |
 |---|---|
-| Key suspected leaked | App → General → **Revoke** the private key, generate a new one, update your stored copy, and paste it into the GitHub connection of each project on the App. The next call uses it |
+| Key suspected leaked | App → General → **Revoke** the private key, generate a new one, update your stored copy, and paste it into the GitHub connection of each project on the App. The next call uses it. For the deployment's own App, change the setting and start the deployment again |
 | Someone leaves | Nothing — the App is org-owned. This is the point |
 | Narrowing access | Change the *Installation* repository list, not the mint call |
 | Shutting the factory down | Uninstall the App. Every outstanding token dies within the hour |
@@ -384,9 +397,70 @@ Why the blind clone is the boundary, and why the check that proves it runs host-
 
 ---
 
-## GitLab as a ticket source
+## A GitHub App of the deployment
 
-The GitHub App above is for GitHub projects. A project whose ticket source is GitLab
+You do not need this section for your own install. Make an App for your organization as the
+procedure above says, and each project connects with it or with a token. Without the settings
+below nothing changes, and no page offers this choice.
+
+An operator of a deployment for many customers can offer one public App instead, so that a project
+on github.com connects with a GitHub sign-in and nothing pasted (tech-stack decision 100). Its
+private key reaches every repository the App is installed on, for every customer. Read the cost in
+[`design.md`](design.md) §7.1 item 7 first.
+
+| Setting | Value |
+|---|---|
+| `FACTORIAL_GITHUB_APP__APP_ID` | The App's number |
+| `FACTORIAL_GITHUB_APP__SLUG` | The App's name in its `github.com/apps/<slug>` URL, without `[bot]` |
+| `FACTORIAL_GITHUB_APP__PRIVATE_KEY` | The `.pem` as one line of base64. A secret |
+| `FACTORIAL_GITHUB_APP__WEBHOOK_SECRET` | A secret |
+| `FACTORIAL_GITHUB_APP__CLIENT_ID` | From the App's General page |
+| `FACTORIAL_GITHUB_APP__CLIENT_SECRET` | From the App's General page. GitHub shows it once. A secret |
+
+Set all six or none: the deployment does not start with some of them. A blank value is an unset
+one. The settings also take the PEM itself, but the image's `init` refuses a value with a line
+break, so use base64:
+
+```bash
+base64 < app.private-key.pem | tr -d '\n'
+```
+
+To set it up:
+
+1. Register the App on an organization, not a person, with **Any account** under "Where can this
+   GitHub App be installed". Set the permissions of [step 2](#step-2--set-the-repository-permissions)
+   without Administration: Contents, Issues and Pull requests read and write, Checks and Metadata
+   read. Never Workflows: every customer would hold an App that can change their CI.
+2. Set the **Callback URL** to `<FACTORIAL_AUTH__EXTERNAL_URL>/factorial/auth/github-app/callback`,
+   exactly. Leave "Request user authorization (OAuth) during installation" and Device Flow off: the
+   sign-in starts from the dashboard, and one that starts anywhere else proves nothing.
+   `FACTORIAL_AUTH__EXTERNAL_URL` must be set, or no page offers the sign-in.
+   Set the **Setup URL** to `<FACTORIAL_AUTH__EXTERNAL_URL>/factorial/auth/github-app/setup` and
+   tick "Redirect on update": **Connect to GitHub** installs the App first, and this return goes
+   on to the sign-in in the same trip.
+3. Make the webhook active, with the URL
+   `<FACTORIAL_AUTH__EXTERNAL_URL>/factorial/webhooks/github/apps/<app_id>`, the webhook secret and
+   content type `application/json`. Subscribe to Issues, Issue comment, Pull request, Pull request
+   review, Pull request review comment, Push and Check suite.
+4. Offer sandbox runtimes only. The deployment does not start with these settings and an
+   `@local_cli` entry in `FACTORIAL_RUNTIME__OFFERED`, and unset that list offers the host when
+   multi-org is off. While they are set, the worker starts and resumes nothing on the host, also for
+   a runtime made earlier: its ticket waits and says why. A host session that already runs is not
+   stopped, so end those first.
+5. Set the six values, and start the deployment again.
+
+A person then chooses **Factorial GitHub App** on Git source, signs in to GitHub, installs the App
+on the repositories they choose, and picks one that they administer. After a rename of the App,
+change `SLUG`. After a rename, or a move to another owner, start the deployment again, because it
+remembers the owner. If you remove the settings, the tickets of the projects that use the App are
+held until the settings return or the project connects another way.
+
+A project with an App of its own keeps working. One that pasted this App's own key reaches only the
+account that owns the App while these settings are set, since that key reaches every customer.
+
+## GitLab as the Git source
+
+The GitHub App above is for GitHub projects. A project whose Git source is GitLab
 does not use the App: it uses `FACTORIAL_GITLAB__*` and the project's `GITLAB_TOKEN`.
 See `docs/gitlab.md`. The App settings stay as they are for every GitHub project.
 
@@ -394,6 +468,22 @@ On GitLab, turn on "Remove all approvals when commits are added to the source br
 project's merge request settings. GitLab keeps an approval across a push otherwise, so an
 approval would carry over the push of a conflict fix that a person starts with the button. A
 conflict fix never starts by itself on GitLab, even with `onConflict` set.
+
+## GitHub Enterprise Server
+
+A project can use its own GitHub Enterprise Server instead of github.com. The server must be
+version 3.10 or later.
+
+1. Open the project's Git source form. Under **Additional configuration**, set the Server URL
+   (an origin such as `https://ghe.example.com`). If the server uses a private CA, paste the
+   CA certificate as PEM.
+2. Register a GitHub App on your own server. An App belongs to one server, so the github.com
+   App does not work. The App link in the form opens the registration page on your server and
+   fills the form.
+3. A server on a private network needs a host runtime. An E2B runtime cannot reach it, and
+   the run is refused if the server needs a private CA.
+
+The rules for the address are the same as for GitLab (decision 99 in `tech-stack.md`).
 
 ## Accounts and organizations
 

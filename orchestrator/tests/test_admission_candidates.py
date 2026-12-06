@@ -89,7 +89,7 @@ async def test_pull_requests_are_never_admitted_as_tickets() -> None:
         [[_issue(1), _issue(2, pull_request={"url": "https://api.github.test/pulls/2"}), _issue(3)]]
     )
     issues = await candidates.open_issues("acme/widgets")
-    assert [issue.number for issue in issues] == [1, 3]
+    assert [issue.key for issue in issues] == ["1", "3"]
 
 
 async def test_a_plain_issue_has_no_pull_request_key_and_survives() -> None:
@@ -100,7 +100,7 @@ async def test_a_plain_issue_has_no_pull_request_key_and_survives() -> None:
     exactly two spellings — key absent, or null — and both must admit."""
     candidates, _ = _candidates([[_issue(93)]])
     issues = await candidates.open_issues("acme/widgets")
-    assert [issue.number for issue in issues] == [93]
+    assert [issue.key for issue in issues] == ["93"]
 
 
 async def test_a_falsy_third_spelling_of_absence_still_admits() -> None:
@@ -111,7 +111,7 @@ async def test_a_falsy_third_spelling_of_absence_still_admits() -> None:
         [[_issue(95, pull_request=False), _issue(96, pull_request={"url": "x"})]]
     )
     issues = await candidates.open_issues("acme/widgets")
-    assert [issue.number for issue in issues] == [95]
+    assert [issue.key for issue in issues] == ["95"]
 
 
 async def test_a_null_pull_request_also_reads_as_a_plain_issue() -> None:
@@ -119,7 +119,7 @@ async def test_a_null_pull_request_also_reads_as_a_plain_issue() -> None:
     spellings of absence must stay admissible."""
     candidates, _ = _candidates([[_issue(94, pull_request=None)]])
     issues = await candidates.open_issues("acme/widgets")
-    assert [issue.number for issue in issues] == [94]
+    assert [issue.key for issue in issues] == ["94"]
 
 
 async def test_labels_normalise_to_the_same_shape_the_observer_produces() -> None:
@@ -153,7 +153,7 @@ async def test_paging_counts_the_raw_batch_not_the_survivors() -> None:
 
     issues = await candidates.open_issues("acme/widgets")
 
-    assert [issue.number for issue in issues] == [999]
+    assert [issue.key for issue in issues] == ["999"]
     assert [call["page"] for call in client.issues.calls] == [1, 2]
 
 
@@ -191,7 +191,7 @@ async def test_issue_listing_survives_payload_shapes_the_models_reject() -> None
 
     issues = await candidates.open_issues("acme/widgets")
 
-    assert [issue.number for issue in issues] == [45, 46]
+    assert [issue.key for issue in issues] == ["45", "46"]
     assert issues[0].title == ""
     assert issues[0].labels == frozenset({"bug"})
     assert issues[0].assignees == ("teammate",)
@@ -218,7 +218,7 @@ async def test_a_non_integer_number_skips_that_entry_only_and_says_so(
     with caplog.at_level(logging.WARNING, logger="orchestrator.github.observer"):
         issues = await candidates.open_issues("acme/widgets")
 
-    assert [issue.number for issue in issues] == [1, 3]
+    assert [issue.key for issue in issues] == ["1", "3"]
     assert any("forty-five" in record.getMessage() for record in caplog.records)
 
 
@@ -232,5 +232,5 @@ async def test_a_missing_number_is_skipped_loudly_too(
     with caplog.at_level(logging.WARNING, logger="orchestrator.github.observer"):
         issues = await candidates.open_issues("acme/widgets")
 
-    assert [issue.number for issue in issues] == [2]
+    assert [issue.key for issue in issues] == ["2"]
     assert any("no usable issue number" in record.getMessage() for record in caplog.records)

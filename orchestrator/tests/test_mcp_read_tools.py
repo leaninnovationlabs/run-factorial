@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from fastmcp.client.client import CallToolResult
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from orchestrator.adapters.keys import NUMERIC_KEYS
 from orchestrator.api.deps import settings_dependency
 from orchestrator.api.main import create_app
-from orchestrator.db.models import Event, TicketStatus
+from orchestrator.db.models import Event, TicketSource, TicketStatus
 from orchestrator.events import EventType
 from orchestrator.mcp_server.context import McpDeps
 from tests.api_harness import (
@@ -28,6 +31,8 @@ from tests.api_harness import (
     seed_project,
     seed_ticket,
 )
+from tests.reference_tracker import REFERENCE_KIND, ReferenceTracker, reference_entry
+from tests.tracker_entries import registered
 
 
 def _data(result: CallToolResult) -> dict[str, Any]:
@@ -112,6 +117,40 @@ async def test_the_production_ports_report_an_unconnected_project_rather_than_cr
     assert _data(detail)["repo"] == repo
 
 
+async def test_a_gitlab_failure_reading_a_pinned_lane_is_said_not_masked(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """As a GitHub failure there is: an error the service does not map reaches the client as
+    FastMCP's "Error calling tool", which says nothing."""
+    from dataclasses import replace
+
+    from orchestrator.db.models import TicketSource, TicketSourceKind
+    from orchestrator.gitlab.client import GitLabError
+    from tests.api_harness import port
+
+    class Down:
+        async def get(self, url: str, **params: object) -> object:
+            raise GitLabError(f"GET {url} failed: 502", status_code=502)
+
+        paginate = request = get
+
+    async with maker() as session:
+        _, token = await seed_mcp_token(session)
+        project = await seed_project(session)
+        ticket = await seed_ticket(session, project)
+        source = await session.get_one(TicketSource, ticket.ticket_source_id)
+        source.kind = TicketSourceKind.GITLAB
+        repo = project.github_repo
+        await session.commit()
+    settings = mcp_settings()
+    app = create_app(mcp=replace(mcp_deps_for(settings, maker), gitlab=port(Down())))
+    app.dependency_overrides[settings_dependency] = lambda: settings
+
+    async with mcp_client(app, token) as client:
+        with pytest.raises(ToolError, match="couldn't read the pinned process file"):
+            await client.call_tool("factorial_config_read", {"project": repo, "process": "p"})
+
+
 async def test_an_issue_that_is_not_a_ticket_needs_a_github_connection(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -128,6 +167,94 @@ async def test_an_issue_that_is_not_a_ticket_needs_a_github_connection(
             await client.call_tool("factorial_ticket_get", {"ticket": f"{repo}#8"})
         with pytest.raises(ToolError, match="No ticket has ID"):
             await client.call_tool("factorial_ticket_get", {"ticket": "id:999999"})
+
+
+async def test_a_ticket_ref_in_another_spelling_of_a_number_names_no_ticket(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """`#012`, `#0` and a 13-digit number resolved through `int()` before keys were text. Each
+    would now name a different or no issue, so the tool refuses all of them."""
+    async with maker() as session:
+        _, token = await seed_mcp_token(session)
+        project = await seed_project(session)
+        await seed_ticket(session, project, external_key="12")
+        name, repo = project.name, project.github_repo
+        await session.commit()
+    app = build_mcp_app(mcp_settings(), maker)
+
+    async with mcp_client(app, token) as client:
+        for ref in (f"{repo}#012", f"{repo}##12", "#012", "#0", "1" * 13):
+            with pytest.raises(ToolError, match="can't read the ticket ref"):
+                await client.call_tool("factorial_ticket_get", {"ticket": ref, "project": name})
+        got = await client.call_tool("factorial_ticket_get", {"ticket": f"{repo}#12"})
+
+    assert _data(got)["ticket"]["ref"] == f"{repo}#12"
+
+
+async def _tracked(session: AsyncSession, *, ref: str, key: str) -> tuple[str, int]:
+    """A project whose tickets are on the reference tracker at `ref`, with one admitted."""
+    project = await seed_project(session)
+    session.add(TicketSource(project_id=project.id, kind=REFERENCE_KIND, external_ref=ref))
+    await session.flush()
+    ticket = await seed_ticket(session, project, external_key=key)
+    return project.name, ticket.id
+
+
+async def test_a_ticket_ref_is_read_by_the_projects_grammar(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A bare key is read by the project's own tracker: `REF-12` on the reference tracker, where
+    `#12` and `12` name no ticket."""
+    with registered(reference_entry(ReferenceTracker())):
+        async with maker() as session:
+            _, token = await seed_mcp_token(session)
+            name, ticket_id = await _tracked(session, ref="REF", key="REF-12")
+            await session.commit()
+        app = build_mcp_app(mcp_settings(), maker)
+
+        async with mcp_client(app, token) as client:
+            got = await client.call_tool(
+                "factorial_ticket_get", {"ticket": "REF-12", "project": name}
+            )
+            for ref in ("#12", "12"):
+                with pytest.raises(ToolError, match="can't read the ticket ref"):
+                    await client.call_tool("factorial_ticket_get", {"ticket": ref, "project": name})
+
+    assert _data(got)["ticket"]["ticket_id"] == ticket_id
+
+
+@pytest.mark.parametrize(
+    "numbered", [False, True], ids=["own-keys", "numbers-under-a-repository-shaped-reference"]
+)
+async def test_a_ticket_is_read_back_by_the_ref_an_output_gave(
+    maker: async_sessionmaker[AsyncSession], numbered: bool
+) -> None:
+    """A client reuses the ref an output returns. For a tracker that hosts no code too, with its
+    own keys or with numbers under a reference shaped like a repository, that ref reads back as
+    the same ticket."""
+    # One no other project reads from: the test database is never truncated.
+    tag = f"R{uuid4().hex[:8].upper()}"
+    reference, key = (f"acme/{tag.lower()}", "12") if numbered else (tag, f"{tag}-12")
+    entry = reference_entry(ReferenceTracker())
+    with registered(replace(entry, keys=NUMERIC_KEYS) if numbered else entry):
+        async with maker() as session:
+            _, token = await seed_mcp_token(session)
+            name, ticket_id = await _tracked(session, ref=reference, key=key)
+            await session.commit()
+        app = build_mcp_app(mcp_settings(), maker)
+
+        async with mcp_client(app, token) as client:
+            (listed,) = _data(
+                await client.call_tool("factorial_tickets_list", {"project": name})
+            )["tickets"]
+            got = await client.call_tool("factorial_ticket_get", {"ticket": listed["ref"]})
+            again = await client.call_tool(
+                "factorial_ticket_get", {"ticket": _data(got)["ticket"]["ref"]}
+            )
+
+    assert listed["ref"] == f"{reference}#{key}"
+    assert _data(got)["ticket"]["ticket_id"] == ticket_id
+    assert _data(again)["ticket"]["ticket_id"] == ticket_id
 
 
 async def test_the_dashboard_tool_answers_the_route_body(
@@ -219,8 +346,39 @@ async def test_a_gitlab_project_is_read_with_the_gitlab_run_bot_fence(
         )
         bindings = await tc.bindings(project)
         assert bindings is not None
-        source = bindings.snapshot(project.github_repo, "7")
+        source = bindings.snapshot("7")
         assert isinstance(source, CompositeStateSource)
         assert source.tracker.is_delivery_author("project_42_bot_0a1b2c")
         assert source.forge.is_delivery_author("project_42_bot_0a1b2c")
         await session.rollback()
+
+
+@pytest.mark.parametrize(
+    ("kind", "where"),
+    [
+        ("github", "Review the pull request on GitHub."),
+        ("gitlab", "Review the merge request on GitLab."),
+    ],
+)
+async def test_a_ticket_at_a_gate_says_where_the_review_is(
+    maker: async_sessionmaker[AsyncSession], kind: str, where: str
+) -> None:
+    from orchestrator.db.models import TicketSource
+
+    async with maker() as session:
+        _, token = await seed_mcp_token(session)
+        project = await seed_project(session)
+        ticket = await seed_ticket(
+            session, project, external_key="7", status=TicketStatus.WAITING_GATE
+        )
+        (await session.get_one(TicketSource, ticket.ticket_source_id)).kind = kind
+        name = project.name
+        await session.commit()
+    app = build_mcp_app(mcp_settings(), maker)
+
+    async with mcp_client(app, token) as client:
+        listed = await client.call_tool("factorial_tickets_list", {"project": name})
+        got = await client.call_tool("factorial_ticket_get", {"ticket": f"id:{ticket.id}"})
+
+    assert [row["next_action"] for row in _data(listed)["tickets"]] == [where]
+    assert _data(got)["next_actions"] == [where]

@@ -5,15 +5,18 @@
  * it does not list, so these rules only keep the page from asking.
  *
  * A fourth choice, the sandbox key, matters only on the cloud sandbox: a type whose `@e2b` offer
- * the Factorial-managed key covers may run on it (no key and no template to store) or on the
- * organization's own. The Sandbox step shows the cloud sandbox as two cards, one per key
- * (`SandboxCard`), over the same stored choice. The caller passes the covered offers it may use
+ * the Factorial Managed Key covers may run on it (no key and no template to store) or on the
+ * organization's own. The Sandbox step shows the cloud sandbox as one card per key (`SandboxCard`),
+ * over the same stored choice. Where the organization has weekly hours on the managed key and it
+ * covers the choice, only the chosen key's card shows, and a button switches between them. The
+ * caller passes the covered offers it may use
  * (none when the organization's limit is 0 or unknown). `reconcile` derives the effective key:
- * managed unless the person picked the own card (`keyPicked`), and always own where the list does
- * not cover the choice. A forced own is never kept as the person's pick.
+ * managed unless the person picked the own card (`keyPicked`), and always own where the list
+ * does not cover the choice. A forced own is never kept as the person's pick.
  */
 
 import type { RuntimeType } from "../../api/types";
+import { plural } from "../../format";
 import type { Role } from "../../status";
 import type { RadioOption } from "../ui";
 import {
@@ -31,6 +34,14 @@ export type Auth = "api_key" | "subscription" | "bedrock_commercial" | "bedrock_
 export type Sandbox = "host" | "cloud" | "self_hosted";
 export type SandboxKey = "managed" | "own";
 export type Choice = { cli: Cli; auth: Auth; sandbox: Sandbox; sandboxKey: SandboxKey };
+/** Whose Claude key a `claude_api` runtime runs on (decision 105). */
+export type ModelKey = "own" | "managed";
+
+/** The model key the choice stores: managed only where the deployment lends its Claude key and
+ *  the choice is a Claude API runtime. */
+export function effectiveModelKey(choice: Choice, lent: boolean, picked: ModelKey): ModelKey {
+  return lent && typeFor(choice.cli, choice.auth) === "claude_api" ? picked : "own";
+}
 
 export interface CardInfo<T extends string> {
   value: T;
@@ -75,6 +86,25 @@ export function authCards(cli: Cli): CardInfo<Auth>[] {
   ];
 }
 
+/** The Authentication tile a person sees: the four ways to sign in, and Factorial's Claude key
+ *  beside the API key, which is an API key runtime that stores no key (`model_key: managed`). */
+export type AuthTile = Auth | "factorial_key";
+
+export function authTiles(cli: Cli, lent: boolean, states: Record<Auth, CardState>): RadioOption[] {
+  const cards = authCards(cli);
+  const options = cardOptions(cards, states);
+  if (!(lent && cli === "claude" && states.api_key.enabled)) return options;
+  const ours = optionOf<AuthTile>(
+    {
+      value: "factorial_key",
+      label: "Factorial Managed Key",
+      description: "Model credit included with your plan. No key to store.",
+    },
+    states.api_key,
+  );
+  return [ours, ...options];
+}
+
 export type SandboxCard = "host" | "managed" | "own" | "self_hosted";
 
 const SANDBOX_LABELS: Record<SandboxCard, string> = {
@@ -84,8 +114,8 @@ const SANDBOX_LABELS: Record<SandboxCard, string> = {
   self_hosted: "Self-hosted sandbox",
 };
 
-/** `limit` is the organization's on the managed key. */
-function sandboxCards(limit: number): CardInfo<SandboxCard>[] {
+/** `limit` and `hours` are the organization's on the managed key. */
+function sandboxCards(limit: number, hours: number | null | undefined): CardInfo<SandboxCard>[] {
   const card = (value: SandboxCard, description: string) => ({
     value,
     label: SANDBOX_LABELS[value],
@@ -95,7 +125,7 @@ function sandboxCards(limit: number): CardInfo<SandboxCard>[] {
     card("host", "The agent runs on the machine that runs Factorial, and can read its files."),
     card(
       "managed",
-      `Runs in Factorial's sandbox account. No setup. Your organization gets ${runCount(limit)} at a time.`,
+      `Runs in Factorial's sandbox account. No setup. ${hoursLead(hours) || "Your organization gets "}${runCount(limit)} at a time.`,
     ),
     card("own", "Runs in your E2B account, with your limits and your template builds."),
     card("self_hosted", "A sandbox in your own infrastructure."),
@@ -301,16 +331,26 @@ export function runCount(limit: number): string {
   return limit === 1 ? "1 run" : `${limit} runs`;
 }
 
+export function hasHours(hours: number | null | undefined): hours is number {
+  return hours != null && hours > 0;
+}
+
+/** "20 hours a week, ", or nothing where the organization has no hours to name. */
+export function hoursLead(hours: number | null | undefined): string {
+  return hasHours(hours) ? `${plural(hours, "hour")} a week, ` : "";
+}
+
 /** The summary's note under a managed choice. */
-export function managedLimitNote(limit: number): string {
-  return `Up to ${runCount(limit)} at a time for this organization.`;
+export function managedLimitNote(limit: number, hours: number | null | undefined): string {
+  const lead = hoursLead(hours);
+  return `${lead}${lead ? "up" : "Up"} to ${runCount(limit)} at a time for this organization.`;
 }
 
 /** A managed runtime's row on its own page, which cannot name the limit while it is unknown. */
-export function managedKeyMeta(limit: number | null): string {
+export function managedKeyMeta(limit: number | null, hours: number | null | undefined): string {
   return limit === null || limit <= 0
     ? "Provided by Factorial."
-    : `Provided by Factorial. ${runCount(limit)} at a time.`;
+    : `Provided by Factorial. ${hoursLead(hours)}${runCount(limit)} at a time.`;
 }
 
 export type CodexSignIn = "chatgpt" | "paste";
@@ -323,10 +363,11 @@ export function deferredLogin(type: RuntimeType | null, codexSignIn: CodexSignIn
 
 /** What a create or a key check sends as `details`: the sandbox, and for Bedrock the region and
  *  model of the chosen partition. */
-export function detailsFor(choice: Choice): Record<string, unknown> {
+export function detailsFor(choice: Choice, modelKey: ModelKey = "own"): Record<string, unknown> {
   const isolation = ISOLATION_FOR[choice.sandbox];
   const details: Record<string, unknown> = isolation === null ? {} : { isolation };
   if (usesManagedKey(choice)) details.sandbox_key = "managed";
+  if (modelKey === "managed") details.model_key = "managed";
   const partition = (Object.keys(PARTITION_AUTH) as BedrockPartition[]).find(
     (each) => PARTITION_AUTH[each] === choice.auth,
   );
@@ -337,10 +378,19 @@ export function detailsFor(choice: Choice): Record<string, unknown> {
 }
 
 /** The credential names the page asks for. */
-export function fieldsFor(choice: Choice, codexSignIn: CodexSignIn): string[] {
+export function fieldsFor(
+  choice: Choice,
+  codexSignIn: CodexSignIn,
+  modelKey: ModelKey = "own",
+): string[] {
   const type = typeFor(choice.cli, choice.auth);
   const names: string[] = [];
-  if (type !== null && requiresStoredCredential(type) && !deferredLogin(type, codexSignIn)) {
+  if (
+    type !== null &&
+    modelKey === "own" &&
+    requiresStoredCredential(type) &&
+    !deferredLogin(type, codexSignIn)
+  ) {
     names.push(credentialNameFor(type));
   }
   if (choice.sandbox === "cloud" && !usesManagedKey(choice)) names.push(E2B_CREDENTIAL);
@@ -387,12 +437,14 @@ function managedState(managed: ReadonlySet<string>, choice: Choice, cloud: CardS
 }
 
 /** The Sandbox step's cards. The managed card is there only when the organization may use the
- *  managed key: a limit above 0, and a deployment whose key covers some offer. */
+ *  managed key: a limit above 0, and a deployment whose key covers some offer. Where one
+ *  card stands for the key, the own card comes in its place once the own key is chosen. */
 export function sandboxCardOptions(
   states: Record<Sandbox, CardState>,
   managed: ReadonlySet<string>,
   limit: number | null,
   choice: Choice,
+  hours?: number | null,
 ): RadioOption[] {
   const hasManaged = limit !== null && limit > 0 && managed.size > 0;
   const flat: Record<SandboxCard, CardState> = {
@@ -401,9 +453,18 @@ export function sandboxCardOptions(
     own: states.cloud,
     self_hosted: states.self_hosted,
   };
-  return sandboxCards(limit ?? 0)
-    .filter((card) => (card.value === "managed" ? hasManaged : flat[card.value].enabled))
+  const hidden =
+    hasManaged && flat.managed.enabled && hasHours(hours) ? otherKey(choice.sandboxKey) : null;
+  return sandboxCards(limit ?? 0, hours)
+    .filter(
+      (card) =>
+        card.value !== hidden && (card.value === "managed" ? hasManaged : flat[card.value].enabled),
+    )
     .map((card) => optionOf(card, flat[card.value]));
+}
+
+export function otherKey(key: SandboxKey): SandboxKey {
+  return key === "managed" ? "own" : "managed";
 }
 
 function labelOf<T extends string>(cards: readonly CardInfo<T>[], value: T): string {

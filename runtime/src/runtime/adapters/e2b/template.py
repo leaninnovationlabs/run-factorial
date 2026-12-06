@@ -3,7 +3,10 @@
 Each installs one exact version of one CLI with its updater off, and says which: the version is
 in the template's name and in `FACTORIAL_CLI_VERSION`. E2B's own `claude` and `codex` templates
 are not the base: they carry whatever CLI was latest when E2B last rebuilt them. Each also
-installs a pinned `glab` for the GitLab agents. No template holds a credential.
+installs a pinned `glab` for the GitLab agents, rootless Docker the agent's first `docker` call
+starts, Postgres the agent starts with `pg-start`, and Playwright's headless Chromium. Nothing
+of the three runs until an agent uses it, and none gives the agent root (decision 115). No
+template holds a credential.
 `python -m orchestrator.e2b_template` builds them from settings.
 """
 
@@ -31,6 +34,19 @@ NODE_VERSION: Final = "22.23.4"
 #: The GitLab starter agents open merge requests with glab. An exact release, checked against its
 #: published sums, so a build does not drift with whatever release is latest.
 GLAB_VERSION: Final = "1.123.0"
+
+#: An exact docker-ce release from Docker's apt repository, its key checked by fingerprint.
+DOCKER_VERSION: Final = "5:29.10.1-1~debian.12~bookworm"
+DOCKER_KEY_FINGERPRINT: Final = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+#: Debian bookworm's Postgres: no third-party apt source.
+POSTGRES_MAJOR: Final = "15"
+#: Each Playwright release pins one Chromium build; a repo pinning another release downloads its
+#: own, which needs Playwright's download host in the project's egress list.
+PLAYWRIGHT_VERSION: Final = "1.65.2"
+PLAYWRIGHT_BROWSERS: Final = "/opt/ms-playwright"
+#: Fixed so the runner can pass it through `env -i` and every client finds the agent's daemon.
+DOCKER_RUN_DIR: Final = f"/home/{AGENT_USER}/.docker/run"
+DOCKER_HOST: Final = f"unix://{DOCKER_RUN_DIR}/docker.sock"
 
 #: Both CLIs carry their own roots; earlier releases trust the compromised eMudhra chains.
 MIN_VERSIONS: Final = {"claude": "2.1.304", "codex": "0.164.0"}
@@ -157,6 +173,116 @@ def _install_glab(version: str) -> str:
     )
 
 
+def _install_docker() -> str:
+    """Rootless only: the agent is in no docker group, because that group is root (decision 25)."""
+    key = "/etc/apt/keyrings/docker.asc"
+    return (
+        "set -eu; install -m 0755 -d /etc/apt/keyrings"
+        f" && curl -fsSL https://download.docker.com/linux/debian/gpg -o {key}"
+        f" && gpg --show-keys --with-colons {key}"
+        f" | grep -q '^fpr:::::::::{DOCKER_KEY_FINGERPRINT}:'"
+        f' && echo "deb [arch=amd64 signed-by={key}] https://download.docker.com/linux/debian'
+        ' bookworm stable" > /etc/apt/sources.list.d/docker.list'
+        " && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y"
+        " --no-install-recommends"
+        f" docker-ce={DOCKER_VERSION} docker-ce-cli={DOCKER_VERSION}"
+        f" docker-ce-rootless-extras={DOCKER_VERSION}"
+        " containerd.io docker-compose-plugin uidmap slirp4netns iptables procps"
+        " && rm -rf /var/lib/apt/lists/*"
+        # The root daemon would only hold memory: nothing but root could use its socket.
+        " && { systemctl disable --now docker.service docker.socket containerd.service || true; }"
+        # Debian grants these by file capability, which an image layer can drop; setuid is
+        # their documented fallback, and rootless Docker cannot map its users without them.
+        " && chmod u+s /usr/bin/newuidmap /usr/bin/newgidmap"
+        # The sandbox's tun device is root-only; slirp4netns opens it as the agent to give the
+        # daemon its own network. Set now for the snapshot, and by tmpfiles for any later boot.
+        " && mkdir -p /dev/net && { [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200; }"
+        " && chmod 0666 /dev/net/tun"
+        " && echo 'z /dev/net/tun 0666 - - -' > /etc/tmpfiles.d/factorial-tun.conf"
+        " && for f in /etc/subuid /etc/subgid; do"
+        f" grep -q '^{AGENT_USER}:' $f || echo '{AGENT_USER}:100000:65536' >> $f; done"
+        # No systemd user slice exists for the daemon to put containers in; without cgroups
+        # they run with the sandbox's own limits only.
+        f" && install -d -o {AGENT_USER} -g {AGENT_USER} /home/{AGENT_USER}/.config"
+        f" /home/{AGENT_USER}/.config/docker"
+        f" && echo '{{\"exec-opts\":[\"native.cgroupdriver=cgroupfs\"]}}'"
+        f" > /home/{AGENT_USER}/.config/docker/daemon.json"
+        f" && chown {AGENT_USER}:{AGENT_USER} /home/{AGENT_USER}/.config/docker/daemon.json"
+        f" && printf '%s\\n' {_shell_lines(_DOCKER_SHIM)} > /usr/local/bin/docker"
+        " && chmod 0755 /usr/local/bin/docker"
+        ' && test "$(command -v docker)" = /usr/local/bin/docker'
+    )
+
+
+#: Starts the agent's rootless daemon on first use, then hands over to the real client.
+_DOCKER_SHIM: Final = (
+    "#!/bin/sh",
+    f'export XDG_RUNTIME_DIR="{DOCKER_RUN_DIR}" DOCKER_HOST="${{DOCKER_HOST:-{DOCKER_HOST}}}"',
+    'if [ "$(id -u)" != 0 ] && [ ! -S "$XDG_RUNTIME_DIR/docker.sock" ]; then',
+    '  mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR"',
+    '  export PATH="$PATH:/usr/sbin:/sbin"',
+    '  nohup dockerd-rootless.sh > "$XDG_RUNTIME_DIR/dockerd.log" 2>&1 &',
+    '  i=0; while [ ! -S "$XDG_RUNTIME_DIR/docker.sock" ] && [ $i -lt 60 ]; do',
+    "    sleep 0.5; i=$((i+1))",
+    "  done",
+    "fi",
+    'exec /usr/bin/docker "$@"',
+)
+
+#: `pg-start`: one cluster in the agent's home, trust on localhost only, socket in /tmp.
+_PG_START: Final = (
+    "#!/bin/sh",
+    "set -eu",
+    f"bin=/usr/lib/postgresql/{POSTGRES_MAJOR}/bin",
+    'data="${PGDATA:-$HOME/.pgdata}"',
+    '[ -f "$data/PG_VERSION" ] || "$bin/initdb" -D "$data" -U postgres --auth=trust > /dev/null',
+    '"$bin/pg_ctl" -D "$data" status > /dev/null 2>&1 || "$bin/pg_ctl" -D "$data" -w start \\',
+    '  -o "-k /tmp -c listen_addresses=localhost" -l "$data/server.log"',
+    'echo "postgres running: postgresql://postgres@localhost:5432/postgres"',
+)
+
+
+def _shell_lines(lines: tuple[str, ...]) -> str:
+    return " ".join("'" + line.replace("'", "'\\''") + "'" for line in lines)
+
+
+def _install_postgres() -> str:
+    return (
+        "set -eu; mkdir -p /etc/postgresql-common"
+        # No cluster of root's: the agent starts its own.
+        " && echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf"
+        # Keep that file: dpkg would otherwise stop the build to ask about it.
+        " && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y"
+        " --no-install-recommends -o Dpkg::Options::=--force-confold"
+        f" postgresql-{POSTGRES_MAJOR} && rm -rf /var/lib/apt/lists/*"
+        " && { systemctl disable postgresql.service || true; }"
+        f" && printf '%s\\n' {_shell_lines(_PG_START)} > /usr/local/bin/pg-start"
+        " && chmod 0755 /usr/local/bin/pg-start"
+        # Every tool on PATH, the server's too: an agent reaches for pg_ctl and initdb by name.
+        f" && for b in /usr/lib/postgresql/{POSTGRES_MAJOR}/bin/*; do"
+        ' ln -sf "$b" /usr/local/bin/; done'
+    )
+
+
+def _install_chromium() -> str:
+    """The headless shell only, a third of the full browser: a sandbox has no screen."""
+    return (
+        f"set -eu; PLAYWRIGHT_BROWSERS_PATH={PLAYWRIGHT_BROWSERS}"
+        f" npx -y playwright@{PLAYWRIGHT_VERSION} install --with-deps --only-shell chromium"
+        f" && chmod -R a+rX {PLAYWRIGHT_BROWSERS} && rm -rf /root/.npm /var/lib/apt/lists/*"
+        # Where Playwright looks with no PLAYWRIGHT_BROWSERS_PATH: a template's ENV does not
+        # reach every command, so the browser must not depend on it.
+        f" && install -d -o {AGENT_USER} -g {AGENT_USER} /home/{AGENT_USER}/.cache"
+        f" && ln -sfn {PLAYWRIGHT_BROWSERS} /home/{AGENT_USER}/.cache/ms-playwright"
+        # The name an agent tries first; the shell's folder carries Playwright's version.
+        f" && shell=$(find {PLAYWRIGHT_BROWSERS} -type f -perm -u+x"
+        r" \( -name chrome-headless-shell -o -name headless_shell \))"
+        ' && { [ "$(printf %s "$shell" | grep -c .)" = 1 ]'
+        ' || { echo "expected one headless shell, found: $shell" >&2; exit 1; }; }'
+        ' && ln -sf "$shell" /usr/local/bin/chromium && test -x /usr/local/bin/chromium'
+    )
+
+
 def link_native(version: str, link: str = CODEX_NATIVE) -> str:
     """Links the codex binary npm vendors at `link`, for a session to run. A change
     in npm's layout, or a binary of another version, fails the build rather than a run."""
@@ -183,7 +309,7 @@ def definition(harness: str, version: str) -> TemplateBuilder:
     return (
         Template()
         .from_base_image()
-        .apt_install(["tmux", "ca-certificates"], no_install_recommends=True)
+        .apt_install(["tmux", "ca-certificates", "gnupg"], no_install_recommends=True)
         .run_cmd(_OS_STORE_GUARD, user="root")
         # Its own layer: joined into the steps below, its `set -eu;` would let the `&&` chain
         # before it fail without failing the build.
@@ -191,5 +317,17 @@ def definition(harness: str, version: str) -> TemplateBuilder:
         # `useradd`, not `set_user`: that would also make the agent the template's default user,
         # and every command here names its user explicitly.
         .run_cmd(steps, user="root")
-        .set_envs({"DISABLE_AUTOUPDATER": "1", "FACTORIAL_CLI_VERSION": version})
+        # After the user exists (subuid) and after Node (npx); before the CLI would be better for
+        # the layer cache, but every build skips the cache anyway.
+        .run_cmd(_install_docker(), user="root")
+        .run_cmd(_install_postgres(), user="root")
+        .run_cmd(_install_chromium(), user="root")
+        .set_envs(
+            {
+                "DISABLE_AUTOUPDATER": "1",
+                "FACTORIAL_CLI_VERSION": version,
+                "DOCKER_HOST": DOCKER_HOST,
+                "PLAYWRIGHT_BROWSERS_PATH": PLAYWRIGHT_BROWSERS,
+            }
+        )
     )

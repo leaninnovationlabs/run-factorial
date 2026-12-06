@@ -1,7 +1,8 @@
 """The tick's shared context: per-tick state (`_Tick`, `_Plan`), the
 evaluation-read guard (`_observed`), row loaders, and the outcome/retry policy readers every
-step kind consumes. It imports only `context` from the worker package, so every step module can
-import it."""
+step kind consumes. From the worker package it imports only `context`, `run_credentials` and
+`sandbox_limit`, and none of them imports it or a step module at run time (`run_credentials`
+imports nothing from the package), so every step module can import it."""
 
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.adapters.bindings import Bindings, ForgePort
+from orchestrator.adapters.bindings import CodeWrites, ForgePort, ProjectBindings, TicketWrites
 from orchestrator.config import (
     ActionStep,
     AgentStep,
@@ -49,7 +50,8 @@ from orchestrator.github import (
 )
 from orchestrator.logs import keep, note
 from orchestrator.predicates import EvalContext, Unmet
-from orchestrator.worker.context import Projector, ReconcileDeps
+from orchestrator.worker.context import ReconcileDeps
+from orchestrator.worker.run_credentials import release_orphan
 from orchestrator.worker.sandbox_limit import LimitReached
 from runtime.contract import (
     RunStatus,
@@ -162,8 +164,8 @@ class Launch:
     step: str
     attempt: int
     repo: str
-    #: Releases the run's credential with the run (`ForgePort.release_run_credential`); None
-    #: where the tick had no binding.
+    #: Releases the run's code-host credential with the run (`release_orphan`); None where the
+    #: tick had no binding.
     forge: ForgePort | None
 
 
@@ -221,16 +223,7 @@ async def _cancel_orphan(launch: Launch) -> None:
             launch.ticket_id,
             launch.runtime_run_id,
         )
-    if launch.forge is None:
-        return
-    try:
-        await launch.forge.release_run_credential(launch.repo, launch.step_run_id)
-    except Exception:
-        logger.exception(
-            "ticket id=%s: could not release the run credential for run %s",
-            launch.ticket_id,
-            launch.step_run_id,
-        )
+    await release_orphan(launch)
 
 
 @dataclass(slots=True)
@@ -260,7 +253,7 @@ class _Tick:
     lease_owner: str
     lease_ttl: timedelta
     #: The project's tracker and forge. Required for a live tick.
-    bindings: Bindings | None = None
+    bindings: ProjectBindings | None = None
     #: The pass's launch registry (decision 87); None where nothing settles it, as in tests that
     #: call `reconcile_ticket` directly.
     launches: Launches | None = None
@@ -271,15 +264,17 @@ class _Tick:
     #: or generation: the window is read off the gate's runs, which those change.
     conflict_windows: dict[str, ConflictFix | None] = field(default_factory=dict)
 
-    def host(self) -> Bindings:
+    def host(self) -> ProjectBindings:
         """The tracker/forge pair this tick observed through."""
         if self.bindings is None:
             raise RuntimeError(f"project {self.project.name!r} has no tracker/forge binding")
         return self.bindings
 
-    def projector(self) -> Projector:
-        """The host's projector for this ticket's repo."""
-        return self.host().projector(self.project.github_repo)  # type: ignore[return-value]
+    def ticket_writes(self) -> TicketWrites:
+        return self.host().ticket_writes()
+
+    def code_writes(self) -> CodeWrites:
+        return self.host().code_writes()
 
     async def emit(
         self, event_type: EventType, *, run: StepRun | None = None, **details: object

@@ -2,7 +2,10 @@
 
 Vendor-free — a branch on the remote and a PR in the listing look the same whatever harness
 pushed them. Parameterised by the `Cli` seam, the run's bot login (`ENV_BOT_LOGIN`), and where
-git finds the run's repository (`git_at`).
+git finds the run's repository (`git_at`). A run whose ticket is outside the repository its
+code-host token covers (`ENV_TICKET_PATH` is set and is not `forge`) has no issue comment to
+find, since no path reaches that ticket from the run; its branches and pull requests are still
+the code host's.
 
 With nothing declared this is best effort and informational only — the orchestrator accepts a
 step on its postconditions, never on this (design.md §2.4) — so every failure is swallowed.
@@ -22,6 +25,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol
 from urllib.parse import quote
 
+from runtime.adapters._cli.forge import run_forge
 from runtime.adapters._cli.process import GH_BIN
 from runtime.contract import (
     SELECTOR_MARKER,
@@ -36,6 +40,7 @@ from runtime.contract import (
 )
 from runtime.gitlab_delivery import gitlab_delivery_author
 from runtime.hostgit import NO_TOKEN, remote_url
+from runtime.ticket_command import ENV_TICKET_PATH, PATH_FORGE
 
 if TYPE_CHECKING:
     from runtime.adapters._cli.process import Cli
@@ -330,9 +335,8 @@ async def _remote_branches(
 
 
 def _gitlab_host(env: Mapping[str, str]) -> str | None:
-    # The key clone and push switch on; only a GitLab run is given it.
-    host = env.get("GIT_HTTP_HOST") or ""
-    return host if host and host != "github.com" else None
+    kind, host = run_forge(env)
+    return host if kind == "gitlab" else None
 
 
 def _curl_tls_args(env: Mapping[str, str]) -> tuple[str, ...]:
@@ -465,7 +469,15 @@ async def _discover_comment(
     party pasting the marker during the run cannot forge delivery). A blank `bot_login` fails
     closed. PR and BRANCH expectations stay unfenced on purpose: the reject → rework flow
     reuses the same pull request as the delivery vehicle.
+
+    Off the code host an issue comment is never found: the code repository's issue of the same
+    number is another issue, and a marker posted there is not delivery. An empty path is a run
+    spawned before the ticket values, whose ticket is the code repository's.
     """
+    # Stripped as the command strips it, so the two cannot take different paths.
+    path = env.get(ENV_TICKET_PATH, "").strip()
+    if expectation.where != WHERE_PR and path and path != PATH_FORGE:
+        return []
     host = _gitlab_host(env)
     if not bot_login and host is None:
         return []

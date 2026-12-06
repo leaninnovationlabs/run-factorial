@@ -30,6 +30,10 @@ def _client(**results: CommandOutput) -> FakeSandboxClient:
         "# client-log": CommandOutput(0, "CONNECTED\nCUT BrokenPipeError\n", ""),
         "# peer-listening": CommandOutput(0, "LISTEN 0 5 127.0.0.1:9091 0.0.0.0:*\n", ""),
         "# protected": CommandOutput(0, "fs.protected_regular = 2\n", ""),
+        **{
+            f"# tool-{word}": CommandOutput(0, f"{word}\n", "")
+            for word in ("docker", "no-docker-group", "postgres", "chromium")
+        },
         **results,
     }
     return client
@@ -40,7 +44,7 @@ async def test_the_smoke_passes_when_every_probe_reads_as_contained() -> None:
 
     verdict = await containment_smoke(client, "tmpl", fetch=_fetch, patience=0)
 
-    assert verdict == ContainmentVerdict(True, True, True, True, True)
+    assert verdict == ContainmentVerdict(True, True, True, True, True, True)
     assert verdict.ok
     sandbox = next(iter(client.sandboxes.values()))
     assert sandbox.options.template == "tmpl"
@@ -57,6 +61,7 @@ async def test_each_probe_that_reads_wrong_fails_only_its_own_field() -> None:
         "# preview-local": ("preview_serves", CommandOutput(28, "", "timeout")),
         "# client-log": ("declared_port_cut", CommandOutput(0, "CONNECTED\nALIVE b'ping'\n", "")),
         "# agent-local": ("undeclared_port_closed", CommandOutput(28, "", "down")),
+        "# tool-no-docker-group": ("tools_ready", CommandOutput(0, "", "")),
     }
     for marker, (field_name, output) in cases.items():
         verdict = await containment_smoke(

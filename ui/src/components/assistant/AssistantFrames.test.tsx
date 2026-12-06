@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 /**
  * The conversation's frames beside the Drawer: the small window that floats over the page, and
- * the bar it collapses to. One conversation and one draft, whichever frame draws them.
+ * the bar it collapses to. One conversation and one draft, whichever frame draws them, and a file
+ * dropped on any of them attaches to that draft.
  */
 
 import { act } from "react";
 import { Link } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { api } from "../../api/client";
 import { byText, click, type Mounted, press, settle, type } from "../../testDom";
 import { BELOW_XL, PHONE } from "../ui/media";
 import { AssistantDock, useAssistant } from "./AssistantProvider";
@@ -457,5 +459,118 @@ describe("the bar", () => {
     await until(() => mini());
     await click(named(mini(), "Minimize"));
     expect(bar()?.textContent).not.toContain("New reply");
+  });
+});
+
+describe("a file dropped on the assistant", () => {
+  const png = new File([new Uint8Array([1])], "shot.png", { type: "image/png" });
+  const OVERLAY = "Drop files to attach";
+
+  function drag(kind: string) {
+    const event = new Event(kind, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "dataTransfer", {
+      value: { types: ["Files"], files: [png], dropEffect: "none" },
+    });
+    return event;
+  }
+  async function fire(target: EventTarget | null, event: Event) {
+    await act(async () => {
+      target?.dispatchEvent(event);
+    });
+    return event;
+  }
+  const chips = (scope: ParentNode | null) =>
+    [...(scope?.querySelectorAll("[data-file-chip]") ?? [])].map((chip) => chip.textContent);
+  const page = () => document.querySelector<HTMLElement>("[data-assistant-chat]");
+
+  async function onPage(options?: Parameters<typeof stubChatApi>[0]) {
+    stubChatApi({ items: ANSWERED, ...options });
+    view = (await mountInAssistant(<Opener />, { at: "/assistant" })).view;
+    await until(() => page()?.textContent?.includes("which tickets are blocked?"));
+    return page();
+  }
+  const FRAMES: Record<string, (options?: Parameters<typeof stubChatApi>[0]) => Promise<unknown>> =
+    {
+      page: onPage,
+      drawer: async (options) => {
+        await inDrawer(options);
+        return drawer();
+      },
+      dock: async (options) => {
+        windowMatching();
+        await floating(options);
+        await click(named(mini(), "Dock to the side"));
+        await until(() => docked()?.textContent?.includes("which tickets are blocked?"));
+        return docked();
+      },
+      mini: async (options) => {
+        await floating(options);
+        return mini();
+      },
+    };
+
+  test.each(Object.keys(FRAMES))("on the %s shows where it lands, and attaches", async (frame) => {
+    const zone = (await FRAMES[frame]?.()) as HTMLElement;
+    await fire(zone, drag("dragenter"));
+    expect(zone.textContent).toContain(OVERLAY);
+    const overlay = zone.querySelector("[data-assistant-drop-overlay]");
+    expect((await fire(overlay, drag("dragover"))).defaultPrevented).toBe(true);
+    const dropped = await fire(overlay, drag("drop"));
+    expect(dropped.defaultPrevented).toBe(true);
+    await until(() => chips(zone).length > 0);
+    await settle();
+    expect(chips(zone)).toEqual(["shot.png"]);
+    expect(zone.textContent).not.toContain(OVERLAY);
+  });
+
+  test("on a part of the frame beside the overlay attaches once", async () => {
+    const zone = (await FRAMES.drawer?.()) as HTMLElement;
+    await fire(zone, drag("dragenter"));
+    await fire(zone.querySelector("textarea"), drag("drop"));
+    await until(() => chips(zone).length > 0);
+    await settle();
+    expect(chips(zone)).toEqual(["shot.png"]);
+  });
+
+  test.each(Object.keys(FRAMES))(
+    "on the %s while a turn is live attaches nothing",
+    async (frame) => {
+      const zone = (await FRAMES[frame]?.({ turn: chatTurn(4, "running") })) as HTMLElement;
+      await fire(zone, drag("dragenter"));
+      expect(zone.textContent).not.toContain(OVERLAY);
+      const dropped = await fire(zone, drag("drop"));
+      expect(dropped.defaultPrevented).toBe(true);
+      await settle();
+      expect(chips(zone)).toEqual([]);
+    },
+  );
+
+  test("on an assistant not set up shows nothing, and goes nowhere", async () => {
+    stubChatApi({ items: ANSWERED });
+    vi.spyOn(api, "getAssistantReady").mockResolvedValue({
+      enabled: false,
+      credential_set: true,
+      credential_updated_at: null,
+      ready_to_send: false,
+    });
+    view = (await mountInAssistant(<Opener />, { at: "/assistant" })).view;
+    await until(() => page()?.textContent?.includes("Set up the assistant"));
+    const zone = page();
+    await fire(zone, drag("dragenter"));
+    expect(zone?.textContent).not.toContain(OVERLAY);
+    const dropped = await fire(zone, drag("drop"));
+    expect(dropped.defaultPrevented).toBe(true);
+  });
+
+  test("beside the assistant does not take the browser away from the dashboard", async () => {
+    await inDrawer();
+    const blanket = document.querySelector("[data-blanket]");
+    expect((await fire(blanket, drag("dragover"))).defaultPrevented).toBe(true);
+    expect((await fire(blanket, drag("drop"))).defaultPrevented).toBe(true);
+    await click(named(drawer(), "Float"));
+    await until(() => mini());
+    const behind = view?.container.querySelector("[data-where]") ?? null;
+    expect((await fire(behind, drag("drop"))).defaultPrevented).toBe(true);
+    expect((await fire(window, drag("drop"))).defaultPrevented).toBe(true);
   });
 });

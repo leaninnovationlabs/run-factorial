@@ -4,6 +4,7 @@ deployment-wide pass that answers it and watches every open shell, done tickets 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -27,7 +28,7 @@ from orchestrator.events.previews import awake_workspaces
 from orchestrator.events.terminals import SWITCHED_OFF
 from orchestrator.secrets.store import put_for_runtime
 from orchestrator.settings import Settings, TerminalSettings
-from orchestrator.worker.context import SessionPolicy
+from orchestrator.worker.context import HOST_REFUSED, HOST_SESSION_REFUSED, SessionPolicy
 from orchestrator.worker.inspect import INSPECT_LIMIT, ViewClosed, reconcile_inspect_shells
 from orchestrator.worker.runtime_adapters import RuntimeRefused
 from runtime.contract import (
@@ -76,7 +77,7 @@ def _a_stored_credential(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
     if "master_key" in request.fixturenames:
         return
 
-    async def held(session: AsyncSession, run: StepRun) -> dict[str, SecretStr]:
+    async def held(session: AsyncSession, run: StepRun, *_: object) -> dict[str, SecretStr]:
         return {"ANTHROPIC_API_KEY": SecretStr("sk-held")}
 
     monkeypatch.setattr("orchestrator.worker.inspect.view_credentials", held)
@@ -187,7 +188,13 @@ async def _pass(
 ) -> None:
     async with world.sessions() as session:
         await reconcile_inspect_shells(
-            session, adapter_for_run=_scoped(world, adapter), policy=policy, now=world.clock()
+            session,
+            adapter_for_run=_scoped(world, adapter),
+            policy=policy,
+            managed=world.deps.managed_sandbox,
+            now=world.clock(),
+            host_refusal=world.deps.host_refusal_for,
+            plans=world.deps.plans,
         )
 
 
@@ -230,6 +237,36 @@ async def test_a_done_tickets_kept_run_opens_a_shell(
     assert started["terminal"] == SHELL.model_dump()
     assert started["request_id"] == request_id
     assert started["requested_by"] == "dev@example.com"
+
+
+async def test_a_host_view_is_refused_while_the_deployment_holds_its_app_key(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world, adapter = await _world(maker)
+    run = await _kept_run(world)
+    await _request(world, run)
+    world.deps = replace(world.deps, host_refusal=HOST_REFUSED)
+
+    await _pass(world)
+
+    assert adapter.inspect_starts == []
+    kind, details = (await _shell_events(world, run))[-1]
+    assert kind == EventType.INSPECT_PARKED and details["reason"] == HOST_SESSION_REFUSED
+
+
+@pytest.mark.parametrize(("spawned", "refused"), [("claude_cli", True), ("claude_e2b", False)])
+async def test_the_kind_a_run_spawned_on_decides_whether_it_is_the_host_s(
+    maker: async_sessionmaker[AsyncSession], spawned: str, refused: bool
+) -> None:
+    """Not the row, which an edit can move to a sandbox under a kept host session."""
+    world, _ = await _world(maker)
+    run = await _kept_run(world)
+    world.deps = replace(world.deps, host_refusal=HOST_REFUSED)
+    async with world.sessions() as session:
+        await record(session, run, EventType.AGENT_SPAWNED, runtime=spawned)
+    async with world.sessions() as session:
+        found = await world.deps.host_refusal_for(session, run)
+    assert found == (HOST_SESSION_REFUSED if refused else None)
 
 
 async def test_a_view_on_a_runtime_gets_only_the_credential_its_type_names(

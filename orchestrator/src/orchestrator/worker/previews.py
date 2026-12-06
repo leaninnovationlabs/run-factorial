@@ -27,6 +27,8 @@ from orchestrator.events import EventType, append
 from orchestrator.events.previews import (
     LOOP_REQUESTER,
     MAX_AWAKE_WORKSPACES,
+    PREVIEW_NO_HOURS,
+    PREVIEW_NO_PLAN,
     PreviewLink,
     awake_workspaces,
     preview_keep_until,
@@ -37,6 +39,13 @@ from orchestrator.events.workspaces import LIVE_STATUSES, WHY_NOT_SERVABLE, kept
 from orchestrator.secrets.store import resolve_for_run
 from orchestrator.settings import get_settings
 from orchestrator.worker.runtime_adapters import RuntimeRefused
+from orchestrator.worker.sandbox_limit import (
+    NO_PLAN_WORDS,
+    compute_words,
+    reset_words,
+    run_compute_exhausted,
+    run_without_access,
+)
 from orchestrator.worker.tick_context import _load_pinned_config
 from runtime.contract import (
     PREVIEW_CONTINUED,
@@ -60,7 +69,12 @@ __all__ = ["carry_preview", "reconcile_previews", "stop_awake_previews"]
 
 
 class _Refused(Exception):
-    """A request the loop cannot honour, answered with `preview_failed` and this reason."""
+    """A request the loop cannot honour, answered with `preview_failed`, this reason and, where
+    the page must tell it from any other failure, a code."""
+
+    def __init__(self, reason: str, *, code: str | None = None) -> None:
+        super().__init__(reason)
+        self.code = code
 
 
 #: A preview whose latest lifecycle event is one of these is starting, stopping or serving. Every
@@ -118,7 +132,15 @@ async def reconcile_previews(
             except (_Refused, PreviewUnavailable, RuntimeRefused) as exc:
                 # Nothing can serve it: answered, so the request stops being pending and the
                 # page says why.
-                await _answer(session, ticket, run, EventType.PREVIEW_FAILED, reason=str(exc))
+                code = exc.code if isinstance(exc, _Refused) else None
+                await _answer(
+                    session,
+                    ticket,
+                    run,
+                    EventType.PREVIEW_FAILED,
+                    reason=str(exc),
+                    **({} if code is None else {"code": code}),
+                )
             except Exception:
                 # Anything else may pass — an E2B outage — while the sandbox still serves: the
                 # next pass looks again, so an awake preview is still parked at its limit. A
@@ -205,9 +227,33 @@ async def _one(
                 f"{MAX_AWAKE_WORKSPACES} previews and open sessions are already running in this "
                 "deployment; stop one first"
             )
+        # Not a restart of one still awake: refused, it would serve on with nothing to watch it.
+        if not live and state.phase not in (PreviewPhase.STARTING, PreviewPhase.READY):
+            await _refuse_without_hours(session, deps, run, now)
         spec, env = await _preview_spec(session, ticket, run, preview)
         state = await adapter.preview_start(run_id, spec, env, token=str(latest.id))
     await _observe(session, ticket, run, latest, state)
+
+
+async def _refuse_without_hours(
+    session: AsyncSession, deps: ReconcileDeps, run: StepRun, now: datetime
+) -> None:
+    if await run_without_access(session, run, deps.plans, now=now):
+        raise _Refused(
+            f"{NO_PLAN_WORDS.capitalize()}. An owner can subscribe to start it",
+            code=PREVIEW_NO_PLAN,
+        )
+    compute = await run_compute_exhausted(
+        session, run, deps.managed_sandbox, now=now, plans=deps.plans
+    )
+    if compute is None:
+        return
+    # An own key is no way to this preview: the kept sandbox belongs to the managed team.
+    if compute.limit_hours == 0:
+        then = "Use your own Sandbox Provider key on the runtime for new runs"
+    else:
+        then = f"Start the preview again after {reset_words(compute.resets_at)}"
+    raise _Refused(f"{compute_words(compute)}. {then}", code=PREVIEW_NO_HOURS)
 
 
 async def _observe(

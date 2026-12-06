@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from uuid import uuid4
 
 import pytest
@@ -176,6 +176,219 @@ async def test_a_gitlab_delivery_about_a_closed_issue_does_not_ask_admission(
 
     assert response.status_code == 202
     assert woken == [("fleet",)]
+
+
+#: What a delivery must never leave on its audit row: a title, a body or a comment's text.
+PROSE = "prose a person wrote"
+BRANCH = "spec/7-widget"
+JANE = {"username": "jane.doe"}
+
+#: `(X-Gitlab-Event, the payload beside its project, what the row keeps of it)`. Each is about
+#: issue 7, by its number or by the branch a step of its ticket pushed.
+DELIVERIES = {
+    "issue-relabelled": (
+        "Issue Hook",
+        {
+            "object_kind": "issue",
+            "user": JANE,
+            "object_attributes": {
+                "iid": 7,
+                "action": "update",
+                "title": PROSE,
+                "description": PROSE,
+            },
+            "changes": {
+                "labels": {
+                    "previous": [{"title": "factorial:blocked"}, {"title": "bug"}],
+                    "current": [{"title": "bug"}, {"title": "factorial:new"}],
+                }
+            },
+        },
+        {
+            "action": "update",
+            "sender": "jane.doe",
+            "number": 7,
+            "labels_added": ["factorial:new"],
+            "labels_removed": ["factorial:blocked"],
+        },
+    ),
+    "comment-on-issue": (
+        "Note Hook",
+        {
+            "object_kind": "note",
+            "user": JANE,
+            "object_attributes": {"noteable_type": "Issue", "action": "create", "note": PROSE},
+            "issue": {"iid": 7, "title": PROSE},
+        },
+        {"action": "create", "sender": "jane.doe", "number": 7},
+    ),
+    "comment-on-merge-request": (
+        "Note Hook",
+        {
+            "object_kind": "note",
+            "user": JANE,
+            "object_attributes": {
+                "noteable_type": "MergeRequest",
+                "action": "create",
+                "note": PROSE,
+            },
+            "merge_request": {"iid": 5, "source_branch": BRANCH, "title": PROSE},
+        },
+        {
+            "action": "create",
+            "sender": "jane.doe",
+            "number": 5,
+            "on_pull_request": True,
+            "branch": BRANCH,
+        },
+    ),
+    "merge-request-merged": (
+        "Merge Request Hook",
+        {
+            "object_kind": "merge_request",
+            "user": JANE,
+            "object_attributes": {
+                "iid": 5,
+                "action": "merge",
+                "source_branch": BRANCH,
+                "title": PROSE,
+                "description": PROSE,
+            },
+        },
+        {"action": "merge", "sender": "jane.doe", "number": 5, "branch": BRANCH},
+    ),
+    "push": (
+        "Push Hook",
+        {
+            "object_kind": "push",
+            "ref": f"refs/heads/{BRANCH}",
+            "user_username": "jane.doe",
+            "commits": [{"title": PROSE, "message": PROSE}],
+        },
+        {"sender": "jane.doe", "branch": BRANCH},
+    ),
+    "pipeline": (
+        "Pipeline Hook",
+        {
+            "object_kind": "pipeline",
+            "user": JANE,
+            "object_attributes": {"iid": 3, "ref": BRANCH, "status": "success"},
+            "commit": {"title": PROSE, "message": PROSE},
+        },
+        {"sender": "jane.doe", "branch": BRANCH, "conclusion": "success"},
+    ),
+    # A merge request's own pipeline runs on a ref that names no branch.
+    "merge-request-pipeline": (
+        "Pipeline Hook",
+        {
+            "object_kind": "pipeline",
+            "user": JANE,
+            "object_attributes": {"ref": "refs/merge-requests/5/head", "status": "failed"},
+            "merge_request": {"iid": 5, "source_branch": BRANCH, "title": PROSE},
+        },
+        {"sender": "jane.doe", "branch": BRANCH, "conclusion": "failed"},
+    ),
+}
+
+
+async def _deliver(
+    session: AsyncSession, repo: str, event: str, payload: Mapping[str, object]
+) -> None:
+    body = json.dumps({**payload, "project": {"path_with_namespace": repo}}).encode()
+    headers = {"X-Gitlab-Token": "the-secret", "X-Gitlab-Event": event}
+    async with client_for(build_app(make_settings(), session)) as client:
+        response = await client.post(URL, content=body, headers=headers)
+    assert response.status_code == 202, response.text
+
+
+async def _row(session: AsyncSession, project: Project) -> Event:
+    """The one delivery the project recorded."""
+    query = select(Event).where(
+        Event.project_id == project.id, Event.type == "webhook_received"
+    )
+    return (await session.execute(query)).scalars().one()
+
+
+@pytest.mark.parametrize("delivery", list(DELIVERIES))
+async def test_a_gitlab_delivery_keeps_what_it_was_about_and_names_its_ticket(
+    async_session: AsyncSession, delivery: str
+) -> None:
+    """As a GitHub delivery does: the ticket's timeline says what happened, on which merge
+    request or branch and by whom, and a delivery about the ticket's branch is the ticket's."""
+    event, payload, facts = DELIVERIES[delivery]
+    repo = f"group/facts-{uuid4().hex[:8]}"
+    project = await _gitlab_project(async_session, repo, "the-secret")
+    ticket = await seed_ticket(async_session, project, external_key="7")
+
+    await _deliver(async_session, repo, event, payload)
+
+    row = await _row(async_session, project)
+    assert row.details == {"repo": repo, "gitlab_event": event, "woke": "ticket", **facts}
+    assert row.ticket_id == ticket.id
+    assert PROSE not in json.dumps(row.details)
+
+
+async def test_a_branch_names_a_ticket_only_in_the_repository_its_merge_requests_live_in(
+    async_session: AsyncSession,
+) -> None:
+    """The issues' repository has its own branches, and one of them named for issue 7 is not
+    this ticket's."""
+    repo = f"group/intake-{uuid4().hex[:8]}"
+    project = await _gitlab_project(async_session, repo, "the-secret")
+    await seed_ticket(async_session, project, external_key="7")
+    project.github_repo = f"group/code-{uuid4().hex[:8]}"
+    await async_session.flush()
+    event, payload, _ = DELIVERIES["push"]
+
+    await _deliver(async_session, repo, event, payload)
+
+    row = await _row(async_session, project)
+    assert (row.ticket_id, row.details["woke"]) == (None, "project")
+
+
+async def test_a_gitlab_project_is_found_by_its_ticket_source_alone(
+    async_session: AsyncSession,
+) -> None:
+    """Only a project whose tracker is elsewhere is found by the repository its code lives in;
+    a delivery from a GitLab project's code repository, apart from its issues, is no project's."""
+    repo = f"group/intake-{uuid4().hex[:8]}"
+    project = await _gitlab_project(async_session, repo, "the-secret")
+    await seed_ticket(async_session, project, external_key="7")
+    project.github_repo = f"group/code-{uuid4().hex[:8]}"
+    await async_session.flush()
+    event, payload, _ = DELIVERIES["push"]
+
+    await _deliver(async_session, project.github_repo, event, payload)
+
+    assert await _events(async_session, project) == 0
+
+
+@pytest.mark.parametrize("delivery", ["merge-request-merged", "push", "pipeline"])
+async def test_a_branch_with_no_open_ticket_never_asks_admission(
+    async_session: AsyncSession, delivery: str
+) -> None:
+    """Admission judges an issue. A branch's number is no sign that its issue changed."""
+    repo = f"group/branch-{uuid4().hex[:8]}"
+    project = await _gitlab_project(async_session, repo, "the-secret")
+    event, payload, _ = DELIVERIES[delivery]
+
+    await _deliver(async_session, repo, event, payload)
+
+    row = await _row(async_session, project)
+    assert (row.ticket_id, row.details["woke"]) == (None, "project")
+
+
+async def test_a_gitlab_tag_push_names_no_branch(async_session: AsyncSession) -> None:
+    repo = f"group/tag-{uuid4().hex[:8]}"
+    project = await _gitlab_project(async_session, repo, "the-secret")
+    await seed_ticket(async_session, project, external_key="7")
+    tag = {"object_kind": "tag_push", "ref": "refs/tags/spec/7-widget", "user_username": "jane"}
+
+    await _deliver(async_session, repo, "Tag Push Hook", tag)
+
+    row = await _row(async_session, project)
+    assert row.ticket_id is None
+    assert "branch" not in row.details
 
 
 async def test_an_oversized_gitlab_delivery_is_refused_as_it_streams(

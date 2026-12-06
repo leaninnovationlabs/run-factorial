@@ -3,8 +3,7 @@
  * that repository must carry, where its tickets come from, which runtime each process runs on.
  * `ReadinessLedger` provides the geography; each body here is one page's forms.
  *
- * Each form saves one thing with its own submit and its own error, because each fails on its own —
- * a repository the App cannot see, a ticket source that is not owner/name. A reader without
+ * Each form has its own submit and its own error, because each fails on its own. A reader without
  * `projects:manage` gets each form's values read-only, with no submit and no write-only field.
  *
  * What is wrong with a page's requirements is not said here. The page leads with it, in one box
@@ -12,32 +11,40 @@
  * labels to create (`PageMessages` in `RowMessage.tsx`). The secrets body is `SecretsBody.tsx`.
  */
 
-import { type ReactNode, useState } from "react";
-import { ApiError } from "../../api/client";
-import { useCan, useMultiOrg } from "../../api/organizationQueries";
+import { useQueryClient } from "@tanstack/react-query";
+import { type ReactNode, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import { Link, useLocation } from "react-router-dom";
+import { ApiError, api } from "../../api/client";
+import { keys } from "../../api/keys";
+import { useCan } from "../../api/organizationQueries";
 import {
-  useGitHubConnection,
   useProjectLabels,
+  useProjectReadiness,
   usePutGitHubConnection,
   usePutSecret,
   usePutTicketSource,
   useRuntimes,
+  useTrackers,
   useUpdateProject,
 } from "../../api/queries";
 import type {
-  GitHubConnectionIn,
+  GitHubMode,
   ProjectDetail,
   ReadinessCheck,
   ReadinessItem,
+  TrackerOut,
 } from "../../api/types";
 import { type ForgeHost, forgeHost, forgeName } from "../../forge";
 import { formatRelative } from "../../format";
+import { useOrg } from "../../org";
 import { ROLE_ICON } from "../../status";
 import { unpermitted } from "../process/commitGate";
+import { processFilePath, RuntimeSwitch } from "../process/RuntimeSwitch";
+import { configurationHref } from "../project/place";
 import {
   Button,
   Code,
-  CopyButton,
   cx,
   EmptyState,
   ErrorMessage,
@@ -45,16 +52,36 @@ import {
   FormFooter,
   Icon,
   LinkButton,
+  SectionMessage,
   SegmentedControl,
   Select,
   ServerText,
   TextArea,
   TextField,
+  useDismissible,
 } from "../ui";
+import {
+  GITLAB_SECRET_LABELS,
+  GITLAB_WEBHOOK_SECRET,
+  GitSourceFields,
+  HOST_NAMES,
+  type HostKind,
+  issuesElsewhere,
+  REPOSITORY_STORED,
+  type Repositories,
+  RepositoriesMoved,
+  repoName,
+  repoProblemOf,
+  useGitSource,
+} from "./GitSourceFields";
+import { type GitHubReturn, leaveForGitHub, type Places, useGitHubReturn } from "./githubReturn";
 import { filterLabels, type LabelFilter, labelCounts } from "./labelFilter";
 import { listSetting, RUNTIME_ALLOWLIST, usePermitChange } from "./PermitsBody";
+import { RepositoryPicker } from "./RepositoryList";
 import { FIELD_WIDTH, INTRO, RemedyCommand } from "./RowMessage";
 import { CHECKING, ROW_TITLES, readinessOf, UNCHECKED } from "./readiness";
+import { TrackerConnectionForm } from "./TrackerConnectionForm";
+import { TrackerUsersEditor } from "./TrackerUsersEditor";
 
 // ---------------------------------------------------------------- readiness
 
@@ -261,51 +288,72 @@ function CheckItem({ check }: { check: ReadinessCheck }) {
   );
 }
 
-//: The repository host is not chosen here: the ticket source stores the forge, and this shows it.
-const REPOSITORY_HOSTS = [
-  { value: "github", label: "GitHub" },
-  { value: "gitlab", label: "GitLab" },
-];
-//: Trackers the page names, so a reader sees where support is going; Jira is not built, so it
-//: cannot be chosen.
-const TICKET_TRACKERS = [
-  { value: "github", label: "GitHub Issues" },
-  { value: "gitlab", label: "GitLab Issues" },
-  { value: "jira", label: "Jira (not supported yet)", isDisabled: true },
-];
-
-// The API's own patterns: owner/name on GitHub, any depth of nested groups on GitLab.
-const REPO_PATTERN = /^[^/\s]+\/[^/\s]+$/;
-const GITLAB_REPO_PATTERN = /^[^/\s]+(?:\/[^/\s]+)+$/;
-
-/** `owner/name` from what people paste — a repository's URL, a clone URL, an SSH remote — as the
- *  API's own normalization reads it, so the field can ask for a URL and still check it here. */
-export function repoName(value: string): string {
-  let text = value.trim();
-  for (const prefix of ["https://github.com/", "http://github.com/", "git@github.com:"]) {
-    if (text.startsWith(prefix)) text = text.slice(prefix.length);
-  }
-  return text.replace(/\/+$/, "").replace(/\.git$/, "");
+/** The trackers a ticket source can name. Of the code hosts only the Git source's can be chosen:
+ *  a run carries one host's credential, so tickets from the other host wait on a second one. A
+ *  tracker that hosts no code holds its own connection, so it goes with either. A saved kind the
+ *  list does not hold is still shown, so the Select never reads as some other tracker. */
+function ticketTrackers(
+  host: HostKind,
+  installed: TrackerOut[],
+  saved: string | null,
+): { value: string; label: string; isDisabled: boolean }[] {
+  const hosts = (["github", "gitlab"] as const).map((kind) => ({
+    value: kind,
+    label:
+      kind === host
+        ? `${HOST_NAMES[kind]} Issues`
+        : `${HOST_NAMES[kind]} Issues (not with a ${HOST_NAMES[host]} Git source yet)`,
+    isDisabled: kind !== host,
+  }));
+  const others = installed
+    .filter((entry) => !entry.code_host)
+    .map((entry) => ({ value: entry.kind, label: entry.name, isDisabled: false }));
+  const options = [...hosts, ...others];
+  return saved && !options.some((option) => option.value === saved)
+    ? [...options, { value: saved, label: saved, isDisabled: false }]
+    : options;
 }
 
-const repoProblemOf = (value: string, forge: ForgeHost["kind"]) => {
-  if (forge === "gitlab") {
-    return GITLAB_REPO_PATTERN.test(repoName(value))
-      ? null
-      : "Use group/project, including nested groups.";
-  }
-  return REPO_PATTERN.test(repoName(value)) ? null : "Use a GitHub URL or owner/name.";
-};
+const isHostKind = (kind: string | null | undefined): kind is HostKind =>
+  kind === "github" || kind === "gitlab";
 
-/** Everything about the repository the project's work lands in: which one it is, and what it
- *  must carry — the App's reach into it, the rules on its default and config branches, the CI,
- *  who may approve a gate. One page, because all of it is set up once, in the repository host. */
+/** Whether the Git source holds a connection a ticket source can use: GitHub's by its readiness
+ *  row, GitLab's by its URL. A GitLab token may be the deployment's, which the page cannot see. */
+function gitSourceConnected(project: ProjectDetail, host: HostKind): boolean {
+  if (host === "github") {
+    return !project.readiness.some(
+      (row) => row.key === "github_connection" && row.state === "blocked",
+    );
+  }
+  const bag = (project.settings?.gitlab ?? {}) as Record<string, unknown>;
+  return String(bag.base_url ?? "").trim() !== "";
+}
+
+const placesOf = (project: ProjectDetail): Places => ({
+  code: project.github_repo,
+  issues: project.ticket_source?.external_ref ?? null,
+});
+const codePlace = (repo: string) => `code:${repo.toLowerCase()}`;
+const issuesPlace = (repo: string | null | undefined) => `issues:${repo?.toLowerCase() ?? ""}`;
+
+function githubModeOf(settings: Record<string, unknown> | undefined): GitHubMode | null {
+  const mode = ((settings?.github ?? {}) as Record<string, unknown>).mode;
+  return mode === "app" || mode === "token" || mode === "factorial" ? mode : null;
+}
+
+/** Everything about the repository the project's work lands in: which host and repository, how
+ *  Factorial connects to it, and what it must carry — the App's reach, the rules on its default
+ *  and config branches, the CI, who may approve a gate. One page, set up first, because every
+ *  other page reads through this connection. */
 export function RepositorySetupBody({
   project,
   rows,
+  messagesSlot,
 }: {
   project: ProjectDetail;
   rows: ReadinessItem[];
+  /** Where the form's messages go: the top of the page. Undefined renders them in place. */
+  messagesSlot?: HTMLElement | null;
 }) {
   const row = (key: ReadinessItem["key"]) => rows.find((each) => each.key === key);
   const access = row("app_access");
@@ -314,19 +362,29 @@ export function RepositorySetupBody({
   const ci = row("ci_workflows");
   const approvers = row("gate_approvers");
   const forge = forgeHost(project.ticket_source, project.settings, project.forge);
-  const [repo, setRepo] = useState(project.github_repo);
+  const returned = useGitHubReturn();
+  const [repo, setRepo] = useState(returned.draft?.repo || project.github_repo);
   // The checks read the saved repository, so they wait until the form holds it: a URL being typed
   // or edited is not yet the repository they describe.
-  const saved = !repoProblemOf(repo, forge.kind) && repoName(repo) === project.github_repo;
+  const typed = repoName(repo, forge.kind, forge.origin);
+  // GitHub names are case-insensitive; GitLab paths are not.
+  const saved =
+    !repoProblemOf(repo, forge.kind, forge.origin) &&
+    (forge.kind === "github"
+      ? typed.toLowerCase() === project.github_repo.toLowerCase()
+      : typed === project.github_repo);
   return (
     <div className="divide-y divide-default">
-      <Subsection title="Repository">
-        <RepositoryForm
+      <Subsection title="Repository and connection">
+        <GitSourceForm
           project={project}
           access={access}
+          webhook={row("github_webhook")}
           forge={forge}
           repo={repo}
           onRepo={setRepo}
+          returned={returned}
+          messagesSlot={messagesSlot}
         />
       </Subsection>
       {saved && (protection || configRules) && (
@@ -362,73 +420,311 @@ export function RepositorySetupBody({
   );
 }
 
-function RepositoryForm({
+function GitSourceForm({
   project,
   access,
+  webhook,
   forge,
   repo,
   onRepo,
+  returned,
+  messagesSlot,
 }: {
   project: ProjectDetail;
   /** The `app_access` row: said under the field it is about, and only when it is not ready. */
   access: ReadinessItem | undefined;
+  webhook: ReadinessItem | undefined;
   forge: ForgeHost;
   repo: string;
   onRepo: (repo: string) => void;
+  returned: GitHubReturn;
+  messagesSlot?: HTMLElement | null;
 }) {
   const update = useUpdateProject(project.id);
+  const putSecret = usePutSecret(project.id);
+  const connect = usePutGitHubConnection(project.id);
+  const putSource = usePutTicketSource(project.id);
+  const client = useQueryClient();
+  const org = useOrg();
+  const { pathname } = useLocation();
+  const probes = useProjectReadiness(project.id);
   const canManage = useCan("projects:manage");
-  const gitlab = forge.kind === "gitlab";
-  const repoProblem = repoProblemOf(repo, forge.kind);
-  const changed = repoName(repo) !== project.github_repo;
+  const source = useGitSource({
+    projectId: project.id,
+    initialHost: forge.kind === "gitlab" ? "gitlab" : "github",
+    repo,
+    settings: project.settings,
+    secretNames: project.secret_names,
+    ticketSource: project.ticket_source,
+    codeRepository: project.github_repo,
+    returned,
+  });
+  const [checking, setChecking] = useState(false);
+  /** The `app_access` row a save's check returned, when the check had an answer. */
+  const [reach, setReach] = useState<ReadinessItem | null>(null);
+  /** Where a save found the project's repositories to be, when not where the form had them. */
+  const [moved, setMoved] = useState<Repositories | null>(null);
+  const [partial, setPartial] = useState(false);
+  // Every place this form found the project at or put it, so one it did not is someone else's.
+  // A trip to GitHub brings back where that was when it began.
+  const [known, setKnown] = useState<Places>(() => returned.draft?.places ?? placesOf(project));
+  // What a save puts the project through, until a read of it shows where that ended.
+  const [passing, setPassing] = useState<string[]>([]);
+  /** The GitLab secrets a save removed and did not replace, until a later save succeeds. */
+  const [removed, setRemoved] = useState<string[]>([]);
+  const [reached, dismissReached] = useDismissible(reach?.state === "ok" ? reach : null);
+  const { gitlab, name, factorial } = source;
+  const hostChanged = source.host !== forge.kind;
+  const savedHost: HostKind = forge.kind === "gitlab" ? "gitlab" : "github";
+  const otherHost = HOST_NAMES[savedHost === "gitlab" ? "github" : "gitlab"];
+  // The API refuses a host change the same way: a project with history starts again as a new one.
+  const hostFixedBy =
+    project.ticket_count > 0
+      ? `This project has tickets, so it stays on ${HOST_NAMES[savedHost]}. Create a new project for ${otherHost}.`
+      : project.processes.length > 0
+        ? `This project has processes synced from ${HOST_NAMES[savedHost]}, so it stays on ${HOST_NAMES[savedHost]}. Create a new project for ${otherHost}.`
+        : project.active
+          ? "Pause the project to change its host."
+          : null;
+  // The Factorial GitHub App's list may spell the stored name another way.
+  const repoChanged = factorial
+    ? source.repoPath.toLowerCase() !== project.github_repo.toLowerCase()
+    : source.repoPath !== project.github_repo;
+  // The connection route is the only writer of `settings.github`, so the form never sends it back.
+  const { github: _github, ...settings } = project.settings ?? {};
+  const settingsChanged = hostChanged || (gitlab && source.gitlabDraft.settingsChanged);
+  // A held project is connected again by choosing the same repositories.
+  const held =
+    source.github.stored?.mode === "factorial" &&
+    factorial &&
+    !gitSourceConnected(project, "github");
+  const changed = repoChanged || settingsChanged || source.connectionChanged || held;
+  // With the Factorial GitHub App issues come from the code repository, so a moved one takes them.
+  const issuesNow = hostChanged ? source.repoPath : project.ticket_source?.external_ref;
+  const issuesMove =
+    factorial &&
+    source.proof.hasIssues &&
+    project.ticket_source !== null &&
+    source.issuesPath.toLowerCase() !== issuesNow?.toLowerCase();
+  const here = placesOf(project);
+  const drawn = [
+    codePlace(known.code),
+    issuesPlace(known.issues),
+    ...passing,
+    codePlace(source.repoPath),
+    issuesPlace(source.issuesPath),
+  ];
+  const settled =
+    codePlace(here.code) === codePlace(known.code) &&
+    issuesPlace(here.issues) === issuesPlace(known.issues);
+  useEffect(() => {
+    if (settled && known) setPassing([]);
+  }, [settled, known]);
+  const movedBySomeone =
+    factorial &&
+    !(
+      drawn.includes(codePlace(here.code)) &&
+      (!source.proof.hasIssues || drawn.includes(issuesPlace(here.issues)))
+    );
+  // Each step awaits the one before, so the check after reads what was saved. A failed step is
+  // rendered from its mutation's `error`, so its rejection only stops the save.
+  const save = async () => {
+    setReach(null);
+    setMoved(null);
+    setPartial(false);
+    // A move of host puts the issues on the repository before they are put elsewhere.
+    setPassing(hostChanged ? [...drawn, issuesPlace(source.repoPath)] : drawn);
+    const ended: Places = {
+      code: source.repoPath,
+      issues: issuesMove
+        ? source.issuesPath
+        : hostChanged && here.issues !== null
+          ? source.repoPath
+          : here.issues,
+    };
+    let stored = false;
+    // A step this save skips would otherwise keep the error of an earlier one.
+    update.reset();
+    putSource.reset();
+    connect.reset();
+    putSecret.reset();
+    const connection = source.connection();
+    let gone: string[] = [];
+    const moveIssues = async () => {
+      await putSource.mutateAsync({
+        kind: "github",
+        external_ref: source.issuesPath,
+        webhook_secret_ref: hostChanged
+          ? null
+          : (project.ticket_source?.webhook_secret_ref ?? null),
+      });
+      stored = true;
+    };
+    try {
+      // The API refuses to move issues under open tickets, so on the same host that goes first: a
+      // repository stored before the refusal would hold the project. A host change is checked
+      // against the stored host, so its move follows the update.
+      if (issuesMove && !hostChanged) await moveIssues();
+      if (repoChanged || settingsChanged) {
+        const patched = await update.mutateAsync({
+          ...(repoChanged && { github_repo: source.repoPath }),
+          ...(settingsChanged && { settings: { ...settings, ...source.settingsFor() } }),
+        });
+        stored ||= repoChanged;
+        // Said until each is stored again: one typed here may still be refused below.
+        gone = patched.removed_secrets ?? [];
+        setRemoved((before) => [...new Set([...before, ...gone])]);
+      }
+      if (issuesMove && hostChanged) await moveIssues();
+      if (connection) {
+        try {
+          await connect.mutateAsync(connection);
+        } catch (error) {
+          if (factorial) await showProject(error);
+          throw error;
+        }
+      }
+      for (const [secret, value] of source.secrets()) {
+        await putSecret.mutateAsync({ name: secret, value });
+        gone = gone.filter((name) => name !== secret);
+        setRemoved((before) => before.filter((name) => name !== secret));
+      }
+      setRemoved(gone);
+      source.clearSecrets();
+    } catch {
+      setPartial(factorial && stored);
+      return;
+    }
+    setKnown(ended);
+    setPassing([...drawn, codePlace(here.code), issuesPlace(here.issues)]);
+    setChecking(true);
+    // `cancelRefetch: false` joins a refetch the save's own invalidation started.
+    const checked = await probes.refetch({ cancelRefetch: false });
+    setChecking(false);
+    // A failed check is the page's to say, and a row nobody checked has nothing to report.
+    if (checked.isError) return;
+    const row = checked.data?.readiness.find((own) => own.key === "app_access");
+    // A copy, since an unchanged answer is the cached object a closed message stays closed on.
+    if (row && row.state !== "unknown") setReach({ ...row });
+  };
+  /** A conflict: another member moved the project's repositories. */
+  const showProject = async (error: unknown) => {
+    client.invalidateQueries({ queryKey: keys.githubApp });
+    client.invalidateQueries({ queryKey: keys.project(project.id) });
+    if (!(error instanceof ApiError) || error.status !== 409) return;
+    const now = await api.getProject(project.id).catch(() => null);
+    if (!now) return;
+    const found = { repo: now.github_repo, issues: issuesElsewhere(now) };
+    setMoved(source.drawnAs(found) ? null : found);
+  };
+  const saveError = update.error ?? putSource.error ?? connect.error ?? putSecret.error;
+  const removedNames = removed.map((name) => GITLAB_SECRET_LABELS[name] ?? name).join(", ");
+  const messages = (
+    <>
+      <ErrorMessage error={saveError} title="Couldn't save the Git source">
+        {partial ? REPOSITORY_STORED : undefined}
+      </ErrorMessage>
+      <RepositoriesMoved
+        at={
+          moved ??
+          (movedBySomeone ? { repo: project.github_repo, issues: issuesElsewhere(project) } : null)
+        }
+      />
+      {removed.length > 0 && (
+        <SectionMessage
+          appearance="warning"
+          title={gitlab ? "The GitLab server changed" : "The project left GitLab"}
+        >
+          {gitlab
+            ? `Factorial removed what was stored for the old server: ${removedNames}. Enter the new server's.`
+            : `Factorial removed what was stored for GitLab: ${removedNames}.`}
+        </SectionMessage>
+      )}
+      {reach && reach.state !== "ok" && (
+        <SectionMessage
+          appearance={reach.state === "blocked" ? "error" : "warning"}
+          title={`Saved, but Factorial can't reach ${name}: ${reach.summary}`}
+        >
+          The note under the repository says what to fix.
+        </SectionMessage>
+      )}
+      {reached && (
+        <SectionMessage
+          appearance="success"
+          title={`Saved. Factorial can reach ${name}.`}
+          onDismiss={dismissReached}
+        >
+          <ServerText text={reached.summary} />
+        </SectionMessage>
+      )}
+      {!gitlab && webhook?.summary === "not needed" && webhook.detail && (
+        <SectionMessage appearance="information">
+          <ServerText text={webhook.detail} />
+        </SectionMessage>
+      )}
+    </>
+  );
   return (
     <Form
       // Enter in a read-only field still submits the form.
-      onSubmit={() => canManage && update.mutate({ github_repo: repoName(repo) })}
-      validate={() => !repoProblem}
+      onSubmit={() => {
+        if (canManage) void save();
+      }}
+      validate={source.check}
       className="space-y-4"
     >
       {({ attempted }) => (
         <>
-          <div className={FIELD_WIDTH.name}>
-            <Select
-              label="Repository host"
-              options={REPOSITORY_HOSTS}
-              value={forge.kind}
-              disabled
-              helperMessage="Set with the ticket source."
-            />
-          </div>
-          <div className={FIELD_WIDTH.repository}>
-            <TextField
-              label={gitlab ? "GitLab project" : "Repository URL"}
-              isRequired
-              readOnly={!canManage}
-              value={repo}
-              onChange={(event) => onRepo(event.target.value)}
-              placeholder={gitlab ? "group/project" : "https://github.com/acme/widgets"}
-              isMonospaced
-              helperMessage="Where the artifacts and the .factorial/ config live. After a change, Factorial offers no process until you sync the new repository's config. Earlier process versions still read from the repository they came from."
-              errorMessage={
-                (attempted || repo.trim() !== "") && repoProblem ? repoProblem : undefined
-              }
-            />
-            {access && <AccessNote row={access} />}
-          </div>
+          {messagesSlot === undefined
+            ? messages
+            : messagesSlot && createPortal(messages, messagesSlot)}
+          <GitSourceFields
+            source={source}
+            repo={repo}
+            onRepo={onRepo}
+            canManage={canManage}
+            attempted={attempted}
+            hostFixed={hostFixedBy !== null}
+            hostHelp={
+              canManage && hostFixedBy
+                ? hostFixedBy
+                : hostChanged && project.ticket_source
+                  ? `Saving moves the ticket source to ${name} Issues on this repository.`
+                  : undefined
+            }
+            repoNote={access && !hostChanged && <AccessNote row={access} />}
+            onSignIn={(install) =>
+              leaveForGitHub(
+                org,
+                pathname,
+                {
+                  name: "",
+                  description: "",
+                  created: null,
+                  repo: source.repoPath,
+                  places: known,
+                },
+                install,
+              )
+            }
+          />
           {canManage && (
-            <>
-              <ErrorMessage error={update.error} title="Couldn't save the repository" />
-              <FormFooter>
-                <Button
-                  type="submit"
-                  appearance="primary"
-                  isDisabled={!changed}
-                  isLoading={update.isPending}
-                >
-                  Save repository
-                </Button>
-              </FormFooter>
-            </>
+            <FormFooter>
+              <Button
+                type="submit"
+                appearance="primary"
+                isDisabled={!changed}
+                isLoading={
+                  update.isPending ||
+                  putSource.isPending ||
+                  connect.isPending ||
+                  putSecret.isPending ||
+                  checking
+                }
+              >
+                Save
+              </Button>
+            </FormFooter>
           )}
         </>
       )}
@@ -481,23 +777,44 @@ function AccessNote({ row }: { row: ReadinessItem }) {
   );
 }
 
-/** Where the project's tickets come from — the tracker, and the place in it — and the labels its
- *  issues must define, since a ticket's state shows on its issue through them. */
+/** Where the project's tickets come from — the tracker, and the place in it — the tracker's own
+ *  connection when it hosts no code, and the labels its tickets must carry, since a ticket's
+ *  state shows on it through them. */
 export function TicketSourceBody({
   project,
   rows,
+  messagesSlot,
 }: {
   project: ProjectDetail;
   rows: ReadinessItem[];
+  /** Where the form's messages go: the top of the page. Undefined renders them in place. */
+  messagesSlot?: HTMLElement | null;
 }) {
   const labels = rows.find((row) => row.key === "labels");
-  const connection = rows.find((row) => row.key === "github_connection");
-  const webhook = rows.find((row) => row.key === "github_webhook");
+  const people = rows.find((row) => row.key === "tracker_users");
+  const installed = useTrackers().data ?? [];
+  // The saved source's tracker: its connection route reads the tracker from the saved kind.
+  const saved = project.ticket_source?.kind;
+  const tracker = installed.find((entry) => entry.kind === saved && !entry.code_host);
   return (
     <div className="divide-y divide-default">
       <Subsection title={ROW_TITLES.ticket_source}>
-        <TicketSourceForm project={project} connection={connection} webhook={webhook} />
+        <TicketSourceForm project={project} installed={installed} messagesSlot={messagesSlot} />
       </Subsection>
+      {tracker && (
+        <Subsection title={ROW_TITLES.tracker} row={rows.find((row) => row.key === "tracker")}>
+          <TrackerConnectionForm
+            projectId={project.id}
+            tracker={tracker}
+            messagesSlot={messagesSlot}
+          />
+        </Subsection>
+      )}
+      {tracker && (
+        <Subsection title={ROW_TITLES.tracker_users} row={people}>
+          <TrackerUsersEditor projectId={project.id} tracker={tracker} row={people} />
+        </Subsection>
+      )}
       {labels && (
         <Subsection title={ROW_TITLES.labels} row={labels}>
           <LabelsBody project={project} />
@@ -507,460 +824,196 @@ export function TicketSourceBody({
   );
 }
 
-const GITHUB_MODES = [
-  { value: "app", label: "GitHub App" },
-  { value: "token", label: "Access token" },
-];
-
-const TOKEN_CONSEQUENCES =
-  "Every agent run of this project gets this token, and it does not expire on its own. It may reach more than this repository. Factorial cannot check that it lacks the workflows permission. Whether its account can approve its own pull requests depends on that account's rights.";
-
-const TOKEN_PERMISSIONS =
-  "A fine-grained token for these repositories with: Contents, Issues and Pull requests read and write; Checks and Metadata read.";
-
-/** What the GitHub connection holds in the form: the stored values until the operator types over
- *  them. A secret is never read back, so each starts blank and is sent only when typed. */
-function useConnectionDraft(projectId: number) {
-  const stored = useGitHubConnection(projectId).data;
-  const [mode, setMode_] = useState<"app" | "token" | null>(null);
-  const [appId, setAppId_] = useState<string | null>(null);
-  const [botTyped, setBotTyped] = useState<string | null>(null);
-  const [privateKey, setPrivateKey] = useState("");
-  const [webhookSecret, setWebhookSecret] = useState("");
-  const [token, setToken] = useState("");
-  const current = {
-    mode: mode ?? stored?.mode ?? "app",
-    appId: appId ?? stored?.app_id ?? "",
-    bot: botTyped ?? stored?.bot_login ?? "",
-  };
-  // An App's login is read from GitHub; only a token project's can be named by hand.
-  const botEdited =
-    current.mode === "token" && botTyped !== null && botTyped.trim() !== (stored?.bot_login ?? "");
-  const setMode = (value: "app" | "token") => {
-    setMode_(value);
-    setBotTyped(null);
-  };
-  const setAppId = (value: string) => {
-    setAppId_(value);
-    setBotTyped(null);
-  };
-  const typed = [privateKey, webhookSecret, token].some((value) => value.trim() !== "");
-  const changed = stored?.mode
-    ? current.mode !== stored.mode || current.appId.trim() !== stored.app_id || botEdited || typed
-    : current.appId.trim() !== "" || botEdited || typed;
-  const body = (): GitHubConnectionIn => {
-    const out: GitHubConnectionIn = { mode: current.mode };
-    if (current.mode === "app") {
-      if (current.appId.trim()) out.app_id = current.appId.trim();
-      if (privateKey.trim()) out.private_key = privateKey.trim();
-    } else if (token.trim()) {
-      out.token = token.trim();
-    }
-    if (webhookSecret.trim()) out.webhook_secret = webhookSecret.trim();
-    if (botEdited && current.bot.trim()) out.bot_login = current.bot.trim();
-    return out;
-  };
-  const clearSecrets = () => {
-    setPrivateKey("");
-    setWebhookSecret("");
-    setToken("");
-  };
-  return {
-    stored,
-    ...current,
-    changed,
-    body,
-    clearSecrets,
-    setMode,
-    setAppId,
-    setBot: setBotTyped,
-    privateKey,
-    setPrivateKey,
-    webhookSecret,
-    setWebhookSecret,
-    token,
-    setToken,
-  };
-}
-
-function GitHubConnectionFields({
-  draft,
-  canManage,
-  row,
-}: {
-  draft: ReturnType<typeof useConnectionDraft>;
-  canManage: boolean;
-  row: ReadinessItem | undefined;
-}) {
-  const token = draft.mode === "token";
-  const stored = draft.stored;
-  const installed = Object.entries(stored?.installations ?? {});
-  return (
-    <>
-      <div className={FIELD_WIDTH.name}>
-        <Select
-          label="Connect with"
-          options={GITHUB_MODES}
-          value={draft.mode}
-          disabled={!canManage}
-          onChange={(event) => draft.setMode(event.target.value === "token" ? "token" : "app")}
-        />
-      </div>
-      {token ? (
-        <p className={cx(INTRO, FIELD_WIDTH.prose)}>{TOKEN_CONSEQUENCES}</p>
-      ) : (
-        <div className={FIELD_WIDTH.name}>
-          <TextField
-            label="App ID"
-            readOnly={!canManage}
-            value={draft.appId}
-            onChange={(event) => draft.setAppId(event.target.value)}
-            isMonospaced
-          />
-        </div>
-      )}
-      {!token && installed.length > 0 && (
-        <div data-installations>
-          <h4 className="text-body-sm font-medium text-default">Installed on</h4>
-          <ul className="text-body-sm text-subtle">
-            {installed.map(([owner, id]) => (
-              <li key={owner}>
-                {owner} · installation {id}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      <div className={token ? FIELD_WIDTH.repository : FIELD_WIDTH.prose}>
-        {canManage &&
-          (token ? (
-            <TextField
-              label="Access token"
-              type="password"
-              value={draft.token}
-              onChange={(event) => draft.setToken(event.target.value)}
-              helperMessage={`Leave blank to keep the stored token. ${TOKEN_PERMISSIONS}`}
-            />
-          ) : (
-            <TextArea
-              label="Private key"
-              value={draft.privateKey}
-              onChange={(event) => draft.setPrivateKey(event.target.value)}
-              placeholder="Paste the PEM, from -----BEGIN RSA PRIVATE KEY----- on"
-              isMonospaced
-              minimumRows={4}
-              helperMessage="Leave blank to keep the stored key."
-            />
-          ))}
-        <StoredState
-          label={token ? "Access token" : "Private key"}
-          set={token ? stored?.token_set : stored?.private_key_set}
-        />
-      </div>
-      <div className={FIELD_WIDTH.repository}>
-        {canManage && (
-          <TextField
-            label="Webhook secret"
-            type="password"
-            value={draft.webhookSecret}
-            onChange={(event) => draft.setWebhookSecret(event.target.value)}
-            helperMessage="Leave blank to keep the stored secret."
-          />
-        )}
-        <StoredState label="Webhook secret" set={stored?.webhook_secret_set} />
-      </div>
-      <div className={FIELD_WIDTH.name}>
-        <TextField
-          label="Bot username"
-          readOnly={!canManage || !token}
-          value={draft.bot}
-          onChange={(event) => draft.setBot(event.target.value)}
-          placeholder="factory-bot[bot]"
-          helperMessage={
-            token ? "Found from GitHub when left blank." : "Read from the GitHub App when saved."
-          }
-        />
-      </div>
-      {stored?.webhook_url && (
-        <div className={cx(FIELD_WIDTH.repository, "flex items-end gap-2")}>
-          <div className="min-w-0 flex-1">
-            <TextField
-              label="Webhook URL"
-              readOnly
-              value={stored.webhook_url}
-              isMonospaced
-              helperMessage="Where GitHub delivers this project's webhooks."
-            />
-          </div>
-          <CopyButton value={stored.webhook_url} name="Webhook URL" spacing="default" />
-        </div>
-      )}
-      {row && row.state !== "ok" && <ConnectionNote row={row} />}
-    </>
-  );
-}
-
-/** Whether a write-only value is stored: the API says so and never returns the value. */
-function StoredState({ label, set }: { label: string; set: boolean | undefined }) {
-  if (set === undefined) return null;
-  return (
-    <p data-stored-state className="pt-1 text-body-sm text-subtle">
-      {label}: {set ? "Stored" : "Not set"}
-    </p>
-  );
-}
-
-/** A connection or webhook row that needs saying, under the fields it is about. */
-function ConnectionNote({ row }: { row: ReadinessItem }) {
-  return (
-    <div className="pt-1">
-      <RowState row={row} />
-      {row.detail && row.state !== "unknown" && (
-        <p className="pt-1 text-body-sm text-default">
-          <ServerText text={row.detail} />
-        </p>
-      )}
-    </div>
-  );
-}
-
+/** The tracker and the place in it. A code host's tickets come through the Git source's
+ *  connection, so for one this asks for none and waits for that connection before it saves
+ *  anything. Any other tracker holds a connection of its own, set once the source is saved. */
 function TicketSourceForm({
   project,
-  connection: connectionRow,
-  webhook,
+  installed,
+  messagesSlot,
 }: {
   project: ProjectDetail;
-  connection?: ReadinessItem;
-  webhook?: ReadinessItem;
+  installed: TrackerOut[];
+  messagesSlot?: HTMLElement | null;
 }) {
   const put = usePutTicketSource(project.id);
-  const update = useUpdateProject(project.id);
-  const putSecret = usePutSecret(project.id);
-  const connect = usePutGitHubConnection(project.id);
-  const draft = useConnectionDraft(project.id);
   const canManage = useCan("projects:manage");
+  const forge = forgeHost(project.ticket_source, project.settings, project.forge);
+  const host: HostKind = forge.kind === "gitlab" ? "gitlab" : "github";
+  const gitlab = host === "gitlab";
+  const name = HOST_NAMES[host];
+  const connected = gitSourceConnected(project, host);
   const source = project.ticket_source;
-  // The connection route is the only writer of `settings.github`, so the form never sends it back.
-  const { github: _github, ...settings } = project.settings ?? {};
-  const stored = (settings.gitlab ?? {}) as Record<string, unknown>;
-  // A saved source decides. `settings.forge` is only the choice New Project made, and it stays
-  // behind when the source goes back to GitHub, so it counts only before a source exists.
-  const [tracker, setTracker] = useState<"github" | "gitlab">(
-    (source ? source.kind : settings.forge) === "gitlab" ? "gitlab" : "github",
+  const savedKind = source?.kind ?? null;
+  const [kind, setKind] = useState(savedKind && !isHostKind(savedKind) ? savedKind : host);
+  const onTracker = !isHostKind(kind);
+  const tracker = installed.find((entry) => entry.kind === kind);
+  const trackerName = tracker?.name ?? kind;
+  const mode = gitlab ? "gitlab" : githubModeOf(project.settings);
+  // The Factorial GitHub App reads issues from the code repository a person proved, and no other.
+  const factorial = mode === "factorial";
+  const [typedIssues, setIssues] = useState(
+    source && isHostKind(source.kind) ? source.external_ref : project.github_repo,
   );
-  const gitlab = tracker === "gitlab";
-  const [issues, setIssues] = useState(source?.external_ref ?? project.github_repo);
-  const [gitlabUrl, setGitlabUrl] = useState(String(stored.base_url ?? ""));
-  const [gitlabToken, setGitlabToken] = useState("");
-  const [gitlabWebhook, setGitlabWebhook] = useState("");
-  const [gitlabBot, setGitlabBot] = useState(String(stored.bot_login ?? ""));
-  // Only a single-organization deployment reads a CA file path from a project.
-  const caPathAllowed = !useMultiOrg();
-  const [gitlabCaPath, setGitlabCaPath] = useState(String(stored.ca_bundle ?? ""));
-  const [gitlabCa, setGitlabCa] = useState("");
-  const issuesProblem = repoProblemOf(issues, tracker);
-  const urlProblem =
-    gitlab && !/^https?:\/\//.test(gitlabUrl.trim())
-      ? "Enter the GitLab URL, including https://."
-      : null;
-  const gitlabSettings = {
-    base_url: gitlabUrl.trim().replace(/\/$/, ""),
-    bot_login: gitlabBot.trim(),
-    ...(caPathAllowed ? { ca_bundle: gitlabCaPath.trim() } : {}),
-  };
+  const issues = factorial ? project.github_repo : typedIssues;
+  const issuesProblem = repoProblemOf(issues, host, forge.origin);
+  const [typedRef, setRef] = useState(
+    source && !isHostKind(source.kind) ? source.external_ref : "",
+  );
+  const ref = typedRef.trim();
   // No source yet counts as a change: the field starts on the project's repository, and saving
-  // it as it stands is how most projects set one. A typed secret is a change too: a blank one
-  // keeps what is stored.
+  // it as it stands is how most projects set one.
   const changed =
-    repoName(issues) !== (source?.external_ref ?? null) ||
-    tracker !== (source?.kind ?? "github") ||
-    (gitlab &&
-      (Object.entries(gitlabSettings).some(([key, value]) => value !== String(stored[key] ?? "")) ||
-        [gitlabToken, gitlabWebhook, gitlabCa].some((value) => value.trim() !== ""))) ||
-    (!gitlab && draft.changed);
+    kind !== savedKind ||
+    (onTracker ? ref : repoName(issues, host, forge.origin)) !== (source?.external_ref ?? null);
+  const noun = onTracker ? "tickets" : "issues";
   const polled = !source
     ? canManage
       ? "Not set yet: save to set it."
       : "Not set yet."
     : source.last_polled_at
-      ? `Last checked for new issues ${formatRelative(source.last_polled_at)}.`
-      : "Not checked for new issues yet.";
+      ? `Last checked for new ${noun} ${formatRelative(source.last_polled_at)}.`
+      : `Not checked for new ${noun} yet.`;
+  const gitSource = configurationHref(project.id, "repository-setup");
+  const messages = (
+    <>
+      <ErrorMessage error={put.error} title="Couldn't save the ticket source" />
+      {!onTracker && factorial && !connected && (
+        <SectionMessage
+          appearance="warning"
+          title="Connect the Git source again"
+          isAlert={put.isSuccess}
+          actions={canManage ? [{ text: "Open Git source", to: gitSource }] : undefined}
+        >
+          The project reads no tickets and starts no runs until a person signs in to GitHub there
+          and saves its repositories.
+        </SectionMessage>
+      )}
+      {!onTracker && !factorial && !connected && (
+        <SectionMessage
+          appearance="warning"
+          title="Set up the Git source first"
+          actions={canManage ? [{ text: "Open Git source", to: gitSource }] : undefined}
+        >
+          Tickets come through the Git source's {name} connection, and this project has none yet.
+        </SectionMessage>
+      )}
+    </>
+  );
+  const issuesField = (attempted: boolean) => (
+    <TextField
+      label={gitlab ? "GitLab project" : "Issues repository"}
+      className={FIELD_WIDTH.repository}
+      isRequired
+      readOnly={!canManage || factorial}
+      value={issues}
+      onChange={(event) => setIssues(event.target.value)}
+      placeholder={gitlab ? "https://gitlab.example.com/group/app" : `${forge.origin}/acme/widgets`}
+      isMonospaced
+      helperMessage={
+        gitlab
+          ? `Path with namespace. Issues and merge requests come from here. ${polled}`
+          : factorial
+            ? `The Factorial GitHub App reads issues from the project's repository. Change it on Git source. ${polled}`
+            : `The repository whose issues become tickets. ${polled}`
+      }
+      errorMessage={
+        (attempted || issues.trim() !== "") && issuesProblem ? issuesProblem : undefined
+      }
+    />
+  );
+  const refLabel = tracker?.ref_label ?? "Reference";
+  const refField = (attempted: boolean) => (
+    <TextField
+      label={refLabel}
+      className={FIELD_WIDTH.repository}
+      isRequired
+      readOnly={!canManage}
+      value={typedRef}
+      onChange={(event) => setRef(event.target.value)}
+      placeholder={tracker?.ref_example}
+      isMonospaced
+      helperMessage={`Tickets come from here. ${polled}`}
+      errorMessage={attempted && ref === "" ? `${refLabel} is required.` : undefined}
+    />
+  );
   return (
-    // `mutate`, not `mutateAsync`: the failure is rendered from the mutation's `error`, and
-    // `mutateAsync` also rejects — with nothing awaiting it, an unhandled rejection.
     <Form
       onSubmit={() => {
         if (!canManage) return;
-        // The connection saves after the ticket source: it looks up an installation for each
-        // repository, and refuses when they moved while it did.
-        const connection = !gitlab && draft.changed ? draft.body() : null;
-        put.mutate(
-          {
-            kind: tracker,
-            external_ref: repoName(issues),
+        if (onTracker) put.mutate({ kind, external_ref: ref });
+        else if (connected || factorial)
+          put.mutate({
+            kind: host,
+            external_ref: repoName(issues, host, forge.origin),
             webhook_secret_ref: gitlab
-              ? "GITLAB_WEBHOOK_SECRET"
+              ? GITLAB_WEBHOOK_SECRET
               : (source?.webhook_secret_ref ?? null),
-          },
-          {
-            onSuccess: () => {
-              if (connection) connect.mutate(connection, { onSuccess: draft.clearSecrets });
-            },
-          },
-        );
-        if (!gitlab) return;
-        update.mutate({ settings: { ...settings, forge: "gitlab", gitlab: gitlabSettings } });
-        if (gitlabToken.trim()) {
-          putSecret.mutate({ name: "GITLAB_TOKEN", value: gitlabToken.trim() });
-        }
-        if (gitlabWebhook.trim()) {
-          putSecret.mutate({ name: "GITLAB_WEBHOOK_SECRET", value: gitlabWebhook.trim() });
-        }
-        if (gitlabCa.trim()) {
-          putSecret.mutate({ name: "GITLAB_CA_BUNDLE", value: gitlabCa.trim() });
-        }
+          });
       }}
-      validate={() => !issuesProblem && !urlProblem}
+      validate={() => (onTracker ? ref !== "" : !issuesProblem)}
       className="space-y-4"
     >
       {({ attempted }) => (
         <>
-          <div className={FIELD_WIDTH.name}>
-            <Select
-              label="Source"
-              options={TICKET_TRACKERS}
-              value={tracker}
-              disabled={!canManage}
-              onChange={(event) =>
-                setTracker(event.target.value === "gitlab" ? "gitlab" : "github")
-              }
-              helperMessage="GitHub connects with an App or an access token stored on this project. GitLab uses a token stored on this project."
-            />
-          </div>
-          {gitlab && (
-            <div className={FIELD_WIDTH.repository}>
-              <TextField
-                label="GitLab URL"
-                isRequired
-                readOnly={!canManage}
-                value={gitlabUrl}
-                onChange={(event) => setGitlabUrl(event.target.value)}
-                placeholder="https://gitlab.example.com"
-                isMonospaced
-                errorMessage={attempted && urlProblem ? urlProblem : undefined}
-              />
-            </div>
-          )}
-          <div className={FIELD_WIDTH.repository}>
-            <TextField
-              label={gitlab ? "GitLab project" : "Issues repository"}
-              isRequired
-              readOnly={!canManage}
-              value={issues}
-              onChange={(event) => setIssues(event.target.value)}
-              placeholder={gitlab ? "group/app" : "https://github.com/acme/widgets"}
-              isMonospaced
-              helperMessage={
-                gitlab
-                  ? `Path with namespace. Issues and merge requests come from here. ${polled}`
-                  : `The repository whose issues become tickets. ${polled}`
-              }
-              errorMessage={
-                (attempted || issues.trim() !== "") && issuesProblem ? issuesProblem : undefined
-              }
-            />
-          </div>
-          {!gitlab && (
-            <GitHubConnectionFields draft={draft} canManage={canManage} row={connectionRow} />
-          )}
-          {!gitlab && webhook && webhook.state !== "ok" && webhook.state !== "unknown" && (
-            <ConnectionNote row={webhook} />
-          )}
-          {!gitlab && webhook?.summary === "not needed" && webhook.detail && (
-            <p className="pt-1 text-body-sm text-default">
-              <ServerText text={webhook.detail} />
-            </p>
-          )}
-          {gitlab && (
-            <>
-              {canManage && (
+          {messagesSlot === undefined
+            ? messages
+            : messagesSlot && createPortal(messages, messagesSlot)}
+          <Select
+            label="Source"
+            width="large"
+            options={ticketTrackers(host, installed, savedKind)}
+            value={kind}
+            disabled={!canManage}
+            onChange={(event) => {
+              const chosen = event.target.value;
+              setKind(chosen);
+              setRef(source && chosen === source.kind ? source.external_ref : "");
+            }}
+            helperMessage={
+              onTracker ? (
+                kind === savedKind ? (
+                  `Uses the ${trackerName} connection below.`
+                ) : (
+                  `Save, then connect ${trackerName} below.`
+                )
+              ) : (
                 <>
-                  <div className={FIELD_WIDTH.repository}>
-                    <TextField
-                      label="Access token"
-                      type="password"
-                      value={gitlabToken}
-                      onChange={(event) => setGitlabToken(event.target.value)}
-                      helperMessage="Leave blank to keep the stored token. A group or project access token."
-                    />
-                  </div>
-                  <div className={FIELD_WIDTH.repository}>
-                    <TextField
-                      label="Webhook secret"
-                      type="password"
-                      value={gitlabWebhook}
-                      onChange={(event) => setGitlabWebhook(event.target.value)}
-                      helperMessage="Leave blank to keep the stored secret."
-                    />
-                  </div>
+                  Uses the {name} connection from the{" "}
+                  <Link to={gitSource} className="underline underline-offset-2">
+                    Git source
+                  </Link>
+                  .
                 </>
-              )}
-              <div className={FIELD_WIDTH.name}>
-                <TextField
-                  label="Bot username"
-                  readOnly={!canManage}
-                  value={gitlabBot}
-                  onChange={(event) => setGitlabBot(event.target.value)}
-                  placeholder="factory-bot"
-                />
-              </div>
-              {caPathAllowed && (
-                <div className={FIELD_WIDTH.repository}>
-                  <TextField
-                    label="CA bundle path"
-                    readOnly={!canManage}
-                    value={gitlabCaPath}
-                    onChange={(event) => setGitlabCaPath(event.target.value)}
-                    placeholder="/etc/ssl/certs/org-ca.pem"
-                    isMonospaced
-                    helperMessage="Optional PEM file on this host. Any private CA."
-                  />
-                </div>
-              )}
-              {canManage && (
-                <div className={FIELD_WIDTH.prose}>
-                  <TextArea
-                    label="CA bundle PEM"
-                    value={gitlabCa}
-                    onChange={(event) => setGitlabCa(event.target.value)}
-                    placeholder="Paste the PEM, from -----BEGIN CERTIFICATE----- on"
-                    isMonospaced
-                    minimumRows={4}
-                    helperMessage="Optional. Paste extra CA certificates. Stored as GITLAB_CA_BUNDLE. Leave blank to keep the stored bundle."
-                  />
-                </div>
-              )}
-            </>
+              )
+            }
+          />
+          {onTracker ? (
+            refField(attempted)
+          ) : canManage && connected && mode !== null && !factorial ? (
+            <RepositoryPicker
+              key={`${mode}:${project.id}`}
+              label={gitlab ? "GitLab project" : "Issues repository"}
+              request={{ kind: mode, project_id: project.id }}
+              problem={null}
+              value={repoName(issues, host, forge.origin)}
+              onPick={setIssues}
+              field={issuesField(attempted)}
+            />
+          ) : (
+            issuesField(attempted)
           )}
           {canManage && (
-            <>
-              <ErrorMessage
-                error={put.error ?? connect.error ?? update.error ?? putSecret.error}
-                title="Couldn't set the ticket source"
-              />
-              <FormFooter>
-                <Button
-                  type="submit"
-                  appearance="primary"
-                  isDisabled={!changed}
-                  isLoading={
-                    put.isPending || connect.isPending || update.isPending || putSecret.isPending
-                  }
-                >
-                  {source ? "Update source" : "Set source"}
-                </Button>
-              </FormFooter>
-            </>
+            <FormFooter>
+              <Button
+                type="submit"
+                appearance="primary"
+                isDisabled={!changed || !(onTracker || connected || factorial)}
+                isLoading={put.isPending}
+              >
+                Save
+              </Button>
+            </FormFooter>
           )}
         </>
       )}
@@ -1051,6 +1104,14 @@ export function RuntimeBody({ project }: { project: ProjectDetail }) {
                 <p className="text-body-sm text-subtle">
                   <ServerText text={verdict.detail} />
                 </p>
+              )}
+              {verdict?.missing_runtime && canManage && canRuntimes && (
+                <RuntimeSwitch
+                  projectId={project.id}
+                  processKey={process_key}
+                  path={processFilePath(process_key)}
+                  missingSlug={verdict.missing_runtime}
+                />
               )}
               {verdict && needsPermit(verdict.runtime_slug) && (
                 <div className="flex justify-end">

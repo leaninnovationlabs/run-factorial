@@ -165,6 +165,10 @@
   --background-color-surface-pressed: var(--ds-surface-pressed);
   --background-color-surface-sunken: var(--ds-surface-sunken);
   --background-color-table-head: var(--table-head);
+  --background-color-diff-added: var(--diff-added);
+  --background-color-diff-removed: var(--diff-removed);
+  --background-color-diff-hunk: var(--diff-hunk);
+  --background-color-diff-attention: var(--diff-attention);
   --background-color-surface-raised: var(--ds-surface-raised);
   --background-color-surface-raised-hovered: var(--ds-surface-raised-hovered);
   --background-color-surface-overlay: var(--ds-surface-overlay);
@@ -368,6 +372,14 @@
  */
 :root:has([data-tab-bar]) {
   --tab-bar-clearance: calc(3.5rem + 1px + env(safe-area-inset-bottom));
+}
+
+/*
+ * The config editor's problems bar is at the window's foot too, so the same floaters rise above it
+ * while the editor is open: its row (`ProblemsPanel`'s `h-10`) and its top border.
+ */
+:root:has([data-foot-bar]) {
+  --foot-bar-clearance: calc(2.5rem + 1px);
 }
 
 @media (forced-colors: active) {

@@ -8,6 +8,7 @@ import {
   constructNameProblem,
   constructsFor,
   isEmptyManifest,
+  withMcpEntry,
 } from "./constructs";
 
 const DIR = ".factorial";
@@ -18,7 +19,7 @@ const SHELLS = {
     "instructions.md": "Instructions for `__NAME__`.\n",
   },
   skill: { "SKILL.md": "---\nname: __NAME__\n---\n" },
-  mcp: { "server.yaml": "name: __NAME__\n" },
+  mcp: { ".mcp.json": '{"mcpServers": {"__NAME__": {"url": "https://x/__NAME__"}}}\n' },
   process: { "process.yaml": "name: __NAME__ # process-__NAME__.yaml\n" },
 };
 
@@ -36,22 +37,18 @@ describe("what a folder offers", () => {
 
   it("offers each top-level folder its own construct", () => {
     expect(labels(".factorial/agents")).toEqual(["New agent"]);
-    expect(labels(".factorial/mcp")).toEqual(["New MCP server"]);
     expect(labels(".factorial/processes")).toEqual(["New process"]);
     expect(labels(".factorial/skills")).toEqual(["New skill"]);
     expect(labels(".factorial/skills/review-notes")).toEqual(["New skill"]);
   });
 
-  it("offers one agent's own skill and MCP server inside that agent's folder", () => {
-    expect(labels(".factorial/agents/plan-agent")).toEqual([
-      "New MCP server for plan-agent",
-      "New skill for plan-agent",
-    ]);
+  it("offers one agent's own skill inside that agent's folder, and no MCP server", () => {
+    expect(labels(".factorial/agents/plan-agent")).toEqual(["New skill for plan-agent"]);
     expect(labels(".factorial/agents/plan-agent/skills")).toEqual(["New skill for plan-agent"]);
     expect(labels(".factorial/agents/plan-agent/skills/notes")).toEqual([
       "New skill for plan-agent",
     ]);
-    expect(labels(".factorial/agents/plan-agent/mcp")).toEqual(["New MCP server for plan-agent"]);
+    expect(labels(".factorial/agents/plan-agent/mcp")).toEqual([]);
   });
 
   it("offers nothing on a folder no construct belongs in", () => {
@@ -66,7 +63,6 @@ describe("what a folder offers", () => {
     expect(menu.map(constructIcon)).toEqual(["agent", "plug", "lane", "file-markdown"]);
     // Whose it is shows in the folder that was pressed, and again in the prompt.
     expect(constructsFor(".factorial/agents/plan-agent", DIR).map(constructName)).toEqual([
-      "MCP server",
       "Skill",
     ]);
   });
@@ -77,9 +73,7 @@ describe("what a folder offers", () => {
     expect(constructFolder({ kind: "skill", agent: "plan-agent" }, DIR)).toBe(
       ".factorial/agents/plan-agent/skills",
     );
-    expect(constructFolder({ kind: "mcp", agent: "plan-agent" }, DIR)).toBe(
-      ".factorial/agents/plan-agent/mcp",
-    );
+    expect(constructFolder({ kind: "mcp" }, DIR)).toBe(".factorial");
   });
 });
 
@@ -94,7 +88,7 @@ describe("a construct's files", () => {
       ".factorial/skills/notes/SKILL.md",
     ]);
     expect(Object.keys(constructFiles(SHELLS, { kind: "mcp" }, DIR, "tracker"))).toEqual([
-      ".factorial/mcp/tracker.yaml",
+      ".factorial/.mcp.json",
     ]);
     expect(Object.keys(constructFiles(SHELLS, { kind: "process" }, DIR, "fast"))).toEqual([
       ".factorial/processes/process-fast.yaml",
@@ -102,9 +96,6 @@ describe("a construct's files", () => {
     expect(
       Object.keys(constructFiles(SHELLS, { kind: "skill", agent: "plan-agent" }, DIR, "notes")),
     ).toEqual([".factorial/agents/plan-agent/skills/notes/SKILL.md"]);
-    expect(
-      Object.keys(constructFiles(SHELLS, { kind: "mcp", agent: "plan-agent" }, DIR, "tracker")),
-    ).toEqual([".factorial/agents/plan-agent/mcp/tracker.yaml"]);
   });
 
   it("fills the name into every file, everywhere it appears", () => {
@@ -160,9 +151,8 @@ describe("a construct's name", () => {
     expect(
       problem({ kind: "agent" }, "plan-agent", [".factorial/agents/plan-agent/notes.md"]),
     ).toBe("An agent with that name is already here.");
-    expect(problem({ kind: "mcp" }, "tracker", [".factorial/mcp/tracker.yaml"])).toBe(
-      "An MCP server with that name is already here.",
-    );
+    // One file holds every server: adding the entry checks the name, not the path.
+    expect(problem({ kind: "mcp" }, "tracker", [".factorial/.mcp.json"])).toBeNull();
     expect(problem({ kind: "process" }, "fast", [".factorial/processes/process-fast.yaml"])).toBe(
       "A process with that name is already here.",
     );
@@ -185,5 +175,21 @@ describe("an empty manifest", () => {
       true,
     );
     expect(isEmptyManifest("# a comment\nname: x\n")).toBe(false);
+  });
+});
+
+describe("an MCP server entry", () => {
+  const shell = SHELLS.mcp[".mcp.json"];
+
+  it("adds the server under mcpServers beside the ones already there", () => {
+    const next = withMcpEntry('{"mcpServers": {"docs": {"url": "https://d"}}}', shell, "tracker");
+    expect(JSON.parse(next ?? "")).toEqual({
+      mcpServers: { docs: { url: "https://d" }, tracker: { url: "https://x/tracker" } },
+    });
+  });
+
+  it("refuses a name the file already has, or a file that is not JSON", () => {
+    expect(withMcpEntry('{"mcpServers": {"tracker": {}}}', shell, "tracker")).toBeNull();
+    expect(withMcpEntry("{not json", shell, "tracker")).toBeNull();
   });
 });

@@ -2,6 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RequestResult, RestartPreview } from "../../api/types";
+import { type ForgeHost, forgeHost } from "../../forge";
 import { byText, click, mount, settle } from "../../testDom";
 import { RestartDialog } from "./RestartDialog";
 
@@ -59,11 +60,15 @@ function serve(
   return posted;
 }
 
-async function open(onRestarted: (result: RequestResult) => void = () => {}) {
+async function open(
+  onRestarted: (result: RequestResult) => void = () => {},
+  forge: ForgeHost = forgeHost(null, {}),
+  ticket: typeof TICKET = TICKET,
+) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = await mount(
     <QueryClientProvider client={qc}>
-      <RestartDialog ticket={TICKET} onClose={() => {}} onRestarted={onRestarted} />
+      <RestartDialog ticket={ticket} forge={forge} onClose={() => {}} onRestarted={onRestarted} />
     </QueryClientProvider>,
   );
   await settle();
@@ -76,6 +81,15 @@ const confirm = () => byText(document.body, "button", "Restart ticket");
 afterEach(() => vi.unstubAllGlobals());
 
 describe("RestartDialog", () => {
+  it("names a ticket whose key is not a number as the tracker writes it", async () => {
+    serve(preview());
+    const view = await open(undefined, undefined, { ...TICKET, external_key: "ABC-12" });
+    expect(dialog()?.querySelector("h1")?.textContent).toBe(
+      "Restart ABC-12 on the latest process?",
+    );
+    await view.unmount();
+  });
+
   it("names both commits and everything the restart removes", async () => {
     serve(preview({ parked_run: { step: "plan", attempt: 1, kind: "agent" } }));
     const view = await open();
@@ -92,6 +106,27 @@ describe("RestartDialog", () => {
     const items = [...(dialog()?.querySelectorAll("li") ?? [])].map((li) => li.textContent);
     expect(items).toEqual(expect.arrayContaining(["impl/204-remit-to", "spec/204-remit-to"]));
     expect(confirm()?.getAttribute("aria-disabled")).not.toBe("true");
+    await view.unmount();
+  });
+
+  it("says what GitHub can undo on a GitHub project", async () => {
+    serve(preview());
+    const view = await open();
+    const text = dialog()?.textContent ?? "";
+    expect(text).toContain("Pull requests it closes");
+    expect(text).toContain(
+      "A closed pull request keeps its commits, and GitHub can restore a deleted branch.",
+    );
+    await view.unmount();
+  });
+
+  it("words a GitLab project's restart for GitLab", async () => {
+    serve(preview());
+    const view = await open(() => {}, { kind: "gitlab", origin: "https://gitlab.example" });
+    const text = dialog()?.textContent ?? "";
+    expect(text).toContain("Merge requests it closes");
+    expect(text).toContain("A closed merge request keeps its commits.");
+    expect(text).not.toMatch(/GitHub|pull request/i);
     await view.unmount();
   });
 

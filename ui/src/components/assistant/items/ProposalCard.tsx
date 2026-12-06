@@ -6,14 +6,23 @@
  * The card's own row is redrawn as the proposal moves on, so the stream brings its outcome; the
  * answer to a press is shown at once, ahead of that. A service that refused says why, in its own
  * words, as it would anywhere else. A press is sent once, whatever happens to the button.
+ *
+ * A pending ticket, resume or config proposal also offers Edit, which turns the card into its own
+ * editor in place of the preview; the server checks the save before the card is redrawn with the
+ * new text and marked as edited. Until that redraw the card says it is saving and offers no
+ * Approve or Decline, which would decide on the old text it still shows. A redraw the stream has
+ * not brought within 15 s is asked for by reading the conversation again, every 15 s, and the
+ * buttons stay away until the new text is drawn. A card that stops being pending leaves the editor.
  */
 
-import { type ReactNode, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useApproveProposal, useDeclineProposal } from "../../../api/queries";
 import type { ProposalPayload, ProposalStatus } from "../../../api/types";
+import { useAuth } from "../../../auth";
 import type { Role } from "../../../status";
-import { ActionError, Button, CodeBlock, Lozenge, RelativeTime } from "../../ui";
-import { DashboardLink } from "../AssistantProvider";
+import { ActionError, Button, DiffBlock, Lozenge, RelativeTime } from "../../ui";
+import { DashboardLink, useAssistant } from "../AssistantProvider";
+import { ProposalEditForm } from "./ProposalEditForm";
 
 const STATUS: Record<ProposalStatus, { label: string; role: Role }> = {
   pending: { label: "Waiting for you", role: "warning" },
@@ -35,7 +44,15 @@ const FACTS: [key: string, label: string][] = [
   ["repo", "Repository"],
   ["assignee", "Assignee"],
   ["process", "Process"],
+  ["message", "Commit message"],
 ];
+
+/** The tools whose text `mcp_server/chat/edits.py` lets the owner rewrite before Approve. */
+const EDITABLE = new Set([
+  "factorial_config_commit",
+  "factorial_ticket_create",
+  "factorial_ticket_resume",
+]);
 
 function text(value: unknown): string | null {
   if (typeof value === "string" && value.trim()) return value;
@@ -112,6 +129,9 @@ function Preview({ preview }: { preview: Record<string, unknown> }) {
   if (parked) rows.push(["Abandons", parked]);
   const prs = prLinks(preview.close_prs);
   const merged = prLinks(preview.merged_outside);
+  // The host's own word, which the restart's precheck sends: "merge request" on GitLab.
+  const pull = text(preview.pull_name) ?? "pull request";
+  const pulls = `${pull.charAt(0).toUpperCase()}${pull.slice(1)}s`;
   const branches = (Array.isArray(preview.delete_branches) ? preview.delete_branches : []).flatMap(
     (branch) => text(branch) ?? [],
   );
@@ -143,7 +163,7 @@ function Preview({ preview }: { preview: Record<string, unknown> }) {
           </ul>
         </div>
       )}
-      {prs.length > 0 && <PrLinks title="Pull requests it closes" prs={prs} />}
+      {prs.length > 0 && <PrLinks title={`${pulls} it closes`} prs={prs} />}
       {merged.length > 0 && (
         <PrLinks title="Already merged: the restart may repeat this work" prs={merged} />
       )}
@@ -158,11 +178,14 @@ function Preview({ preview }: { preview: Record<string, unknown> }) {
         </div>
       )}
       {diff && (
-        <CodeBlock text={diff} label="The change" isCopyable={false} className="[&>pre]:max-h-80" />
+        <DiffBlock text={diff} label="The change" isCopyable={false} className="[&>pre]:max-h-80" />
       )}
     </div>
   );
 }
+
+/** How long a saved card waits for the stream's redraw before it reads the conversation again. */
+const SAVED_REDRAW_MS = 15_000;
 
 function errorOf(result: Record<string, unknown> | null): string | null {
   return text(result?.error);
@@ -172,39 +195,112 @@ export function ProposalCard({ payload }: { payload: ProposalPayload }) {
   const approve = useApproveProposal();
   const decline = useDeclineProposal();
   const pressed = useRef(false);
+  // The ref stops a second press in the same tick; the state redraws the row before the mutation's
+  // own pending state, which the query client delivers a task later.
+  const [isPressed, setIsPressed] = useState(false);
   const answer = approve.data ?? decline.data;
   const status = answer?.status ?? payload.status;
   const result = answer?.result ?? payload.result;
   const facts = STATUS[status] ?? STATUS.pending;
   const busy = approve.isPending || decline.isPending;
   const reason = status === "refused" || status === "approved" ? errorOf(result) : null;
+  const { sessionEmail } = useAuth();
+  const { refreshConversation } = useAssistant();
+  const [editing, setEditing] = useState(false);
+  const isEditing = editing && status === "pending" && !answer;
+  const editButton = useRef<HTMLButtonElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const card = useRef<HTMLElement>(null);
+  const wasEditing = useRef(false);
+  const preview = JSON.stringify(payload.preview ?? null);
+  // The preview the card showed when its edit was saved; the redraw brings a different one.
+  const [savedFrom, setSavedFrom] = useState<string | null>(null);
+  const isSaving = savedFrom === preview;
+  const editedBy = text((payload.preview?.edited as { by?: unknown } | undefined)?.by);
+  const edited = payload.preview?.edited
+    ? editedBy && editedBy === sessionEmail
+      ? "Edited by you"
+      : "Edited"
+    : null;
+
+  useEffect(() => {
+    if (wasEditing.current && !isEditing) {
+      const focused = document.activeElement;
+      // The editor took the focus with it, unless the person had already moved it elsewhere.
+      if (focused === document.body || card.current?.contains(focused)) {
+        (editButton.current ?? heading.current)?.focus();
+      }
+    }
+    wasEditing.current = isEditing;
+  }, [isEditing]);
+
+  useEffect(() => {
+    if (savedFrom === null) return;
+    if (savedFrom !== preview) {
+      setSavedFrom(null);
+      return;
+    }
+    const timer = setInterval(refreshConversation, SAVED_REDRAW_MS);
+    return () => clearInterval(timer);
+  }, [savedFrom, preview, refreshConversation]);
 
   function decide(which: "approve" | "decline") {
     if (pressed.current) return;
     pressed.current = true;
+    setIsPressed(true);
     const mutation = which === "approve" ? approve : decline;
     mutation.mutate(payload.proposal_id, {
       // A refusal of the press itself (an expired or decided proposal) leaves nothing pending, so
       // the card may be pressed again once it has said why.
       onError: () => {
         pressed.current = false;
+        setIsPressed(false);
       },
     });
   }
 
+  const isOpen = status === "pending" && !answer;
+  const expiry = (
+    <span className="text-body-sm text-subtle">
+      Expires <RelativeTime iso={payload.expires_at} />
+    </span>
+  );
+
   return (
     <section
+      ref={card}
       aria-label={`Proposal: ${payload.title}`}
       className="space-y-3 rounded-lg border border-default bg-surface p-3"
     >
       <header className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-heading-xs text-default">{payload.title}</h3>
+        <h3 ref={heading} tabIndex={-1} className="text-heading-xs text-default">
+          {payload.title}
+        </h3>
         <Lozenge appearance={facts.role}>{facts.label}</Lozenge>
       </header>
-      <Preview preview={payload.preview ?? {}} />
+      {edited && <p className="text-body-sm text-subtle">{edited}</p>}
+      {isEditing ? (
+        <ProposalEditForm
+          proposalId={payload.proposal_id}
+          heading={heading}
+          expiry={expiry}
+          onDone={() => setEditing(false)}
+          onSaved={() => {
+            setSavedFrom(preview);
+            setEditing(false);
+          }}
+        />
+      ) : (
+        <Preview preview={payload.preview ?? {}} />
+      )}
       {reason && <p className="text-body whitespace-pre-wrap text-danger">{reason}</p>}
-      <ActionError error={approve.error ?? decline.error} />
-      {status === "pending" && !answer && (
+      {!isEditing && <ActionError error={approve.error ?? decline.error} />}
+      {isOpen && isSaving && (
+        <p role="status" className="text-body-sm text-subtle">
+          Saving…
+        </p>
+      )}
+      {isOpen && !isEditing && !isSaving && (
         <div className="flex flex-wrap items-center gap-2">
           <Button
             appearance="primary"
@@ -214,6 +310,18 @@ export function ProposalCard({ payload }: { payload: ProposalPayload }) {
           >
             Approve
           </Button>
+          {EDITABLE.has(payload.tool) && !isPressed && (
+            <Button
+              ref={editButton}
+              onClick={() => {
+                approve.reset();
+                decline.reset();
+                setEditing(true);
+              }}
+            >
+              Edit
+            </Button>
+          )}
           <Button
             isLoading={decline.isPending}
             aria-disabled={busy || undefined}
@@ -221,9 +329,7 @@ export function ProposalCard({ payload }: { payload: ProposalPayload }) {
           >
             Decline
           </Button>
-          <span className="text-body-sm text-subtle">
-            Expires <RelativeTime iso={payload.expires_at} />
-          </span>
+          {expiry}
         </div>
       )}
     </section>

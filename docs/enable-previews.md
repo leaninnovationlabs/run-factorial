@@ -257,8 +257,9 @@ Compare their checkout and PR commands with the process gates and postconditions
 
 For a stacked process with spec approval set to `merge: false`, check these rules:
 
-- The agent fetches `spec/<ticket>-<slug>` before it checks for spec files.
-- It creates `impl/<ticket>-<slug>` from that spec branch and reuses the plan agent's slug.
+- The agent fetches the spec branch before it checks for spec files.
+- It creates its own branch from that spec branch. Branch names come from the workspace
+  header the runtime writes from `workspace.branch`, never from the prompt.
 - Its PR targets the spec branch, not `main`.
 - Revisions reuse the implementation branch and handle both `pr_review_comments` and `change_request` inputs.
 
@@ -322,7 +323,10 @@ plan step, a summary page, then `spec.md`, `plan.md` and `tasks.md`.
 - **The worker records what the run changed.** When the run ends, the worker reads the branch on
   GitHub. It records each file that the step's attempts changed there, as a
   `run_outputs_observed` event. The record starts where the branch was when the run started. A
-  step that works on the branch of another step does not get that step's files.
+  step that works on the branch of another step does not get that step's files. While the run
+  works, the worker also records the files each time the branch moves, as a
+  `run_outputs_progress` event. Until the run ends, a declared file that the run did not write
+  yet shows as pending.
 - **Only declared files show.** The step can write other files. Factorial records them, but it
   does not show them.
 - **The API serves them inert.** A file runs no script and loads nothing from outside itself.

@@ -5,17 +5,24 @@
  * never as a zero.
  */
 
-import type { DashboardWeek, PeriodFigures, ProjectDashboard } from "../../api/types";
-import { formatCost, formatDay, formatDuration, formatTokens, plural } from "../../format";
-import { cx, lookStyle, StatTile } from "../ui";
+import type { PeriodFigures, ProjectDashboard } from "../../api/types";
+import {
+  formatCost,
+  formatDay,
+  formatDuration,
+  formatPerWeek,
+  formatTokens,
+  plural,
+} from "../../format";
+import { StatTile } from "../ui";
 import { ChangeLine } from "./ChangeLine";
+import { DoneSparkline } from "./DoneSparkline";
 import { NowChip } from "./NowChip";
 import { utcDay } from "./time";
 
 const money = (value: number) => formatCost(String(value));
 const toCents = (value: number) => Number(value.toFixed(2));
 const toTenths = (value: number) => Number(value.toFixed(1));
-const perWeek = (value: number) => `${value.toFixed(1)} a week`;
 const median = (figures: PeriodFigures) =>
   figures.per_done.median_usd === null ? null : Number(figures.per_done.median_usd);
 
@@ -100,14 +107,14 @@ export function Hero({ data }: { data: ProjectDashboard }) {
         />
         <StatTile
           label="Velocity"
-          value={period.velocity_per_week === null ? null : perWeek(period.velocity_per_week)}
+          value={period.velocity_per_week === null ? null : formatPerWeek(period.velocity_per_week)}
           aside={<DoneSparkline weeks={data.weeks} />}
           change={
             <ChangeLine
               span={span}
               current={period.velocity_per_week}
               previous={before((figures) => figures.velocity_per_week)}
-              format={perWeek}
+              format={formatPerWeek}
               round={toTenths}
               better="up"
             />
@@ -133,31 +140,5 @@ export function Hero({ data }: { data: ProjectDashboard }) {
         />
       </div>
     </div>
-  );
-}
-
-/** Done per week, each bar a share of the busiest week; the caption carries the total and the
- *  image's name every week. */
-function DoneSparkline({ weeks }: { weeks: DashboardWeek[] }) {
-  if (weeks.length < 2) return null;
-  const top = Math.max(1, ...weeks.map((week) => week.done));
-  return (
-    <span
-      role="img"
-      aria-label={`Done by week: ${weeks.map((week) => `${formatDay(week.week_start)} ${week.done}`).join(", ")}`}
-      className="flex h-6 w-20 items-end gap-px self-center"
-    >
-      {weeks.map((week, index) => (
-        <span
-          key={week.week_start}
-          style={{ height: `${(week.done / top) * 100}%`, ...lookStyle("outcome-done") }}
-          // The last week is the one `as_of` falls in, so it is not over yet.
-          className={cx(
-            "min-h-0.5 min-w-px flex-1 rounded-xs bg-[var(--look)]",
-            index === weeks.length - 1 && "opacity-disabled",
-          )}
-        />
-      ))}
-    </span>
   );
 }

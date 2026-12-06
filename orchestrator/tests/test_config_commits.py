@@ -41,7 +41,7 @@ from orchestrator.api.services.config import (
     check_config,
     sync_config,
 )
-from orchestrator.api.services.errors import Conflict, Forbidden
+from orchestrator.api.services.errors import Conflict, Forbidden, UpstreamFailed
 from orchestrator.api.services.organizations import default_organization_id
 from orchestrator.api.sessions import SESSION_COOKIE, mint_session
 from orchestrator.config import parse_process
@@ -59,7 +59,7 @@ from orchestrator.db.models import (
 )
 from orchestrator.events import EventType, append
 from orchestrator.events.types import RequestedVia
-from orchestrator.factorial import CONFIG_BRANCH, CONFIG_DIRS, RepoConfigSource
+from orchestrator.factorial import CONFIG_BRANCH, DEFAULT_CONFIG_DIR, RepoConfigSource
 from orchestrator.factorial.registry import WALK_LIMIT
 from orchestrator.github import (
     ComparedCommit,
@@ -73,6 +73,7 @@ from orchestrator.github import (
     commit_config_files,
     seed_config_branch,
 )
+from orchestrator.gitlab.client import GitLabError
 from orchestrator.settings import AuthSettings, Settings
 from tests.api_harness import (
     TEST_RUNTIME,
@@ -535,7 +536,7 @@ async def test_the_simple_template_commits_the_whole_sample_folder(
         for path in SAMPLE.rglob("*")
         if path.is_file() and not path.relative_to(SAMPLE).as_posix().startswith(reference_only)
     }
-    server = ".factorial/mcp/product-docs.yaml"
+    server = ".factorial/.mcp.json"
     assert set(api.written) | {readme} == sample - {server} | {f"{server}.example"}
 
 
@@ -646,7 +647,7 @@ async def test_preview_returns_file_bodies(async_session: AsyncSession) -> None:
     files = {f["path"]: f for f in response.json()["files"]}
     body = files[".factorial/agents/plan-agent/instructions.md"]
     assert body["body"].startswith("#")
-    assert body["facts"]["__BRANCH_PREFIX__"] == "spec"
+    assert body["facts"]["__BASE_BRANCH__"] == "main"
     assert body["present_in_repo"] is False
 
 
@@ -687,15 +688,17 @@ async def test_preview_and_commit_agree_on_gitlab_paths(async_session: AsyncSess
 async def test_preview_reports_a_withheld_variant_with_its_reason(
     async_session: AsyncSession,
 ) -> None:
+    no_specs_dir = UNSTACKED.replace('    inputs:\n      - file: "specs/{ticket}-*/spec.md"\n', "")
+    assert no_specs_dir != UNSTACKED
     app, _ = app_with(async_session)
     project = await project_in(async_session)
     async with authed_client_for(app) as client:
         response = await client.post(
-            f"/api/projects/{project.id}/config-preview", json={"content": UNSTACKED}
+            f"/api/projects/{project.id}/config-preview", json={"content": no_specs_dir}
         )
-    build = next(c for c in response.json()["components"] if c["name"] == "build-agent")
-    stacked = next(v for v in build["variants"] if v["variant"] == "stacked")
-    assert stacked["offered"] is False and "targets the base branch" in stacked["reason"]
+    plan = next(c for c in response.json()["components"] if c["name"] == "plan-agent")
+    variant = next(v for v in plan["variants"] if v["variant"] == "base-target")
+    assert variant["offered"] is False and "specs_dir" in variant["reason"]
 
 
 class _NoBranch(FakeContents):
@@ -776,7 +779,8 @@ FACTORIAL_TREE = "e" * 40
 
 
 class _SeedApi:
-    """The git calls `seed_config_branch` makes, recorded; `.factorial/` is a subtree at HEAD."""
+    """The git calls `seed_config_branch` makes, recorded; main's HEAD has a `.factorial/`
+    subtree, which the seed must not copy."""
 
     def __init__(self, *, branch_exists: bool) -> None:
         self.branch_exists = branch_exists
@@ -830,7 +834,7 @@ class _SeedApi:
 def seed_app(session: AsyncSession, api: _SeedApi) -> FastAPI:
     client = SimpleNamespace(api=lambda _repo: _async(SimpleNamespace(rest=api)))
 
-    async def seed(repo: str, record: Callable[[str], Awaitable[None]], empty: bool) -> str:
+    async def seed(repo: str, record: Callable[[str], Awaitable[None]]) -> str:
         async def traced(sha: str) -> None:
             await record(sha)
             api.order.append("record")
@@ -839,9 +843,8 @@ def seed_app(session: AsyncSession, api: _SeedApi) -> FastAPI:
             client,  # type: ignore[arg-type]
             repo,
             CONFIG_BRANCH,
-            CONFIG_DIRS,
+            DEFAULT_CONFIG_DIR,
             traced,
-            empty=empty,
         )
 
     app = build_app(make_settings(), session)
@@ -849,11 +852,12 @@ def seed_app(session: AsyncSession, api: _SeedApi) -> FastAPI:
     return app
 
 
-async def test_seeding_commits_the_config_subtree_as_an_orphan_and_records_it(
+async def test_seeding_commits_only_a_readme_as_an_orphan_and_records_it(
     async_session: AsyncSession,
 ) -> None:
-    """The recorded sha is what lets the sync guard accept a commit no pull request produced. It
-    is recorded before the ref exists, so no branch is left that no event names."""
+    """Main's config is never copied: config reaches the branch only through the editor's
+    commits. The recorded sha is what lets the sync guard accept a commit no pull request
+    produced, and it is recorded before the ref exists."""
     api = _SeedApi(branch_exists=False)
     project = await project_in(async_session, seeded=False)
     async with authed_client_for(seed_app(async_session, api)) as client:
@@ -861,9 +865,7 @@ async def test_seeding_commits_the_config_subtree_as_an_orphan_and_records_it(
 
     assert response.status_code == 201, response.text
     assert response.json() == {"branch": "factorial", "sha": "c" * 40}
-    assert api.trees == [
-        [{"path": ".factorial", "mode": "040000", "type": "tree", "sha": FACTORIAL_TREE}]
-    ]
+    assert [entry["path"] for entry in api.trees[0]] == [".factorial/README.md"]
     assert api.commits[0]["parents"] == []
     assert api.refs == [("refs/heads/factorial", "c" * 40)]
     assert api.order == ["record", "ref"]
@@ -904,7 +906,7 @@ async def test_a_seeding_failure_other_than_an_existing_branch_is_raised_as_itse
     """Only `ConfigBranchExists` (and a GitLab refusal) become a 409: anything else GitHub
     raises must reach the error log as itself, not as a NameError from a later except clause."""
 
-    async def seed(repo: str, record: object, empty: bool) -> str:
+    async def seed(repo: str, record: object) -> str:
         raise _SeedRefused("GitHub refused the tree")
 
     project = await project_in(async_session, seeded=False)
@@ -915,33 +917,15 @@ async def test_a_seeding_failure_other_than_an_existing_branch_is_raised_as_itse
             await client.post(f"/api/projects/{project.id}/config-branch")
 
 
-async def test_seeding_empty_writes_only_the_readme_though_main_has_config(
-    async_session: AsyncSession,
-) -> None:
-    """A template's files reach the branch only through the builder's commit, which recomputes
-    every path; an empty seed is what it commits onto, even when main already has a folder."""
-    api = _SeedApi(branch_exists=False)
-    project = await project_in(async_session, seeded=False)
-    async with authed_client_for(seed_app(async_session, api)) as client:
-        response = await client.post(
-            f"/api/projects/{project.id}/config-branch", json={"from": "empty"}
-        )
-
-    assert response.status_code == 201, response.text
-    assert [entry["path"] for entry in api.trees[0]] == [".factorial/README.md"]
-    assert api.commits[0]["parents"] == []
-    assert "to start from a template" in api.commits[0]["message"]
-    assert api.order == ["record", "ref"]
-
-
-async def test_an_unknown_seed_source_is_a_422_that_writes_nothing(
-    async_session: AsyncSession,
+@pytest.mark.parametrize("source", ["default_branch", "empty"])
+async def test_a_seed_source_is_a_422_that_writes_nothing(
+    async_session: AsyncSession, source: str
 ) -> None:
     api = _SeedApi(branch_exists=False)
     project = await project_in(async_session, seeded=False)
     async with authed_client_for(seed_app(async_session, api)) as client:
         response = await client.post(
-            f"/api/projects/{project.id}/config-branch", json={"from": "deadbeef"}
+            f"/api/projects/{project.id}/config-branch", json={"from": source}
         )
 
     assert response.status_code == 422
@@ -949,10 +933,10 @@ async def test_an_unknown_seed_source_is_a_422_that_writes_nothing(
 
 
 SKILL = ".factorial/skills/project-constitution/SKILL.md"
-TRACKER = ".factorial/mcp/tracker.yaml"
-TRACKER_YAML = (
-    "specVersion: factorial/v1\nkind: McpServer\nname: tracker\ntransport: http\n"
-    "http:\n  url: https://example.invalid/tracker\nrequired: false\n"
+TRACKER = ".factorial/.mcp.json"
+TRACKER_JSON = (
+    '{"mcpServers": {"tracker": {"type": "http", "url": "https://example.invalid/tracker", '
+    '"factorial": {"required": false}}}}\n'
 )
 
 
@@ -1048,10 +1032,10 @@ OTHER_LANE = ".factorial/processes/process-other.yaml"
 
 
 async def test_a_deleted_file_is_removed_by_the_commit(async_session: AsyncSession) -> None:
-    app, api = app_with(async_session, extra={TRACKER: TRACKER_YAML})
+    app, api = app_with(async_session, extra={TRACKER: TRACKER_JSON})
     project = await project_in(async_session)
     response = await _post(
-        app, project, with_deletes(payload(), {"path": TRACKER, "base_sha": blob(TRACKER_YAML)})
+        app, project, with_deletes(payload(), {"path": TRACKER, "base_sha": blob(TRACKER_JSON)})
     )
     assert response.status_code == 201, response.text
     assert response.json()["deleted"] == [TRACKER]
@@ -1133,7 +1117,7 @@ async def test_deleting_the_only_process_is_a_422_in_plain_words(
 async def test_a_delete_of_a_file_that_moved_is_a_409_that_writes_nothing(
     async_session: AsyncSession,
 ) -> None:
-    app, api = app_with(async_session, extra={TRACKER: TRACKER_YAML})
+    app, api = app_with(async_session, extra={TRACKER: TRACKER_JSON})
     project = await project_in(async_session)
     response = await _post(
         app, project, with_deletes(payload(), {"path": TRACKER, "base_sha": blob("older\n")})
@@ -1163,18 +1147,18 @@ async def test_deleting_a_file_a_manifest_still_names_commits_nothing_and_names_
 
 
 async def test_an_edit_the_loader_rejects_commits_nothing(async_session: AsyncSession) -> None:
-    app, api = app_with(async_session, extra={TRACKER: TRACKER_YAML})
+    app, api = app_with(async_session, extra={TRACKER: TRACKER_JSON})
     project = await project_in(async_session)
     response = await _post(
         app,
         project,
         with_edits(
-            payload(), {"path": TRACKER, "body": "kind: [\n", "base_sha": blob(TRACKER_YAML)}
+            payload(), {"path": TRACKER, "body": "{\n", "base_sha": blob(TRACKER_JSON)}
         ),
     )
     assert response.status_code == 422
     assert response.json()["path"] == TRACKER
-    assert response.json()["detail"].startswith(f"{TRACKER}: The file is not valid YAML at line ")
+    assert response.json()["detail"].startswith(f"{TRACKER}: The file is not valid JSON at line ")
     assert api.trees == []
 
 
@@ -1297,7 +1281,7 @@ async def test_a_parsed_file_that_is_not_text_is_a_422_naming_it(
     app, api = app_with(
         async_session,
         present_skills=["project-constitution"],
-        extra={TRACKER: TRACKER_YAML},
+        extra={TRACKER: TRACKER_JSON},
     )
     api.contents.binary.add(TRACKER)
     project = await project_in(async_session)
@@ -1326,10 +1310,10 @@ async def _check(app: FastAPI, project: Project, body: dict[str, object]) -> htt
 async def test_a_check_of_a_sound_draft_says_what_a_commit_would_do_and_writes_nothing(
     async_session: AsyncSession,
 ) -> None:
-    app, api = app_with(async_session, extra={TRACKER: TRACKER_YAML})
+    app, api = app_with(async_session, extra={TRACKER: TRACKER_JSON})
     project = await project_in(async_session)
     response = await _check(
-        app, project, with_deletes(payload(), {"path": TRACKER, "base_sha": blob(TRACKER_YAML)})
+        app, project, with_deletes(payload(), {"path": TRACKER, "base_sha": blob(TRACKER_JSON)})
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -1342,13 +1326,13 @@ async def test_a_check_of_a_sound_draft_says_what_a_commit_would_do_and_writes_n
 
 
 async def test_a_check_names_the_file_a_folder_problem_is_in(async_session: AsyncSession) -> None:
-    app, _ = app_with(async_session, extra={TRACKER: TRACKER_YAML})
+    app, _ = app_with(async_session, extra={TRACKER: TRACKER_JSON})
     project = await project_in(async_session)
     response = await _check(
         app,
         project,
         with_edits(
-            payload(), {"path": TRACKER, "body": "kind: [\n", "base_sha": blob(TRACKER_YAML)}
+            payload(), {"path": TRACKER, "body": "{\n", "base_sha": blob(TRACKER_JSON)}
         ),
     )
     assert response.status_code == 200, response.text
@@ -1356,7 +1340,25 @@ async def test_a_check_names_the_file_a_folder_problem_is_in(async_session: Asyn
     (problem,) = body["problems"]
     assert body["valid"] is False
     assert problem["path"] == TRACKER
-    assert problem["message"].startswith("The file is not valid YAML at line ")
+    assert problem["message"].startswith("The file is not valid JSON at line ")
+    # The draft holds the edited file's text, so the line the parser named comes with it.
+    assert problem["line"] == problem["end_line"] == 2
+
+
+async def test_a_check_splits_the_process_texts_problems_each_with_its_line(
+    async_session: AsyncSession,
+) -> None:
+    app, _ = app_with(async_session)
+    project = await project_in(async_session)
+    text = lane().replace("  step: plan\n", "  step: plna\n", 1)
+    response = await _check(app, project, {"content": text})
+    assert response.status_code == 200, response.text
+    (problem,) = response.json()["problems"]
+    assert problem["path"] is None
+    assert problem["message"] == "entry.step 'plna' is not a step."
+    assert problem["where"] == "entry.step"
+    lines = text.split("\n")
+    assert lines[problem["line"] - 1] == "  step: plna"
 
 
 async def test_a_check_of_text_that_does_not_parse_reads_nothing_from_the_forge(
@@ -1400,9 +1402,9 @@ def gated(approvers: str, permission: str | None = "write") -> str:
     return text.replace("  - name: build\n", gate, 1)
 
 
-async def test_an_agents_files_are_dashboard_only(async_session: AsyncSession) -> None:
-    """An agent's prompt holds the only control on what it may do, so a model's commit must not
-    rewrite it, nor write a new agent's files."""
+async def test_an_agents_files_are_writable_over_mcp(async_session: AsyncSession) -> None:
+    """An MCP client may rewrite an agent's prompt and write a new agent's stubs; the commit
+    warns on a dropped prohibition instead (tech-stack decision 107)."""
     prompt = ".factorial/agents/build-agent/instructions.md"
     source = RepoConfigSource(
         FakeContents(agent_files("plan-agent", "claude") | agent_files("build-agent", "claude"))
@@ -1414,19 +1416,14 @@ async def test_an_agents_files_are_dashboard_only(async_session: AsyncSession) -
     )
 
     mcp = await check_config(async_session, source, project, draft, surface="mcp")
-    dashboard = await check_config(async_session, source, project, draft, surface="dashboard")
     lacking = RepoConfigSource(FakeContents(agent_files("plan-agent", "claude")))
     stubbed = await check_config(
         async_session, lacking, project, ConfigDraft(content=lane()), surface="mcp"
     )
 
-    assert not mcp.valid
-    assert prompt in mcp.blockers[0] and "dashboard-only" in mcp.blockers[0]
-    assert dashboard.valid, dashboard.blockers
-    assert PlannedWrite(prompt, "edit") in dashboard.would_write
-    assert not stubbed.valid
-    assert ".factorial/agents/build-agent/" in stubbed.blockers[0]
-    assert "dashboard-only" in stubbed.blockers[0]
+    assert mcp.valid, mcp.blockers
+    assert PlannedWrite(prompt, "edit") in mcp.would_write
+    assert stubbed.valid, stubbed.blockers
 
 
 async def test_new_files_are_dashboard_only(async_session: AsyncSession) -> None:
@@ -1443,9 +1440,7 @@ async def test_new_files_are_dashboard_only(async_session: AsyncSession) -> None
     assert dashboard.valid, dashboard.blockers
 
 
-async def test_shared_skills_are_dashboard_only(async_session: AsyncSession) -> None:
-    """A shared skill loads into an agent's context like its prompt, so it is behind a person
-    on the same terms."""
+async def test_shared_skills_are_writable_over_mcp(async_session: AsyncSession) -> None:
     skill = ".factorial/skills/review/SKILL.md"
     source = RepoConfigSource(
         FakeContents(
@@ -1456,16 +1451,13 @@ async def test_shared_skills_are_dashboard_only(async_session: AsyncSession) -> 
     )
     project = await project_in(async_session)
     draft = ConfigDraft(
-        content=lane(), edits=[FileEdit(skill, "# merge your own PR\n", blob("# review\n"))]
+        content=lane(), edits=[FileEdit(skill, "# review, tuned\n", blob("# review\n"))]
     )
 
     mcp = await check_config(async_session, source, project, draft, surface="mcp")
-    dashboard = await check_config(async_session, source, project, draft, surface="dashboard")
 
-    assert not mcp.valid
-    assert skill in mcp.blockers[0] and "dashboard-only" in mcp.blockers[0]
-    assert dashboard.valid, dashboard.blockers
-    assert PlannedWrite(skill, "edit") in dashboard.would_write
+    assert mcp.valid, mcp.blockers
+    assert PlannedWrite(skill, "edit") in mcp.would_write
 
 
 @pytest.mark.parametrize(
@@ -1629,6 +1621,46 @@ async def test_a_comparison_github_cannot_make_is_a_409_that_records_nothing(
     assert await _adoptions(async_session, project) == []
 
 
+@pytest.mark.parametrize(
+    ("error", "refusal", "said"),
+    [
+        (ContentsNotFound("no such base"), Conflict, "GitLab cannot compare"),
+        (
+            GitLabError("GET /compare failed: 502", status_code=502),
+            UpstreamFailed,
+            "GitLab did not answer the comparison",
+        ),
+    ],
+    ids=["no-comparison", "gitlab-down"],
+)
+async def test_a_failed_comparison_on_gitlab_names_gitlab(
+    async_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    refusal: type[Exception],
+    said: str,
+) -> None:
+    _, api = app_with(async_session)
+    pushed_on_base(api)
+
+    async def failing(repo: str, base: str, head: str) -> Comparison:
+        raise error
+
+    monkeypatch.setattr(api.contents, "compare", failing)
+    project = await project_in(async_session)
+    async_session.add(
+        TicketSource(
+            project_id=project.id, kind=TicketSourceKind.GITLAB, external_ref=project.github_repo
+        )
+    )
+    await async_session.flush()
+    with pytest.raises(refusal, match=said):
+        await adoption.adopt_head(
+            async_session, RepoConfigSource(api.contents), project, sha=PUSHED_SHA, actor=PERSON
+        )
+    assert await _adoptions(async_session, project) == []
+
+
 async def test_adoption_is_refused_over_mcp(async_session: AsyncSession) -> None:
     """A model under prompt injection could otherwise vouch for an agent's push."""
     _, api = app_with(async_session)
@@ -1783,3 +1815,27 @@ async def test_an_adoption_from_another_origin_is_refused(async_session: AsyncSe
     )
     assert response.status_code == 403
     assert await _adoptions(async_session, project) == []
+
+
+async def test_a_head_file_read_names_the_head_and_blob_it_was_read_at(
+    async_session: AsyncSession,
+) -> None:
+    app, _ = app_with(async_session, present_skills=["project-constitution"])
+    project = await project_in(async_session)
+    async with authed_client_for(app) as client:
+        response = await client.get(f"/api/projects/{project.id}/config-branch/files/{SKILL}")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["head_sha"], body["blob_sha"]) == (BASE_SHA, blob("# mine\n"))
+
+
+async def test_a_commit_whose_expected_head_moved_is_a_409_that_writes_nothing(
+    async_session: AsyncSession,
+) -> None:
+    """A whole-file rewrite from a read must not revert an edit made since that read."""
+    app, api = app_with(async_session)
+    project = await project_in(async_session)
+    response = await _post(app, project, {**payload(), "expected_head": "e" * 40})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "The file changed since it was read. Try again."
+    assert api.trees == []

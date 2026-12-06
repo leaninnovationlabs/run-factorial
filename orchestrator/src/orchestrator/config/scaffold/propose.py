@@ -33,7 +33,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
-from orchestrator.config.loader import AGENTS_DIR, MCP_DIR, SKILLS_DIR
+from orchestrator.config.loader import AGENTS_DIR, MCP_ANY, SKILLS_DIR
 from orchestrator.config.models import AgentStep, ProcessConfig
 from orchestrator.config.scaffold import CONFIG_DIR
 from orchestrator.config.scaffold.catalog import (
@@ -110,7 +110,7 @@ def _target(kind: Kind, name: str, relative: str) -> str:
         return f"{CONFIG_DIR}/{AGENTS_DIR}/{name}/{relative}"
     if kind == "skill":
         return f"{CONFIG_DIR}/{SKILLS_DIR}/{name}/{relative}"
-    return f"{CONFIG_DIR}/{MCP_DIR}/{relative}"
+    return f"{CONFIG_DIR}/{relative}"
 
 
 def propose(
@@ -220,7 +220,7 @@ def propose(
             entry = available.get((kind, name))
             if entry is None:
                 continue
-            present = name in present_set
+            present = name in present_set or (kind == "mcp" and MCP_ANY in present_set)
             offers, _, _ = offers_for(entry, lane, present)
             components.append(ComponentProposal(name, kind, offers, present, False))
 

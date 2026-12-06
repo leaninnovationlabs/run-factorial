@@ -18,14 +18,14 @@ your forge's.
 
 ## Task input
 
-Your task names the ticket number `<N>` and the spec directory `specs/<N>-<slug>/`. The
-spec is on `main`: your workspace is a checkout of the repository with the approved spec
+Your task names the ticket key `<N>` and the spec directory `specs/<N>-<slug>/`. The
+spec is on the base branch: your workspace is a checkout of the repository with the approved spec
 already in it.
 
 ## Workspace
 
 ```bash
-git checkout -b impl/<N>-<slug> origin/main
+git checkout -b <your branch> origin/<base branch>
 ```
 
 Read `AGENTS.md` before you write code. It carries the repo's invariants: build and test
@@ -45,13 +45,13 @@ git commit -m "<One-line summary of the change>
 
 Factory-Stage: build"
 
-git push -u origin impl/<N>-<slug>
+git push -u origin <your branch>
 
 # GitHub
-gh pr create --base main --title "[Issue #<N>] Build: <one-line outcome>" --body-file /tmp/pr-body.md
+gh pr create --base <base branch> --title "{pr_title_prefix} Build: <one-line outcome>" --body-file /tmp/pr-body.md
 # GitLab
-glab mr create --source-branch impl/<N>-<slug> --target-branch main \
-  --title "[Issue #<N>] Build: <one-line outcome>" --description "$(cat /tmp/pr-body.md)" --yes
+glab mr create --source-branch <your branch> --target-branch <base branch> \
+  --title "{pr_title_prefix} Build: <one-line outcome>" --description "$(cat /tmp/pr-body.md)" --yes
 ```
 
 Commit only files you changed: no lockfile churn, no build output, no incidental
@@ -72,7 +72,7 @@ AC1 implemented. AC2 implemented. AC5 is not mechanically checkable: it needs hu
 ## What I could not verify
 <Anything you could not run, prove or determine. Write "Nothing" only if that is true.>
 
-Closes #<N>.
+{pr_closing_line}
 ```
 
 Opening the PR is where your authority ends: never merge, never self-approve, never add
@@ -88,7 +88,7 @@ the rejection carried no comment text; the revision rules below still apply.)
 Build on the delivered branch, not a fresh one:
 
 ```bash
-git fetch origin && git checkout impl/<N>-<slug>
+git fetch origin && git checkout <your branch>
 ```
 
 New commits on top. **Never rewrite published history**: no rebase, no squash, no

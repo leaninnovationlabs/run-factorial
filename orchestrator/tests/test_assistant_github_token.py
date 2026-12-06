@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -23,9 +25,10 @@ from orchestrator.assistant.github_token import (
     factory_repos_from_rows,
     tool_deps,
 )
-from orchestrator.db.models import Project, TicketSourceKind
-from orchestrator.github import GitHubStateSource
+from orchestrator.db.models import Project, TicketSource, TicketSourceKind
 from orchestrator.github.client import GITHUB_API_URL, RateLimited
+from orchestrator.github.host import GitHubForge, GitHubTracker
+from orchestrator.mcp_server.context import ToolContext
 from orchestrator.settings import AssistantProcessSettings
 from tests.api_harness import TOKEN, make_settings
 from tests.assistant_fakes import FakeClock
@@ -213,21 +216,82 @@ async def test_the_ports_have_no_writer_and_no_reader_without_a_token() -> None:
     settings = make_settings()
     project = Project(name="p", github_repo="acme/api")
     deps = tool_deps(lambda: settings, sessions=None, cache=cache)  # type: ignore[arg-type]
-    assert await deps.issue_writer(project) is None
+    assert not deps.writes
     assert await deps.commit_writer(project) is None
     assert await deps.github(project) is None
     assert await deps.config_source(project) is None
-    assert await deps.repo_reader(project) is None
+    # The restart preview reads through the project's bindings, over `github` and `gitlab`.
+    assert deps.repo_reader is None
     assert deps.github_missing == NO_TOKEN
     await cache.refresh(REPOS, wall_clock=WALL)
     github = await deps.github(project)
     assert github is not None and isinstance(github.client, ReadTokenClient)
     assert await deps.config_source(project) is not None
-    reader = await deps.repo_reader(project)
-    assert reader is not None
-    assert isinstance(reader("acme/api", 7), GitHubStateSource)
-    assert await deps.issue_writer(project) is None
+    assert not deps.writes
     assert await deps.commit_writer(project) is None
+
+
+class _SourceOnly:
+    """A session that answers the ticket source read and nothing else."""
+
+    def __init__(self, source: TicketSource) -> None:
+        self.source = source
+
+    async def execute(self, _: object) -> Any:
+        return SimpleNamespace(scalar_one_or_none=lambda: self.source)
+
+
+async def test_the_restart_preview_s_bindings_read_on_the_read_token_alone() -> None:
+    """The restart preview reads through `ToolContext.bindings`, so its tracker and forge are
+    built on the cached read-only client, never on one that mints or holds a stored token."""
+    clock = FakeClock()
+    cache = _cache(clock, Fetches(clock))
+    settings = make_settings()
+    deps = tool_deps(lambda: settings, sessions=None, cache=cache)  # type: ignore[arg-type]
+    project = Project(id=7, name="p", github_repo="acme/api")
+    source = TicketSource(project_id=7, kind=TicketSourceKind.GITHUB, external_ref="acme/api")
+    context = ToolContext(
+        session=_SourceOnly(source),  # type: ignore[arg-type]
+        settings=settings,
+        deps=deps,
+        organization_id=1,
+    )
+    assert await context.bindings(project) is None
+
+    await cache.refresh(REPOS, wall_clock=WALL)
+    bindings = await context.bindings(project)
+    assert bindings is not None
+    tracker, forge = bindings.tracker, bindings.forge
+    assert isinstance(tracker, GitHubTracker) and isinstance(forge, GitHubForge)
+    assert isinstance(tracker.github.client, ReadTokenClient)
+    assert isinstance(forge.github.client, ReadTokenClient)
+
+
+async def test_a_project_on_the_deployment_s_app_reads_as_the_login_the_api_names() -> None:
+    """The process holds no App settings to read the slug from, and the fence on a pending
+    issue's comments needs the login. A project not on that App never takes it."""
+    clock = FakeClock()
+
+    async def fetch() -> list[ReadEntry]:
+        return [
+            ReadEntry(
+                repos=REPOS,
+                token=SecretStr("t"),
+                expires_at=clock() + timedelta(hours=1),
+                base_url="https://api.github.com",
+                bot_login="run-factorial[bot]",
+            )
+        ]
+
+    cache = ReadTokenCache(fetch, clock=clock)
+    await cache.refresh(REPOS, wall_clock=WALL)
+    deps = tool_deps(make_settings, sessions=None, cache=cache)  # type: ignore[arg-type]
+    for mode, login in (("factorial", "run-factorial[bot]"), ("app", "own[bot]")):
+        bag = {"mode": mode, "bot_login": "own[bot]"}
+        github = await deps.github(
+            Project(name="p", github_repo="acme/api", settings={"github": bag})
+        )
+        assert github is not None and github.bot_login == login
 
 
 async def test_the_fetch_asks_the_api_on_loopback_with_the_api_token() -> None:

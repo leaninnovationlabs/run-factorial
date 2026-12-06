@@ -24,8 +24,14 @@ export const keys = {
   members: ["members"] as const,
   invites: ["invites"] as const,
   projects: ["projects"] as const,
+  /** The Projects page's sums. Outside the list's key on purpose: the list polls and is
+   *  invalidated by every project write, and the sums are read once (`useProjectsUsage`). */
+  projectsUsage: ["projects-usage"] as const,
   project: (id: number) => ["projects", id] as const,
   githubConnection: (id: number) => ["projects", id, "github-connection"] as const,
+  trackerConnection: (id: number) => ["projects", id, "tracker-connection"] as const,
+  trackerUsers: (id: number) => ["projects", id, "tracker-users"] as const,
+  trackerPeople: (id: number, query: string) => ["projects", id, "tracker-people", query] as const,
   unknownHead: (id: number) => ["projects", id, "unknown-head"] as const,
   projectReadiness: (id: number) => ["projects", id, "readiness"] as const,
   pendingIssues: (id: number) => ["projects", id, "pending"] as const,
@@ -57,6 +63,10 @@ export const keys = {
   configFile: (id: number, versionId: number | undefined, path: string | null) =>
     ["process-versions", id, versionId, "files", path] as const,
   processTemplates: ["process-templates"] as const,
+  githubApp: ["github-app"] as const,
+  githubPermissions: ["github-permissions"] as const,
+  /** The installed trackers: what the deployment ships, the same for every project. */
+  trackers: ["trackers"] as const,
   ticket: (ticketId: number) => ["tickets", ticketId] as const,
   timeline: (ticketId: number) => ["tickets", ticketId, "timeline"] as const,
   /** By the pinned version as well as the ticket: a snapshot never changes, but a restart moves
@@ -76,6 +86,7 @@ export const keys = {
   overview: ["overview"] as const,
   runtimes: ["runtimes"] as const,
   runtimeOptions: ["runtime-options"] as const,
+  runtimeManaged: ["runtime-managed"] as const,
   runtimeProjects: (id: number) => ["runtimes", id, "projects"] as const,
   runtimeTemplates: (id: number) => ["runtimes", id, "templates"] as const,
   /** Keyed by session as well as runtime: a second "Connect" starts a new session, and the old
@@ -87,7 +98,6 @@ export const keys = {
     ["projects", id, "config-preview", content] as const,
   /** Under the project, so a seed's invalidation drops it: once the branch exists, the gallery
    *  stops offering the copy. */
-  defaultBranchConfig: (id: number) => ["projects", id, "default-branch-config"] as const,
   mcpTokens: ["mcp", "tokens"] as const,
   mcpTools: ["mcp", "tools"] as const,
   version: ["version"] as const,
@@ -97,6 +107,8 @@ export const keys = {
   conversations: ["assistant", "conversations"] as const,
   /** An editor card's draft never changes: its item is written once. */
   assistantDraft: (itemId: number) => ["assistant", "drafts", itemId] as const,
+  editableProposal: (proposalId: number) =>
+    ["assistant", "proposals", proposalId, "editable"] as const,
 };
 
 /**

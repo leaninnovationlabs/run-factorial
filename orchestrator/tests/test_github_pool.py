@@ -65,3 +65,25 @@ async def test_an_unconnected_project_has_no_client(monkeypatch: pytest.MonkeyPa
 
 def test_the_pool_is_one_per_process() -> None:
     assert mod.pool() is mod.pool()
+
+
+async def test_a_dropped_client_revokes_the_run_tokens_it_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connections: dict[int, Any] = {1: _connection("old")}
+    _connected(monkeypatch, connections)
+    pool = GitHubPool()
+    before = await pool.for_project(None, Project(id=1))  # type: ignore[arg-type]
+    assert before is not None
+    revoked: list[str] = []
+
+    async def revoke(token: SecretStr, *, repo: str) -> None:
+        revoked.append(f"{repo}:{token.get_secret_value()}")
+
+    monkeypatch.setattr(before, "revoke_run_token", revoke)
+    await before.hold_run_token("acme/app", 7, SecretStr("ghs_run"))
+
+    connections[1] = _connection("new")
+    await pool.for_project(None, Project(id=1))  # type: ignore[arg-type]
+
+    assert revoked == ["acme/app:ghs_run"]

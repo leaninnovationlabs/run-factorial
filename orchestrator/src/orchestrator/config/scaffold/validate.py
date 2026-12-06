@@ -15,9 +15,9 @@ bundle does not rewrite it, but the loader resolves every `skills.shared` name a
 in front of it, so its absence here would read as a defect in config that is in fact complete. The
 bundle names those skills, so a manifest declaring one that exists nowhere still fails.
 
-A shared MCP server already in the target repo gets the same treatment for the same reason: the
-loader resolves every `mcp.shared` name against `.factorial/mcp/`, and the bundle does not rewrite a
-server the repo already owns.
+An MCP server already in the target repo gets the same treatment for the same reason: the loader
+resolves every `mcp:` name against `.factorial/.mcp.json`, and the bundle does not rewrite a server
+the repo already owns.
 
 A commit that edits files the target repo already has is validated against the repo too: the route
 passes every path in the config branch's folder as `base_files` — the text of each file the loader
@@ -29,6 +29,7 @@ is left out of that tree, so a manifest that still names it fails here.
 
 from __future__ import annotations
 
+import json
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -36,13 +37,14 @@ from pathlib import Path
 from orchestrator.config.loader import (
     AGENT_FILE,
     AGENTS_DIR,
-    MCP_DIR,
+    MCP_JSON_FILE,
     SKILL_FILE,
     SKILLS_DIR,
     AdlcConfig,
     ConfigError,
     load_config_folder,
     load_processes,
+    refuse_legacy_mcp,
 )
 from orchestrator.config.models import AgentStep
 from orchestrator.config.scaffold import CONFIG_DIR, ScaffoldBundle
@@ -68,17 +70,13 @@ limits:
 """
 
 #: Written only inside the temp directory, never proposed to a repo. Unlike a skill stand-in, this
-#: must parse as a valid `McpServerManifest` — `load_shared_mcp_servers` validates every file under
-#: `mcp/`, not merely checks that it exists.
-_PLACEHOLDER_MCP = """\
-specVersion: factorial/v1
-kind: McpServer
-name: {name}
-transport: http
-http:
-  url: https://example.invalid/{name}
-required: false
-"""
+#: must be a valid server entry: the loader validates every entry of `.mcp.json`.
+def _placeholder_mcp(name: str) -> dict[str, object]:
+    return {
+        "type": "http",
+        "url": f"https://example.invalid/{name}",
+        "factorial": {"required": False},
+    }
 
 
 def validate_bundle(
@@ -91,7 +89,9 @@ def validate_bundle(
             return _load(Path(tmp), bundle, base_files)
         except ConfigError as exc:
             # The loader names the temp copy it read; the operator knows the repository's path.
-            raise ConfigError(str(exc.path).removeprefix(f"{tmp}/"), exc.detail) from exc
+            raise ConfigError(
+                str(exc.path).removeprefix(f"{tmp}/"), exc.detail, exc.issues
+            ) from exc
 
 
 def _load(root: Path, bundle: ScaffoldBundle, base_files: Mapping[str, str] | None) -> AdlcConfig:
@@ -147,11 +147,32 @@ def _load(root: Path, bundle: ScaffoldBundle, base_files: Mapping[str, str] | No
     # Same reasoning as the skill loop above, and for the same defect this guards against:
     # a stand-in for every undeclared-and-absent server would also absorb a manifest naming
     # a server nothing provides, which must still fail here.
-    for name in sorted(bundle.present_mcp):
-        server = config_root / MCP_DIR / f"{name}.yaml"
-        if server.is_file() or f"{CONFIG_DIR}/{MCP_DIR}/{name}.yaml" in bundle.deleted:
-            continue
-        server.parent.mkdir(parents=True, exist_ok=True)
-        server.write_text(_PLACEHOLDER_MCP.format(name=name))
+    mcp_json = config_root / MCP_JSON_FILE
+    if bundle.present_mcp and f"{CONFIG_DIR}/{MCP_JSON_FILE}" not in bundle.deleted:
+        try:
+            data = json.loads(mcp_json.read_text()) if mcp_json.is_file() else {}
+        except ValueError:
+            data = None  # the loader names the bad file below
+        if isinstance(data, dict):
+            servers = data.setdefault("mcpServers", {})
+            if isinstance(servers, dict):
+                for name in sorted(bundle.present_mcp):
+                    servers.setdefault(name, _placeholder_mcp(name))
+                mcp_json.parent.mkdir(parents=True, exist_ok=True)
+                mcp_json.write_text(json.dumps(data))
 
-    return load_config_folder(config_root)
+    config = load_config_folder(config_root)
+    # Only the manifests this commit writes: an agent it leaves alone keeps the old form until
+    # its own repo's migration, and a pinned snapshot still reads it.
+    for path in bundle.files:
+        parts = path.split("/")
+        if (
+            path not in bundle.stub_paths
+            and parts[:2] == [CONFIG_DIR, AGENTS_DIR]
+            and len(parts) == 4
+            and parts[3] == AGENT_FILE
+            and parts[2] in config.agents
+        ):
+            name = parts[2]
+            refuse_legacy_mcp(config.agents[name], config_root / AGENTS_DIR / name / AGENT_FILE)
+    return config

@@ -16,6 +16,7 @@ from runtime.adapters._cli.environment import (
     git_env,
     host_session_environment,
 )
+from runtime.adapters._cli.forge import run_forge
 from runtime.adapters.claude_cli.auth import (
     AUTH_MODE_SUBSCRIPTION,
     require_api_key,
@@ -90,7 +91,7 @@ def _tui_environment(
     Either way its HOME is `home`, the run's own (`HOME_DIRNAME`). `tui_env` and the config pin
     come last.
     """
-    identity = agent_git_identity(bot_login)
+    identity = agent_git_identity(bot_login, run_forge(secrets)[1])
     if credential_less:
         env = identity | _credential_free_environment(secrets, config_dir)
     else:

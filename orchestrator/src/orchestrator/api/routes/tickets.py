@@ -13,7 +13,7 @@ says why: it clears an operational flag that gates leasing rather than advancing
 the loop could never observe a request event for a ticket it does not lease.
 
 Every route here answers from Postgres except `GET /tickets/{id}/issue` and
-`GET /tickets/{id}/restart/preview`, which read GitHub and fail when GitHub does. Slow ones:
+`GET /tickets/{id}/restart/preview`, which read the project's host and fail when it does. Slow ones:
 those reads, and the seven writes above, which hold their answer up to `api.wakes.WAIT_SECONDS`
 for the worker's pass.
 """
@@ -21,24 +21,24 @@ for the worker's pass.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
-from githubkit.exception import RequestFailed
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.access import Permission
+from orchestrator.adapters.registry import host_failure, project_people, unbound_reason
 from orchestrator.api.access import needs
 from orchestrator.api.auth import PrincipalDep
 from orchestrator.api.deps import (
-    GITHUB_NOT_CONNECTED,
     GitHubForDep,
     IssueReaderDep,
     RepoReaderDep,
     SessionDep,
+    read_bindings,
 )
 from orchestrator.api.gate_pull import observed_gate_pull_request
 from orchestrator.api.schemas import (
@@ -79,8 +79,6 @@ from orchestrator.db.models import (
     StepRun,
     StepRunStatus,
     Ticket,
-    TicketSource,
-    TicketSourceKind,
     TicketStatus,
 )
 from orchestrator.events import (
@@ -97,6 +95,7 @@ from orchestrator.factorial.registry import lane_head
 from orchestrator.predicates.words import describe
 from orchestrator.worker.gate_conflicts import pending_conflict_fix
 from orchestrator.worker.redos import redo_target
+from orchestrator.worker.templates import ticket_values
 
 router = APIRouter(tags=["tickets"])
 logger = logging.getLogger(__name__)
@@ -164,13 +163,12 @@ async def _ticket_detail(session: SessionDep, ticket: Ticket) -> TicketDetail:
         )
     ).one()
     head = await lane_head(session, ticket.project_id, process_key)
-    organization, repo = (
-        await session.execute(
-            select(Project.organization_slug, Project.github_repo).where(
-                Project.id == ticket.project_id
-            )
-        )
-    ).one()
+    project = (
+        await session.execute(select(Project).where(Project.id == ticket.project_id))
+    ).scalar_one()
+    values = ticket_values(
+        ticket, repo=project.github_repo, people=await project_people(session, project)
+    )
     runs = (
         (
             await session.execute(
@@ -195,7 +193,7 @@ async def _ticket_detail(session: SessionDep, ticket: Ticket) -> TicketDetail:
     return TicketDetail(
         id=ticket.id,
         project_id=ticket.project_id,
-        organization=organization,
+        organization=project.organization_slug,
         external_key=ticket.external_key,
         title=ticket.title,
         process_version_id=ticket.process_version_id,
@@ -212,7 +210,7 @@ async def _ticket_detail(session: SessionDep, ticket: Ticket) -> TicketDetail:
         consecutive_failures=ticket.consecutive_failures,
         park_reason=await ticket_park_reason(session, ticket.id),
         redo_target=_redo_target(ticket, config),
-        waiting_on=_waiting_on(ticket, config, repo),
+        waiting_on=_waiting_on(ticket, config, values),
         sandbox_wait=(
             None if wait is None else SandboxWaitOut.model_validate(wait)
         ),
@@ -279,18 +277,16 @@ def _redo_target(ticket: Ticket, config: ProcessConfig | None) -> str | None:
     return redo_target(config, ticket.current_step, ticket.status)
 
 
-def _waiting_on(ticket: Ticket, config: ProcessConfig | None, repo: str) -> list[str]:
+def _waiting_on(
+    ticket: Ticket, config: ProcessConfig | None, values: Mapping[str, str]
+) -> list[str]:
     """The current step's preconditions in words, one per `all` child, with the values a ticket
-    knows without reading GitHub expanded. A `{slug}` the agent has not chosen yet reads as `…`."""
+    knows without reading GitHub expanded (`templates.ticket_values`). A `{slug}` the agent has
+    not chosen yet reads as `…`."""
     step = None if config is None else config.find_step(ticket.current_step)
     condition = getattr(step, "preconditions", None)
     if condition is None:
         return []
-    values = {
-        "ticket": ticket.external_key,
-        "ticket_owner": ticket.owner_at_admission,
-        "repo": repo,
-    }
     children = condition.all_of if isinstance(condition, AllOf) else (condition,)
     return [describe(child, values) for child in children]
 
@@ -453,8 +449,8 @@ async def get_restart_preview(
     ticket_id: int, session: SessionDep, read_repo: RepoReaderDep
 ) -> RestartPreviewOut:
     """What restarting this ticket now would cancel, close and delete, and what refuses it
-    (`api.services.restarts.restart_preview`). Read live off GitHub, and advisory: the worker
-    reads GitHub again when it answers the request."""
+    (`api.services.restarts.restart_preview`). Read live off the forge, and advisory: the worker
+    reads it again when it answers the request."""
     ticket = await _require_ticket(session, ticket_id)
     return await restarts.restart_preview(session, ticket, read_repo)
 
@@ -518,13 +514,13 @@ async def get_ticket_issue(
 ) -> TicketIssueOut:
     """The issue this ticket was admitted from, as its ticket source has it right now.
 
-    The description is not in the database and deliberately is not: GitHub owns the issue text and
-    the orchestrator observes it (design.md §2 decision 1), so this reads through rather than
-    serving a copy that goes stale the moment somebody edits the issue.
+    The description is not in the database and deliberately is not: the tracker owns the issue
+    text and the orchestrator observes it (design.md §2 decision 1), so this reads through rather
+    than serving a copy that goes stale the moment somebody edits the issue.
 
-    `project.github_repo` is the repo asked, matching `worker.reconcile` — the ticket source's
-    `external_ref` selects what to *admit*, but an admitted ticket's issue is observed in the
-    project's repo, and the dashboard's issue links are built from the same field.
+    The issue is read where `worker.reconcile` observes it: at the ticket source's reference
+    (`ProjectBindings.tracker_ref`), which is `repo` in the answer. A key the tracker's grammar
+    refuses is a 422, never a read of another ticket.
     """
     row = (
         await session.execute(
@@ -536,63 +532,40 @@ async def get_ticket_issue(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
     ticket, project = row
-    source = await session.get(TicketSource, ticket.ticket_source_id)
-    kind = source.kind if source is not None else TicketSourceKind.GITHUB
-
-    # Non-numeric keys cannot exist for these sources, but the column is free text and a future
-    # source kind may not number its tickets. Say which key could not be read rather than letting
-    # `int()` surface as a 500.
-    if not ticket.external_key.isdigit():
+    if read_issue is None:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, await unbound_reason(session, project)
+        )
+    key, repo = ticket.external_key, read_issue.tracker_ref
+    if read_issue.tracker.keys.parse(key) != key:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Ticket key {ticket.external_key!r} is not an issue number.",
+            detail=f"Ticket key {key!r} is not an issue number.",
         )
-
-    if kind == TicketSourceKind.GITLAB:
-        from orchestrator.gitlab.client import GitLabError
-        from orchestrator.gitlab.observer import repo_issue as gitlab_issue
-        from orchestrator.gitlab.project_client import client_for_project
-
-        client = await client_for_project(session, project)
-        if client is None:
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "GitLab is not configured for this project. Set the GitLab URL and GITLAB_TOKEN.",
-            )
-        try:
-            issue = await gitlab_issue(client, project.github_repo, int(ticket.external_key))
-        except GitLabError as exc:
-            code = exc.status_code
-            raise HTTPException(
-                status.HTTP_404_NOT_FOUND if code == 404 else status.HTTP_502_BAD_GATEWAY,
-                f"Factorial couldn't read issue {ticket.external_key} from "
-                f"{project.github_repo} (HTTP {code or 'unknown'}).",
-            ) from exc
-    else:
-        if read_issue is None:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, GITHUB_NOT_CONNECTED)
-        try:
-            issue = await read_issue(project.github_repo, int(ticket.external_key))
-        except RequestFailed as exc:
-            code = exc.response.status_code
-            detail = (
-                f"Factorial couldn't read issue {ticket.external_key} from {project.github_repo} "
-                f"(HTTP {code})."
-            )
-            raise HTTPException(
-                status_code=(
-                    status.HTTP_404_NOT_FOUND if code == 404 else status.HTTP_502_BAD_GATEWAY
-                ),
-                detail=detail,
-            ) from exc
+    try:
+        issue = await read_issue(key)
+    except Exception as exc:
+        failure = host_failure(exc)
+        if failure is None:
+            raise
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND if failure.status == 404 else status.HTTP_502_BAD_GATEWAY,
+            f"Factorial couldn't read issue {key} from {repo} "
+            f"(HTTP {failure.status or 'unknown'}).",
+        ) from exc
+    if issue is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, f"Factorial couldn't find issue {key} in {repo}."
+        )
 
     return TicketIssueOut(
         ticket_id=ticket.id,
-        repo=project.github_repo,
-        number=issue.number,
+        repo=repo,
+        key=issue.key,
         title=issue.title,
         body=issue.body,
         state=issue.state,
+        url=read_issue.tracker.ticket_href(repo, issue.key),
     )
 
 
@@ -619,9 +592,11 @@ async def get_ticket_gate_pull_request(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
     ticket, project = row
     try:
-        github = await github_for(project)
-        pull_request = await observed_gate_pull_request(
-            session, ticket, project, github_client=None if github is None else github.client
+        bindings = await read_bindings(session, project, github_for)
+        pull_request = (
+            None
+            if bindings is None
+            else await observed_gate_pull_request(session, ticket, bindings)
         )
     except Exception:
         # The page falls back to the number `gate_waiting` recorded; a forge outage must not

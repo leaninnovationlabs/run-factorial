@@ -18,7 +18,9 @@
 import {
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
+  type Ref,
   useEffect,
+  useImperativeHandle,
   useRef,
   useState,
 } from "react";
@@ -57,6 +59,8 @@ export function MiniWindow({
   before,
   after,
   footer,
+  panelRef,
+  overlay,
   children,
 }: {
   size: Size;
@@ -66,9 +70,13 @@ export function MiniWindow({
   before?: ReactNode;
   after?: ReactNode;
   footer: ReactNode;
+  panelRef?: Ref<HTMLElement>;
+  /** Drawn over the whole window, its grips included. */
+  overlay?: ReactNode;
   children: ReactNode;
 }) {
   const box = useRef<HTMLElement>(null);
+  useImperativeHandle<HTMLElement | null, HTMLElement | null>(panelRef, () => box.current, []);
   const within = useWindowSize();
   const [dragged, setDragged] = useState<Size | null>(null);
   const [seeThrough, setSeeThrough] = useState(false);
@@ -113,7 +121,7 @@ export function MiniWindow({
       aria-label="Factorial Assistant"
       style={{ width: shown.width, height: shown.height }}
       className={cx(
-        "fixed right-4 bottom-[calc(1rem+var(--tab-bar-clearance,0px))] z-layer flex flex-col overflow-hidden rounded-lg",
+        "fixed right-4 bottom-[calc(1rem+var(--tab-bar-clearance,0px)+var(--foot-bar-clearance,0px))] z-layer flex flex-col overflow-hidden rounded-lg",
         seeThrough ? "pointer-events-none" : "bg-surface-overlay shadow-overlay",
       )}
     >
@@ -175,6 +183,7 @@ export function MiniWindow({
       >
         {footer}
       </footer>
+      {overlay}
     </aside>
   );
 }

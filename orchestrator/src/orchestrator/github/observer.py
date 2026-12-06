@@ -58,7 +58,6 @@ __all__ = [
     "create_repo_label",
     "list_issues",
     "repo_branch_protection",
-    "repo_issue",
     "repo_labels",
 ]
 
@@ -253,21 +252,6 @@ async def repo_labels(client: GitHubClient, repo: str) -> frozenset[str]:
         page += 1
 
 
-async def repo_issue(client: GitHubClient, repo: str, number: int) -> IssueState:
-    """One issue as GitHub has it right now — title, body, state, labels, assignees.
-
-    A module function for the same reason as `repo_labels`: this read has no tick behind it. It
-    borrows a one-shot `GitHubStateSource` (defined below; the name resolves when this is called)
-    rather than repeating the label and assignee normalisation that snapshot already does — a
-    fresh instance per read is exactly the lifetime that class asks for.
-
-    Read live on every call and never stored: GitHub owns the issue text, the orchestrator
-    observes it, and a copy in Postgres could only ever disagree with the thing a reader is about
-    to open — most likely just after someone edited the issue to unblock a stuck ticket.
-    """
-    return await GitHubStateSource(client, repo, number).issue()
-
-
 class _Listing(Protocol):
     @property
     def content(self) -> bytes: ...
@@ -413,7 +397,7 @@ def _issue_from_raw(raw: Mapping[str, Any], *, repo: str, listing: str) -> Issue
         if isinstance(user, dict) and (login := user.get("login"))
     )
     return IssueState(
-        number=number,
+        key=str(number),
         title=raw.get("title") or "",
         body=raw.get("body") or "",
         # Admission's endpoint filter guarantees open; the parked listing asks for all.
@@ -444,7 +428,8 @@ class RepoListings:
 
 
 class GitHubStateSource(StateSource):
-    """Observes one issue and its repository. `issue_number` is the ticket's `external_key`."""
+    """Observes one issue and its repository. `issue_number` is the ticket's `external_key`; None
+    observes the repository alone, the code host's half of a snapshot."""
 
     @property
     def approvals_bound_to_head(self) -> bool:
@@ -454,7 +439,7 @@ class GitHubStateSource(StateSource):
         self,
         client: GitHubClient,
         repo: str,
-        issue_number: int,
+        issue_number: int | None,
         *,
         shared: RepoListings | None = None,
     ) -> None:
@@ -463,6 +448,9 @@ class GitHubStateSource(StateSource):
         self._issue_number = issue_number
         self._owner, self._name = split_repo(repo)
 
+        #: `owner/repo` of the repository the issue answer names, once it is read: a transferred
+        #: issue's old address redirects to the new repository's issue.
+        self.issue_home: str | None = None
         self._issue = AsyncOnce(self._fetch_issue)
         if shared is None:
             self._branches = AsyncOnce(self._fetch_branches)
@@ -480,6 +468,7 @@ class GitHubStateSource(StateSource):
         # `_pr_review_comments` is the separate inline-comments endpoint; `_pr_reviews` composes
         # both into the public `ReviewState` shape.
         self._pull_reviews = AsyncKeyedMemo(self._fetch_reviews)
+        self._pull_bodies = AsyncKeyedMemo(self._fetch_pull_body)
         self._mergeability = AsyncKeyedMemo(self._fetch_mergeability)
         self._pr_review_comments = AsyncKeyedMemo(self._fetch_review_comments)
         self._pr_reviews = AsyncKeyedMemo(self._fetch_pr_reviews)
@@ -538,6 +527,11 @@ class GitHubStateSource(StateSource):
     async def pr_mergeability(self, number: int) -> Mergeability:
         return await self._mergeability.get(number)
 
+    async def pr_merged_by(self, number: int) -> str | None:
+        merged_by = (await self._pull_bodies.get(number)).get("merged_by")
+        login = merged_by.get("login") if isinstance(merged_by, dict) else None
+        return login if isinstance(login, str) and login else None
+
     async def repo_permission(self, login: str) -> RepoPermission:
         return await self._permissions.get(login.casefold())
 
@@ -546,11 +540,17 @@ class GitHubStateSource(StateSource):
     async def _api(self) -> GitHub[TokenAuthStrategy]:
         return await self._client.api(self._repo)
 
+    def _ticket(self) -> int:
+        if self._issue_number is None:
+            raise RuntimeError("this source observes no ticket")
+        return self._issue_number
+
     async def _fetch_issue(self) -> IssueState:
+        number = self._ticket()
         api = await self._api()
-        issue = (
-            await api.rest.issues.async_get(self._owner, self._name, self._issue_number)
-        ).parsed_data
+        issue = (await api.rest.issues.async_get(self._owner, self._name, number)).parsed_data
+        # Ends `/repos/{owner}/{repo}` on github.com and on an Enterprise server's `/api/v3`.
+        self.issue_home = "/".join(issue.repository_url.rstrip("/").split("/")[-2:])
         # `labels` is a union of bare strings and label objects; normalise at the boundary so
         # nothing above ever branches on it.
         labels = frozenset(
@@ -558,7 +558,7 @@ class GitHubStateSource(StateSource):
         )
         assignees = tuple(user.login for user in (issue.assignees or ()))
         return IssueState(
-            number=issue.number,
+            key=str(issue.number),
             title=issue.title,
             body=issue.body or "",
             state=issue.state,
@@ -617,14 +617,18 @@ class GitHubStateSource(StateSource):
             for pr in simple
         )
 
-    async def _fetch_mergeability(self, pull_number: int) -> Mergeability:
-        """The single-PR GET: the listing carries neither `mergeable` nor `mergeable_state`.
-
-        `mergeable` speaks of conflicts alone, so `blocked` (a missing review or check) with
-        `mergeable: true` is still clean. `mergeable: null` is GitHub computing, never clean."""
+    async def _fetch_pull_body(self, pull_number: int) -> dict[str, Any]:
+        """The single-PR GET, raw: the listing carries neither `mergeable`, `mergeable_state`
+        nor `merged_by`, so one GET a tick serves all three."""
         api = await self._api()
         response = await api.rest.pulls.async_get(self._owner, self._name, pull_number)
         body = json.loads(response.content)
+        return body if isinstance(body, dict) else {}
+
+    async def _fetch_mergeability(self, pull_number: int) -> Mergeability:
+        """`mergeable` speaks of conflicts alone, so `blocked` (a missing review or check) with
+        `mergeable: true` is still clean. `mergeable: null` is GitHub computing, never clean."""
+        body = await self._pull_bodies.get(pull_number)
         mergeable = body.get("mergeable")
         state = body.get("mergeable_state")
         if mergeable is False:
@@ -833,7 +837,7 @@ class GitHubStateSource(StateSource):
         return tuple(out)
 
     async def _fetch_issue_comments(self) -> tuple[CommentState, ...]:
-        return await self._fetch_comments(self._issue_number)
+        return await self._fetch_comments(self._ticket())
 
     async def _fetch_pr_comments(self, number: int) -> tuple[CommentState, ...]:
         # A pull request IS an issue in GitHub's data model, so its conversation (as opposed to

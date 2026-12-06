@@ -201,10 +201,14 @@ start when you set the key and `FACTORIAL_RUNTIME__OFFERED` has an `@local_cli` 
 
 ## Step 2: know where the GitHub credentials go
 
-The container holds no GitHub credential. After step 4, connect each GitHub project on its
-**Ticket source** page, with an App or a token. The database keeps the key, the webhook
-secret and the token encrypted. Never write a GitHub key or token into `.env`, and never
-commit one.
+The container needs no GitHub credential. After step 4, connect each GitHub project on its
+**Git source** page, with an App or a token. The database keeps the key, the webhook
+secret and the token encrypted. Never write the key or the token of a project into `.env`, and
+never commit one.
+
+The optional `FACTORIAL_GITHUB_APP__` settings are for an operator that offers one App to many
+customers. [`setup.md`](setup.md#a-github-app-of-the-deployment) gives the procedure. With them, the
+container does not run an agent on the host.
 
 Put extra CA PEMs in `.local/ca-bundle.pem` so the image can trust a private GitLab. Only
 `scripts/run-local-container.sh` (step 3) mounts that file.
@@ -467,6 +471,8 @@ docker compose logs app
 | `settings do not load` | A value in `.env` has the wrong form. The message names it |
 | `FACTORIAL_RUNTIME__E2B__DEPLOYMENT is empty` | `FACTORIAL_RUNTIME__OFFERED` has an `@e2b` entry. Set the deployment name in `.env` to a name that no other copy of factorial uses, or remove each `@e2b` entry |
 | `FACTORIAL_RUNTIME__E2B__MANAGED__API_KEY` with a host offer | Remove each `@local_cli` entry from `FACTORIAL_RUNTIME__OFFERED`, or remove the managed key |
+| `FACTORIAL_GITHUB_APP__PRIVATE_KEY` with a host offer | Remove the `FACTORIAL_GITHUB_APP__` values. A container for your own use does not need them |
+| `the deployment's GitHub App needs all of its settings or none` | Set all six `FACTORIAL_GITHUB_APP__` values, or remove all six |
 | `is in the services' environment` | Remove that variable from the compose file or the `docker run` command. Put a `FACTORIAL_` setting in `.env`. Do not give an AWS credential to the container |
 
 Correct `.env`, then start the containers again:

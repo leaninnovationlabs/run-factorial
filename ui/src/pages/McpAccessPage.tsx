@@ -13,7 +13,12 @@ import { useMcpTokens, useMcpTools, useMintMcpToken } from "../api/queries";
 import type { McpMinter, McpTokenMinted, McpTokenMintIn, McpTool } from "../api/types";
 import { useAuth } from "../auth";
 import { claudeSnippet, codexSnippet } from "../components/account/setupSnippets";
-import { AbsoluteTime, ACCESS_LABELS, TokenTable } from "../components/account/TokenTable";
+import {
+  AbsoluteTime,
+  ACCESS_LABELS,
+  TokenTable,
+  visibleTokens,
+} from "../components/account/TokenTable";
 import {
   Button,
   Checkbox,
@@ -34,6 +39,7 @@ import {
   TabPanel,
   Tabs,
   TextField,
+  Toggle,
   useActionFeedback,
   usePageTitle,
 } from "../components/ui";
@@ -43,6 +49,8 @@ export default function McpAccessPage() {
   const tokensHeading = useRef<HTMLSpanElement>(null);
   const newTokenButton = useRef<HTMLButtonElement>(null);
   const [isComposing, setComposing] = useState(false);
+  const [showInactive, setShowInactive] = useState(false);
+  const [revokedThisVisit, setRevokedThisVisit] = useState<ReadonlySet<number>>(new Set<number>());
   const returnFocus = useRef(false);
   usePageTitle(["MCP access"]);
 
@@ -108,9 +116,18 @@ export default function McpAccessPage() {
                   Tokens
                 </span>
               }
-              count={index.tokens.length}
+              {...tokenCount(visibleTokens(index.tokens, showInactive, revokedThisVisit))}
+              actions={
+                <Toggle label="Show inactive" isChecked={showInactive} onChange={setShowInactive} />
+              }
             >
-              <TokenTable tokens={index.tokens} headingRef={tokensHeading} />
+              <TokenTable
+                tokens={index.tokens}
+                headingRef={tokensHeading}
+                showInactive={showInactive}
+                revokedThisVisit={revokedThisVisit}
+                onRevoked={(id) => setRevokedThisVisit((ids) => new Set(ids).add(id))}
+              />
             </Panel>
             <ConnectClient url={index.mcp_url} />
           </>
@@ -120,6 +137,13 @@ export default function McpAccessPage() {
       <ToolCatalog />
     </div>
   );
+}
+
+/** A badge alone when nothing is hidden, else "N (M inactive hidden)" beside the title. */
+export function tokenCount({ rows, hidden }: { rows: unknown[]; hidden: number }) {
+  return hidden === 0
+    ? { count: rows.length }
+    : { subtitle: `${rows.length} (${hidden} inactive hidden)` };
 }
 
 /** The first that holds wins: a token just made, a sign-in too old to mint, then the form. */

@@ -5,6 +5,7 @@
 
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { forgeHost, trackerHost } from "./forge";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -123,3 +124,9 @@ export function byText(scope: ParentNode, selector: string, text: string): HTMLE
   }
   return null;
 }
+
+/** github.com, for a test about something other than the host. */
+export const GITHUB_FORGE = forgeHost(null, {});
+
+/** The same host's issue tracker, for a repository named `acme/repo`. */
+export const GITHUB_TRACKER = trackerHost({ github_repo: "acme/repo" });

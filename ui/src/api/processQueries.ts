@@ -4,7 +4,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { errorDetails, errorHint, errorText } from "../format";
 import { api } from "./client";
 import { keys } from "./keys";
-import type { ConfigDelete, ConfigEdit, SeedSource, SelectedFile } from "./types";
+import type { ConfigDelete, ConfigEdit, SelectedFile } from "./types";
 
 export function useSyncProcessVersions(id: number) {
   const client = useQueryClient();
@@ -113,16 +113,6 @@ export function useProjectLabels(id: number) {
   });
 }
 
-/** The gallery's "From <default branch>" card. Live GitHub reads, so only while that card can
- *  be offered: the branch is missing. */
-export function useDefaultBranchConfig(id: number, enabled: boolean) {
-  return useQuery({
-    queryKey: keys.defaultBranchConfig(id),
-    queryFn: () => api.getDefaultBranchConfig(id),
-    enabled: enabled && id > 0,
-  });
-}
-
 export function useProcessTemplates() {
   return useQuery({
     queryKey: keys.processTemplates,
@@ -142,8 +132,18 @@ export function useCommitConfig(id: number) {
       edits: ConfigEdit[];
       created?: SelectedFile[];
       deleted?: ConfigDelete[];
+      /** The head the draft was read at: a branch that moved since refuses the commit. */
+      expectedHead?: string;
     }) =>
-      api.commitConfig(id, input.content, input.files, input.edits, input.created, input.deleted),
+      api.commitConfig(
+        id,
+        input.content,
+        input.files,
+        input.edits,
+        input.created,
+        input.deleted,
+        input.expectedHead,
+      ),
     onSuccess: () => client.invalidateQueries({ queryKey: keys.project(id) }),
   });
 }
@@ -196,7 +196,8 @@ export function useCheckConfig(id: number) {
 }
 
 /** An import that failed part-way, saying which processes landed before it stopped: each lands
- *  in its own commit, so the ones before the failure are on the branch and synced. */
+ *  in its own commit, so the ones before the failure are on the branch and synced. The one that
+ *  failed may be on the branch unsynced, when its commit landed and its sync did not. */
 export class ImportStopped extends Error {
   readonly imported: string[];
   readonly failedAt: string;
@@ -220,34 +221,47 @@ export class ImportStopped extends Error {
 }
 
 /**
- * Imports a template's lanes in one press: seeds the `factorial` branch first when asked, then
- * commits each lane with every file its proposal offers that the repo does not have yet — the
+ * Commits each lane with every file its proposal offers that the repo does not have yet — the
  * editor's own default — one commit each, in order. Each commit syncs, so a later lane is
  * proposed against what the earlier ones wrote: a skill two lanes share is written once. Stops
  * at the first failure, saying which landed.
  */
+export async function importLanes(
+  id: number,
+  processes: { name: string; content: string }[],
+  /** Initialize project's: a lane committed without its sync stops the run there. */
+  requireSync = false,
+): Promise<string[]> {
+  const imported: string[] = [];
+  for (const process of processes) {
+    try {
+      const proposal = await api.previewConfigBundle(id, process.content);
+      const files = proposal.files
+        .filter((file) => !file.present_in_repo)
+        .map((file) => ({ path: file.path, body: file.body }));
+      const committed = await api.commitConfig(id, process.content, files, []);
+      if (requireSync && committed.sync_error) {
+        throw new Error(`It was committed, but its sync failed: ${committed.sync_error}`);
+      }
+      imported.push(process.name);
+    } catch (cause) {
+      throw new ImportStopped(imported, process.name, cause);
+    }
+  }
+  return imported;
+}
+
+/** Imports a template's lanes in one press: seeds the `factorial` branch first when asked, then
+ *  `importLanes`. */
 export function useImportProcesses(id: number) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (input: {
-      seed: SeedSource | null;
+      seed: boolean;
       processes: { name: string; content: string }[];
     }) => {
-      if (input.seed) await api.createConfigBranch(id, input.seed);
-      const imported: string[] = [];
-      for (const process of input.processes) {
-        try {
-          const proposal = await api.previewConfigBundle(id, process.content);
-          const files = proposal.files
-            .filter((file) => !file.present_in_repo)
-            .map((file) => ({ path: file.path, body: file.body }));
-          await api.commitConfig(id, process.content, files, []);
-          imported.push(process.name);
-        } catch (cause) {
-          throw new ImportStopped(imported, process.name, cause);
-        }
-      }
-      return imported;
+      if (input.seed) await api.createConfigBranch(id);
+      return importLanes(id, input.processes);
     },
     // Not awaited: the refetches include live GitHub reads, and the section's next step — closing
     // the gallery, syncing a copied folder — must not wait on them.

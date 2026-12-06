@@ -3,9 +3,7 @@ assignees and comments, and the issue title it keeps."""
 
 from __future__ import annotations
 
-from orchestrator.config import GateStep, expand
-from orchestrator.db.models import Ticket, TicketStatus
-from orchestrator.github import (
+from orchestrator.adapters.labels import (
     BLOCKED_LABELS,
     DONE_LABELS,
     EXIT_LABELS,
@@ -18,6 +16,8 @@ from orchestrator.github import (
     step_from_label,
     step_label,
 )
+from orchestrator.config import GateStep, expand
+from orchestrator.db.models import Ticket, TicketStatus
 from orchestrator.github.state import IssueState
 from orchestrator.worker.tick_context import _Tick
 
@@ -42,7 +42,8 @@ def _observe_title(ticket: Ticket, issue: IssueState) -> None:
 
 
 async def _project(tick: _Tick) -> None:
-    """Write the ticket's state back to GitHub — and only what actually differs.
+    """Write the ticket's state back to its tracker, and pull request comments to the code host
+    — and only what actually differs.
 
     GitHub is a projection of state the orchestrator owns (design.md §2.2). Labels are computed as
     a whole desired set so human-owned labels survive, and compared against what was
@@ -50,9 +51,16 @@ async def _project(tick: _Tick) -> None:
     """
     desired = _desired_labels(tick)
     write_labels = desired != frozenset(tick.issue.labels)
-    write_assignees = tick.plan.assign is not None and sorted(tick.plan.assign) != sorted(
-        tick.issue.assignees
+    # `assign` names code-host logins; the tracker holds its own users, and a login with none is
+    # left off rather than assigned under the same spelling.
+    assignees = (
+        None if tick.plan.assign is None else tick.host().people.tracker_users(tick.plan.assign)
     )
+    # A tracker that holds fewer keeps the first; compared whole, every tick would rewrite it.
+    limit = tick.host().tracker.max_assignees
+    if assignees is not None and limit is not None:
+        assignees = assignees[:limit]
+    write_assignees = assignees is not None and sorted(assignees) != sorted(tick.issue.assignees)
     # Only close an issue GitHub still reports as open, so a human reopening a done ticket is
     # not fought every tick (design.md §2.2: a human edit is observed input, not a command).
     write_close = tick.plan.close_issue and tick.issue.state == "open"
@@ -60,20 +68,21 @@ async def _project(tick: _Tick) -> None:
     if not (write_labels or write_assignees or write_close or write_comments):
         return
 
-    projector = tick.projector()
-    number = tick.issue.number
+    writes = tick.ticket_writes()
+    key = tick.issue.key
     if write_labels:
-        await projector.set_labels(number, sorted(desired))
-    if write_assignees and tick.plan.assign is not None:
-        await projector.set_assignees(number, tick.plan.assign)
+        await writes.set_labels(key, sorted(desired))
+    if write_assignees and assignees is not None:
+        await writes.set_assignees(key, assignees)
     for body in tick.plan.comments:
-        await projector.comment(number, body)
-    # GitHub's issue-comment endpoint takes a pull request's number as well.
-    for pr_number, body in tick.plan.pr_comments:
-        await projector.comment(pr_number, body)
+        await writes.comment(key, body)
+    if tick.plan.pr_comments:
+        code = tick.code_writes()
+        for number, body in tick.plan.pr_comments:
+            await code.comment_pr(number, body)
     if write_close:
         # Last: the comment and the `factorial:done` label must land on the issue before it closes.
-        await projector.close_issue(number)
+        await writes.close(key)
 
 
 def _desired_labels(tick: _Tick) -> frozenset[str]:

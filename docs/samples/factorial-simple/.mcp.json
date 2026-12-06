@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "product-docs": {
+      "type": "http",
+      "url": "https://mcp.internal.example.com/product-docs/mcp",
+      "headers": {
+        "Authorization": "Bearer {secrets.PRODUCT_DOCS_TOKEN}"
+      },
+      "factorial": {
+        "description": "Read-only search over the product documentation site, for grounding specs in what already exists",
+        "secrets": [
+          {
+            "key": "PRODUCT_DOCS_TOKEN",
+            "description": "Read-only API token for the product documentation MCP server"
+          }
+        ],
+        "tools": ["search_docs", "get_doc"],
+        "required": false
+      }
+    }
+  }
+}

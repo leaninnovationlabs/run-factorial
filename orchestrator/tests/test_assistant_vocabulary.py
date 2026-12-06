@@ -29,6 +29,7 @@ def test_credential_names_match_the_adapter_constants() -> None:
     assert BACKENDS["claude_sdk"].credentials == {
         "api_key": ENV_API_KEY,
         "subscription": ENV_OAUTH_TOKEN,
+        "managed": ENV_API_KEY,
     }
     assert BACKENDS["codex_cli"].credentials == {
         "api_key": CODEX_API_KEY,
@@ -170,6 +171,7 @@ def test_images_go_to_the_sign_ins_whose_models_are_known_to_take_them() -> None
     assert {offer: takes_images(*offer.split(":")) for offer in ALL_ASSISTANT_OFFERS} == {
         "claude_sdk:api_key": True,
         "claude_sdk:subscription": True,
+        "claude_sdk:managed": True,
         "codex_cli:api_key": True,
         "codex_cli:subscription": True,
         "codex_cli:bedrock": False,

@@ -49,6 +49,7 @@ def test_kind_comes_from_position_under_the_config_root() -> None:
     assert classify(f"{root}/agents/plan-agent/mcp/x.yaml", root=root) == "mcp"
     assert classify(f"{root}/skills/project-constitution/SKILL.md", root=root) == "skill"
     assert classify(f"{root}/mcp/github.yaml", root=root) == "mcp"
+    assert classify(f"{root}/.mcp.json", root=root) == "mcp"
     assert classify(f"{root}/README.md", root=root) == "other"
 
 
@@ -169,6 +170,18 @@ async def test_an_unparseable_manifest_warns_on_its_own_path() -> None:
     warned = {f.path: f.warning for f in inventory.files if f.warning}
     assert list(warned) == [".factorial/agents/plan-agent/agent.yaml"]
     assert warned[".factorial/agents/plan-agent/agent.yaml"]
+
+
+async def test_a_left_over_mcp_folder_warns_on_each_of_its_files() -> None:
+    """Nothing reads `mcp/` now, so the operator is told where its servers belong."""
+    files = sample_files()
+    files[(REPO, ".factorial/mcp/docs.yaml", SHA)] = "kind: McpServer\n"
+    inventory = await config_inventory(
+        source_for({**files, **at(files, HEAD)}), REPO, pinned_sha=SHA, config=config()
+    )
+    warned = {f.path: f.warning for f in inventory.files if f.warning}
+    assert list(warned) == [".factorial/mcp/docs.yaml"]
+    assert ".mcp.json" in (warned[".factorial/mcp/docs.yaml"] or "")
 
 
 async def test_a_manifest_the_process_never_names_is_not_a_gap() -> None:

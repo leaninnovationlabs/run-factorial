@@ -121,4 +121,13 @@ describe("AssistantText", () => {
     expect(view.container.querySelector("img")).toBeNull();
     expect(view.container.textContent).toContain("the chart");
   });
+
+  test("AssistantText draws a diff fence in color and leaves other fences plain", async () => {
+    const diff = await render("```diff\n-a\n+b\n```");
+    expect(diff.view.container.querySelector('[data-diff="add"]')?.textContent).toBe("+b");
+    await diff.view.unmount();
+    view = null;
+    const yaml = await render("```yaml\n-a\n+b\n```");
+    expect(yaml.view.container.querySelector("[data-diff]")).toBeNull();
+  });
 });

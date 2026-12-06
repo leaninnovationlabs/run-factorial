@@ -13,6 +13,7 @@ import { keys } from "../api/queries";
 import type { ProjectListItem } from "../api/types";
 import { click, type Mounted, mount } from "../testDom";
 import { PROJECTS_SHOW_KEY, ProjectsPage } from "./ProjectsPage";
+import { overview, usage } from "./projects.fixture";
 
 let view: Mounted | null = null;
 
@@ -32,7 +33,6 @@ const project = (id: number, active: boolean): ProjectListItem => ({
   settings: {},
   active,
   created_at: "2026-09-01T09:00:00Z",
-  runtime: null,
 });
 
 function Where() {
@@ -46,7 +46,11 @@ async function open(url = "/projects") {
     defaultOptions: { queries: { retry: false, staleTime: Number.POSITIVE_INFINITY } },
   });
   holding(qc);
-  qc.setQueryData(keys.projects, [project(1, true), project(2, false)]);
+  const projects = [project(1, true), project(2, false)];
+  qc.setQueryData(keys.projects, projects);
+  qc.setQueryData(keys.overview, overview(projects));
+  qc.setQueryData(keys.projectsUsage, usage());
+  qc.setQueryData(keys.runtimes, []);
   view = await mount(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[url]}>
@@ -60,13 +64,14 @@ async function open(url = "/projects") {
   return view.container;
 }
 
+const FILTER = '[role="group"][aria-label="Filter projects by admission"]';
 /** An option of the control, whose text is its label and then its count. */
 const option = (root: HTMLElement, label: string) =>
-  [...root.querySelectorAll<HTMLElement>('[role="group"] button')].find((button) =>
+  [...root.querySelectorAll<HTMLElement>(`${FILTER} button`)].find((button) =>
     button.textContent?.startsWith(label),
   );
 const pressed = (root: HTMLElement) =>
-  root.querySelector('[role="group"] button[aria-pressed="true"]')?.textContent ?? "";
+  root.querySelector(`${FILTER} button[aria-pressed="true"]`)?.textContent ?? "";
 const listed = (root: HTMLElement) => ({
   live: root.textContent?.includes("live 1"),
   paused: root.textContent?.includes("paused 2"),

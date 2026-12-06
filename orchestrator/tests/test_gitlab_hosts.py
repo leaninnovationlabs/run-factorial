@@ -13,15 +13,15 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.factorial.runtime_policy import SettingsInvalid, validate_settings
-from orchestrator.github.client import is_rate_limited
-from orchestrator.gitlab import hosts
-from orchestrator.gitlab.hosts import (
+from orchestrator.forge import hosts
+from orchestrator.forge.hosts import (
     HostRefused,
     check_base_url,
     check_project_gitlab,
     checked_base_url,
 )
-from tests.api_harness import authed_client_for, build_app, make_settings
+from orchestrator.github.client import is_rate_limited
+from tests.api_harness import authed_client_for, build_app, ensure_ready_runtime, make_settings
 
 OPERATOR = "http://10.0.0.5:8080/gitlab"
 
@@ -124,6 +124,7 @@ def test_plain_http_and_a_ca_file_path_are_refused_only_under_multi_org() -> Non
 async def test_creating_a_project_refuses_a_gitlab_host_inside_the_deployment(
     async_session: AsyncSession,
 ) -> None:
+    await ensure_ready_runtime(async_session)
     statuses = []
     async with authed_client_for(build_app(make_settings(), async_session)) as client:
         for base_url in ("https://169.254.169.254", "https://localhost"):

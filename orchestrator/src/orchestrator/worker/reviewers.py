@@ -34,7 +34,7 @@ PermissionOf = Callable[[str], Awaitable[RepoPermission]]
 class Qualification:
     """Why one reviewer counted, kept on the gate's event because a role can change later."""
 
-    basis: Literal["named", "permission", "open"]
+    basis: Literal["named", "permission", "open", "merged", "forced"]
     #: The role GitHub reported, for `permission` only.
     permission: RepoPermission | None = None
 
@@ -43,7 +43,7 @@ class Qualification:
 class Ignored:
     """Why one reviewer's review decided nothing."""
 
-    reason: Literal["app", "bot", "not_named", "below_permission"]
+    reason: Literal["app", "bot", "not_named", "below_permission", "merge_gate"]
     #: The role GitHub reported, for `below_permission` only.
     permission: RepoPermission | None = None
 

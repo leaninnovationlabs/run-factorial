@@ -79,4 +79,12 @@ describe("attach", () => {
     expect(added[0]?.name).toHaveLength(120);
     expect(added[0]?.name.endsWith(".log")).toBe(true);
   });
+
+  test("refuses_a_file_that_cannot_be_read", async () => {
+    const folder = new File(["x"], "folder", { type: "text/plain" });
+    Object.defineProperty(folder, "arrayBuffer", { value: () => Promise.reject(new Error("no")) });
+    const { added, refused } = await attach([folder, log("ok.log")], [], true);
+    expect(added.map((file) => file.name)).toEqual(["ok.log"]);
+    expect(refused).toBe("`folder` could not be read.");
+  });
 });

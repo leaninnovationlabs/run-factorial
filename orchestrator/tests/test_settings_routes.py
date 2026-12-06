@@ -68,7 +68,11 @@ async def test_get_returns_defaults_and_never_a_credential(
         "kind": "claude_sdk",
         "label": "Claude",
         "auth_modes": ["api_key", "subscription"],
-        "default_models": {"api_key": "claude-opus-5-5", "subscription": "claude-opus-5-5"},
+        "default_models": {
+            "api_key": "claude-opus-5-5",
+            "subscription": "claude-opus-5-5",
+            "managed": "claude-opus-5-5",
+        },
     }
     assert body["status"] is None
     assert response.headers["cache-control"] == "no-store"

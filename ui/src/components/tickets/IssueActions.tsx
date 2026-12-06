@@ -14,32 +14,33 @@
 
 import { useState } from "react";
 import { useTicketIssue } from "../../api/queries";
-import { type ForgeHost, forgeName, issueHref } from "../../forge";
+import type { TrackerDisplay } from "../../api/types";
+import { type ForgeHost, forgeName, ticketHref } from "../../forge";
+import { capitalized, ticketLabel } from "../../ticketKey";
 import { Button, cx, Drawer, ErrorMessage, Icon, IconButton, LinkButton, Spinner } from "../ui";
 
 export function IssueActions({
   ticketId,
   externalKey,
-  repo,
+  tracker,
   forge,
   size = "sm",
 }: {
   ticketId: number;
   externalKey: string;
-  /** `owner/name` — the project's repo, the same one every other issue link is built from. */
-  repo: string | undefined;
-  /** Where the ticket lives. Absent means GitHub, which is what every existing caller linked. */
-  forge?: ForgeHost;
+  /** Where the ticket lives; null links nowhere, and the description still works. */
+  tracker: TrackerDisplay | null;
+  forge: ForgeHost;
   /** `sm` for a table row, where the two are icons with their names as tooltips; `md` for a
    *  page header, where they are short words after their icons, named in full for a screen
    *  reader. */
   size?: "sm" | "md";
 }) {
   const [open, setOpen] = useState(false);
-  // The issue lives in the project's repo, so with no repo yet there is nowhere for the link to
-  // point. The description still works: the server resolves the repo itself from the ticket.
-  const href = repo ? issueHref(repo, externalKey, forge) : null;
-  const host = forgeName(forge);
+  const href = ticketHref(externalKey, tracker);
+  const host = tracker?.name ?? forgeName(forge);
+  const noun = tracker?.ticket_noun ?? "issue";
+  const label = ticketLabel(externalKey);
 
   return (
     <span className={cx("inline-flex items-center", size === "md" ? "gap-2" : "gap-1")}>
@@ -48,7 +49,7 @@ export function IssueActions({
           <Button
             spacing="compact"
             iconBefore="file-markdown"
-            aria-label={`Description of #${externalKey}`}
+            aria-label={`Description of ${label}`}
             onClick={() => setOpen(true)}
           >
             Description
@@ -58,9 +59,9 @@ export function IssueActions({
               href={href}
               spacing="compact"
               iconBefore="link-external"
-              aria-label={`Issue #${externalKey} on ${host}`}
+              aria-label={`${capitalized(noun)} ${label} on ${host}`}
             >
-              Issue
+              {capitalized(noun)}
             </LinkButton>
           )}
         </>
@@ -68,7 +69,7 @@ export function IssueActions({
         <>
           <IconButton
             icon="file-markdown"
-            label={`View the description of #${externalKey}`}
+            label={`View the description of ${label}`}
             spacing="compact"
             onClick={() => setOpen(true)}
           />
@@ -77,7 +78,7 @@ export function IssueActions({
               href={href}
               target="_blank"
               rel="noreferrer"
-              aria-label={`View issue #${externalKey} on ${host}`}
+              aria-label={`View ${noun} ${label} on ${host}`}
               className="inline-flex size-6 items-center justify-center rounded-md text-icon-subtle hover:bg-neutral-subtle-hovered hover:text-icon"
             >
               <Icon glyph="link-external" />
@@ -90,7 +91,8 @@ export function IssueActions({
           ticketId={ticketId}
           externalKey={externalKey}
           href={href}
-          forge={forge}
+          host={host}
+          noun={noun}
           onClose={() => setOpen(false)}
         />
       )}
@@ -109,26 +111,28 @@ function IssuePanel({
   ticketId,
   externalKey,
   href,
-  forge,
+  host,
+  noun,
   onClose,
 }: {
   ticketId: number;
   externalKey: string;
   href: string | null;
-  forge?: ForgeHost;
+  host: string;
+  /** The tracker's word for a ticket: `issue`, `ticket`. */
+  noun: string;
   onClose: () => void;
 }) {
-  const host = forgeName(forge);
   const { data, error, refetch } = useTicketIssue(ticketId, true);
 
   return (
     <Drawer
-      title={data ? `#${data.number} ${data.title}` : `#${externalKey}`}
+      title={data ? `${ticketLabel(data.key)} ${data.title}` : ticketLabel(externalKey)}
       subtitle={data ? `${data.repo} · ${data.state === "open" ? "Open" : "Closed"}` : undefined}
       actions={
         href && (
           <LinkButton href={href} spacing="compact">
-            View issue
+            View {noun}
           </LinkButton>
         )
       }
@@ -137,15 +141,15 @@ function IssuePanel({
       {error ? (
         <ErrorMessage
           error={error}
-          title={`Couldn't load the issue from ${host}`}
+          title={`Couldn't load the ${noun} from ${host}`}
           onRetry={() => refetch()}
         />
       ) : !data ? (
-        <Spinner label={`Loading the issue from ${host}`} />
+        <Spinner label={`Loading the ${noun} from ${host}`} />
       ) : data.body ? (
         <p className="text-body leading-relaxed whitespace-pre-wrap text-default">{data.body}</p>
       ) : (
-        <p className="text-body text-subtle">This issue has no description.</p>
+        <p className="text-body text-subtle">This {noun} has no description.</p>
       )}
     </Drawer>
   );

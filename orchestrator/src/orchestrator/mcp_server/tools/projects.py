@@ -13,10 +13,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.adapters.display import GITHUB_DISPLAY, HostDisplay
-from orchestrator.adapters.registry import display_for_settings, display_of, host_failure
+from orchestrator.adapters.display import HostDisplay, TrackerDisplay
+from orchestrator.adapters.keys import NUMERIC_KEYS
+from orchestrator.adapters.registry import (
+    display_for_settings,
+    display_of,
+    host_failure,
+    shown_tracker,
+)
 from orchestrator.api.services.projects import list_projects, project_detail
-from orchestrator.api.services.refs import resolve_project, ticket_source
+from orchestrator.api.services.refs import resolve_project, spell_ref, ticket_source
 from orchestrator.db.models import Project, TicketSource, intake_column
 from orchestrator.events.read_models import in_flight_runs, pipeline_board, project_spend
 from orchestrator.mcp_server.context import ToolContext, tool_context
@@ -24,6 +30,8 @@ from orchestrator.mcp_server.registry import ToolSpec, tool
 from orchestrator.mcp_server.results import Untrusted, respond, untrusted
 from orchestrator.mcp_server.tokens import READ_SCOPE
 from orchestrator.mcp_server.tools.params import ProjectArg
+from orchestrator.plans import load_plans
+from orchestrator.settings import APP_PREFIX
 from orchestrator.worker.admission import (
     Pending,
     PendingReason,
@@ -36,6 +44,7 @@ __all__ = [
     "PendingOut",
     "ProjectRepos",
     "awaiting_pass",
+    "number_of",
     "pending_out",
     "project_repos",
 ]
@@ -49,11 +58,10 @@ class ProjectRepos:
     name: str
     #: Where its issues are filed: what admission reads and what a `ref` names.
     intake: str
-    #: What issue links use, as the dashboard's do. It differs from `intake` only on a project
-    #: whose ticket source names another repo.
-    github_repo: str
-    #: Where the project's tickets and code live on the web.
-    host: HostDisplay = GITHUB_DISPLAY
+    #: Where the project's code lives on the web.
+    host: HostDisplay
+    #: How its tickets are linked; None for a tracker this deployment does not install.
+    tracker: TrackerDisplay | None
 
 
 async def project_repos(
@@ -68,7 +76,6 @@ async def project_repos(
                 Project.id,
                 Project.name,
                 intake_column(),
-                Project.github_repo,
                 TicketSource.kind,
                 Project.settings,
             )
@@ -81,15 +88,17 @@ async def project_repos(
         repos[int(row[0])] = ProjectRepos(
             name=row[1],
             intake=row[2],
-            github_repo=row[3],
-            host=display_for_settings(row[4], row[5]),
+            host=display_for_settings(row[3], row[4]),
+            tracker=shown_tracker(row[3], row[2], row[4]),
         )
     return repos
 
 
 class PendingOut(BaseModel):
     ref: str
-    number: int
+    key: str
+    #: The key as a number, for a tracker whose keys are issue numbers; None for any other.
+    number: int | None = None
     title: Untrusted | None = None
     process: str | None = None
     #: `awaiting_pass`: the entry condition holds, and the worker admits it on its next pass.
@@ -100,8 +109,9 @@ class PendingOut(BaseModel):
 
 def pending_out(repo: str, row: Pending) -> PendingOut:
     return PendingOut(
-        ref=f"{repo}#{row.external_key}",
-        number=int(row.external_key),
+        ref=spell_ref(repo, row.external_key),
+        key=row.external_key,
+        number=number_of(row.external_key),
         title=untrusted(row.title) if row.title else None,
         process=row.process_key,
         reason=row.reason,
@@ -110,11 +120,16 @@ def pending_out(repo: str, row: Pending) -> PendingOut:
     )
 
 
-def awaiting_pass(repo: str, number: int) -> PendingOut:
+def number_of(key: str) -> int | None:
+    return int(key) if NUMERIC_KEYS.parse(key) == key else None
+
+
+def awaiting_pass(repo: str, key: str) -> PendingOut:
     """What `pending_issue` returning None means for an issue that is not a ticket yet."""
     return PendingOut(
-        ref=f"{repo}#{number}",
-        number=number,
+        ref=spell_ref(repo, key),
+        key=key,
+        number=number_of(key),
         reason="awaiting_pass",
         detail="its entry condition holds; the worker admits it on its next pass",
     )
@@ -246,7 +261,10 @@ async def factorial_project_get(
             tc.session, found, github=await tc.deps.config_source(found), gitlab=tc.deps.gitlab
         ),
         managed=tc.settings.runtime.e2b.managed,
+        plans=load_plans(tc.settings),
+        allowed_egress=tc.settings.runtime.allowed_egress,
         webhook_reachable=tc.settings.webhook_reachable,
+        public_base=tc.settings.dashboard_url or APP_PREFIX,
     )
     where = (await project_repos(tc.session, [found.id]))[found.id]
     board = await pipeline_board(tc.session, found.id)
@@ -295,7 +313,7 @@ async def factorial_project_get(
         board=[BoardOut(step=c.current_step, status=c.status, count=c.count) for c in board],
         in_flight=[
             InFlightOut(
-                ref=f"{where.intake}#{run.external_key}",
+                ref=spell_ref(where.intake, run.external_key),
                 step=run.step_name,
                 kind=run.kind,
                 attempt=run.attempt,

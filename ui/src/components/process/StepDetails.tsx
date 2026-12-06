@@ -154,7 +154,7 @@ function agentRows(agent: AgentDetail): Row[] {
     { term: "model", value: agent.model },
     { term: "limits", value: turns },
     { term: "skills", value: scoped(agent.skills_local, agent.skills_shared) ?? "none" },
-    { term: "MCP servers", value: scoped(agent.mcp_local, agent.mcp_shared) },
+    { term: "MCP servers", value: joined(agent.mcp) },
     { term: "secrets", value: joined(agent.secrets) },
     {
       term: "permissions",

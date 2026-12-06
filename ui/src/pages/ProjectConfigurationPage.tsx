@@ -26,6 +26,7 @@ import {
   staleSince,
   usePageTitle,
 } from "../components/ui";
+import { forgeHost, forgeName } from "../forge";
 
 export function ProjectConfigurationPage() {
   const { projectId, query, project } = useProjectRoute();
@@ -35,6 +36,7 @@ export function ProjectConfigurationPage() {
 
   if (!project) return <ProjectPageState projectId={projectId} query={query} />;
 
+  const forge = forgeHost(project.ticket_source, project.settings, project.forge);
   const blocking = blockingRows(project);
   const ready = project.blockers.length === 0;
 
@@ -64,9 +66,9 @@ export function ProjectConfigurationPage() {
             </span>
           ) : (
             <span>
-              When this page opens, it reads these from GitHub: the GitHub App's access to the
-              repository, the config branch, the ticket labels, branch protection and the CI
-              workflows.
+              {forge.kind === "gitlab"
+                ? `When this page opens, it reads these from ${forgeName(forge)}: the token's access to the repository, the config branch, the ticket labels, branch protection and the CI configuration.`
+                : "When this page opens, it reads these from GitHub: the GitHub App's access to the repository, the config branch, the ticket labels, branch protection and the CI workflows."}
             </span>
           )
         }

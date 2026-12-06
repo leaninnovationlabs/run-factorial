@@ -18,11 +18,24 @@
 import "@xterm/xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import { type Ref, useEffect, useImperativeHandle, useRef } from "react";
 import { documentTheme, monoFont, watchTheme } from "./xtermTheme";
 
 export type Typing = "off" | "free" | "seated";
+
+/** Agent output is untrusted, so a click opens a web link and nothing else. */
+export function openTerminalLink(uri: string): void {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+  window.open(uri, "_blank", "noopener");
+}
 
 // Focus in and out (DECSET 1004), then SGR (1006) and X10 mouse reports.
 // biome-ignore lint/suspicious/noControlCharactersInRegex: a report is ESC and what follows it
@@ -220,6 +233,7 @@ export default function XtermView({
   useEffect(() => {
     const element = host.current;
     if (!element) return;
+    const open = (_event: MouseEvent, uri: string) => openTerminalLink(uri);
     const term = new Terminal({
       fontFamily: monoFont(),
       fontSize: FONT_SIZE,
@@ -230,9 +244,19 @@ export default function XtermView({
       scrollback: 10000,
       // The chart colours were picked for marks, not text: this lifts any that read too faintly.
       minimumContrastRatio: 4.5,
+      linkHandler: {
+        activate: open,
+        hover: (event, uri) => {
+          if (event.target instanceof HTMLElement) event.target.title = uri;
+        },
+        leave: (event) => {
+          if (event.target instanceof HTMLElement) event.target.removeAttribute("title");
+        },
+      },
     });
     const fitter = new FitAddon();
     term.loadAddon(fitter);
+    term.loadAddon(new WebLinksAddon(open));
     widenEmoji(term);
     const gestures = new Gestures();
     const unlisten = gestures.listen(element);

@@ -7,10 +7,13 @@ database URL, credentials, intervals.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hmac
 import ipaddress
 import json
 import os
+import re
 import socket
 import tempfile
 from datetime import timedelta
@@ -23,6 +26,7 @@ from urllib.parse import urlsplit
 from pydantic import (
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
     SecretStr,
     ValidationInfo,
@@ -35,6 +39,79 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+
+
+class GitHubAppSettings(BaseModel):
+    """The deployment's own public GitHub App on github.com, which a project in mode `factorial`
+    connects through. All six settings or none: unset, the mode does not exist."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    app_id: str = ""
+    #: The App's name in its github.com URL. The bot login derives from it, so a rename is one
+    #: edit here.
+    slug: str = ""
+    #: PEM, or that PEM in base64: init refuses a value with a line break.
+    private_key: SecretStr = SecretStr("")
+    webhook_secret: SecretStr = SecretStr("")
+    client_id: str = ""
+    client_secret: SecretStr = SecretStr("")
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.private_key.get_secret_value())
+
+    @property
+    def bot_login(self) -> str:
+        return f"{self.slug}[bot]" if self.configured else ""
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _stripped(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("slug")
+    @classmethod
+    def _lower(cls, value: str) -> str:
+        # GitHub answers the bot login in lower case, and some comparisons are exact.
+        return value.lower()
+
+    @field_validator("private_key")
+    @classmethod
+    def _pem(cls, value: SecretStr) -> SecretStr:
+        text = value.get_secret_value()
+        if not text or text.startswith("-----BEGIN"):
+            return value
+        try:
+            decoded = base64.b64decode("".join(text.split()), validate=True).decode().strip()
+        except (binascii.Error, UnicodeDecodeError):
+            decoded = ""
+        if not decoded.startswith("-----BEGIN"):
+            raise ValueError("FACTORIAL_GITHUB_APP__PRIVATE_KEY is not a PEM, or a PEM in base64")
+        return SecretStr(decoded)
+
+    @model_validator(mode="after")
+    def _all_or_none(self) -> GitHubAppSettings:
+        values = {
+            name: value.get_secret_value() if isinstance(value, SecretStr) else value
+            for name, value in self
+        }
+        missing = [
+            f"{ENV_PREFIX}GITHUB_APP__{name.upper()}" for name, value in values.items() if not value
+        ]
+        if not missing or len(missing) == len(values):
+            # GitHub writes no leading zero, and webhooks compare the ID as text.
+            if self.app_id and not re.fullmatch(r"[1-9][0-9]*", self.app_id):
+                raise ValueError("FACTORIAL_GITHUB_APP__APP_ID is the App's number")
+            if self.slug and not re.fullmatch(r"[a-z0-9][a-z0-9-]*", self.slug):
+                raise ValueError(
+                    "FACTORIAL_GITHUB_APP__SLUG is the App's name in its GitHub URL, with no [bot]"
+                )
+            return self
+        raise ValueError(
+            "the deployment's GitHub App needs all of its settings or none; missing: "
+            + ", ".join(missing)
+        )
 
 
 class GitLabSettings(BaseModel):
@@ -201,14 +278,23 @@ class ManagedSandbox(BaseModel):
     pool_limit: int = Field(default=8, ge=1)
     #: Per-organization override by slug; 0 turns one organization off.
     org_limits: dict[str, Annotated[int, Field(ge=0)]] = Field(default_factory=dict)
+    #: Hours of managed sandbox time per week for an organization on free compute; None leaves
+    #: it unmetered. `org_weekly_hours` overrides by slug, and a null there means unlimited.
+    weekly_hours: int | None = Field(default=None, ge=0)
+    org_weekly_hours: dict[str, Annotated[int | None, Field(ge=0)]] = Field(default_factory=dict)
 
-    @field_validator("api_key", "templates", "org_limits", mode="before")
+    @field_validator("api_key", "templates", "org_limits", "org_weekly_hours", mode="before")
     @classmethod
     def _blank_is_unset(cls, value: object, info: ValidationInfo) -> object:
         # `.env.example` ships `KEY=` lines; an empty string is neither a key nor a JSON map.
         if value != "":
             return value
         return None if info.field_name == "api_key" else {}
+
+    @field_validator("weekly_hours", mode="before")
+    @classmethod
+    def _blank_hours_is_unset(cls, value: object) -> object:
+        return None if value == "" else value
 
     @field_validator("templates")
     @classmethod
@@ -223,8 +309,27 @@ class ManagedSandbox(BaseModel):
                 )
         return value
 
+    @property
+    def metered(self) -> bool:
+        """Whether any organization can have an allowance. Hours without the key are inert."""
+        return self.api_key is not None and (
+            self.weekly_hours is not None or bool(self.org_weekly_hours)
+        )
+
     def limit_for(self, org_slug: str) -> int:
         return self.org_limits.get(org_slug, self.org_limit)
+
+    def hours_for(self, org_slug: str, *, eligible: bool) -> int | None:
+        """The weekly hours one organization may use; None is unlimited."""
+        if org_slug in self.org_weekly_hours:
+            return self.org_weekly_hours[org_slug]
+        if self.weekly_hours is None:
+            return None
+        return self.weekly_hours if eligible else 0
+
+    def starts_for(self, org_slug: str, *, eligible: bool) -> int:
+        """The concurrent runs allowed: none once the hours are zero."""
+        return 0 if self.hours_for(org_slug, eligible=eligible) == 0 else self.limit_for(org_slug)
 
 
 class E2bSettings(BaseModel):
@@ -247,8 +352,6 @@ class E2bSettings(BaseModel):
     #: The size of each sandbox `python -m orchestrator.e2b_template` builds.
     template_cpu_count: int = Field(default=2, ge=1)
     template_memory_mb: int = Field(default=4096, ge=512)
-    #: Hosts every E2B run may reach beyond its harness's, GitHub's and its project's.
-    egress: list[str] = Field(default_factory=list)
     #: How long a finished run's mirror is kept.
     retain_days: int = Field(default=30, ge=1)
     managed: ManagedSandbox = Field(default_factory=ManagedSandbox)
@@ -259,13 +362,6 @@ class E2bSettings(BaseModel):
         # `.env.example` ships `KEY=` lines, and an empty value would otherwise read as a state
         # root of `.`, which is E2B switched on by accident.
         return None if value == "" else value
-
-    @field_validator("egress")
-    @classmethod
-    def _hosts(cls, value: list[str]) -> list[str]:
-        from orchestrator.factorial.runtime_policy import egress_hosts
-
-        return list(egress_hosts(value, source="FACTORIAL_RUNTIME__E2B__EGRESS"))
 
 
 class RuntimeSettings(BaseModel):
@@ -278,6 +374,9 @@ class RuntimeSettings(BaseModel):
     #: `<type>@<isolation>` entries this deployment offers on the Create runtime page. Unset:
     #: see `Settings.offers`.
     offered: Annotated[list[str] | None, NoDecode] = None
+    #: Hosts every sandboxed run may reach beyond its harness's, its forge's and its project's,
+    #: whichever substrate runs it. Each project's Runtime page shows them as always reachable.
+    allowed_egress: list[str] = Field(default_factory=list)
 
     @field_validator("offered", mode="before")
     @classmethod
@@ -294,6 +393,13 @@ class RuntimeSettings(BaseModel):
         if value is not None:
             parse_offers(value)
         return value
+
+    @field_validator("allowed_egress")
+    @classmethod
+    def _hosts(cls, value: list[str]) -> list[str]:
+        from orchestrator.factorial.runtime_policy import egress_hosts
+
+        return list(egress_hosts(value, source="FACTORIAL_RUNTIME__ALLOWED_EGRESS"))
 
 
 def _seconds_or_iso(value: object) -> object:
@@ -482,6 +588,29 @@ class MultiOrgSettings(BaseModel):
     so the deployment behaves as it did before."""
 
     enabled: bool = False
+    #: The most projects one organization may hold; unset is no limit. A create past it is refused.
+    max_projects_per_org: int | None = Field(default=None, ge=1)
+
+
+class ManagedModel(BaseModel):
+    """The Claude key this deployment lends to `claude_api` runtimes marked `model_key: managed`
+    (tech-stack decision 105), and to the assistant's managed mode. Never stored on a row; the
+    API answers it only to the assistant process, once per managed turn (decision 117)."""
+
+    anthropic_api_key: SecretStr | None = None
+    #: Model cost in USD each organization with access may spend on it per calendar month (UTC).
+    monthly_credit_usd: int = Field(default=20, ge=0)
+
+    @field_validator("anthropic_api_key", mode="before")
+    @classmethod
+    def _blank_key_is_unset(cls, value: object) -> object:
+        return None if value == "" else value
+
+
+class ModelSettings(BaseModel):
+    managed: ManagedModel = Field(default_factory=ManagedModel)
+
+
 
 
 class AuthSettings(BaseModel):
@@ -663,6 +792,8 @@ class Settings(BaseSettings):
         env_nested_delimiter="__",
         env_file=".env",
         extra="ignore",
+        # A refused value may be a secret, and the startup check prints the refusal.
+        hide_input_in_errors=True,
     )
 
     @classmethod
@@ -719,6 +850,7 @@ class Settings(BaseSettings):
     master_key_id: str = "local-dev-1"
 
     gitlab: GitLabSettings = Field(default_factory=GitLabSettings)
+    github_app: GitHubAppSettings = Field(default_factory=GitHubAppSettings)
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
@@ -726,6 +858,7 @@ class Settings(BaseSettings):
     workspace: WorkspaceSettings = Field(default_factory=WorkspaceSettings)
     assistant: AssistantProcessSettings = Field(default_factory=AssistantProcessSettings)
     multi_org: MultiOrgSettings = Field(default_factory=MultiOrgSettings)
+    model: ModelSettings = Field(default_factory=ModelSettings)
     mail: MailSettings = Field(default_factory=MailSettings)
 
     @property
@@ -770,6 +903,11 @@ class Settings(BaseSettings):
             if self.assistant.offered is not None
             else frozenset({"claude_sdk:api_key", "codex_cli:api_key"})
         )
+        # `assistant.offered` cannot add or remove claude_sdk:managed: it follows the
+        # deployment's managed key.
+        offered = offered - {"claude_sdk:managed"}
+        if self.model.managed.anthropic_api_key is not None:
+            offered |= {"claude_sdk:managed"}
         if not self.multi_org.enabled:
             return offered
         return frozenset(offer for offer in offered if not offer.endswith(":bedrock"))
@@ -855,6 +993,20 @@ class Settings(BaseSettings):
                 "FACTORIAL_RUNTIME__E2B__MANAGED__API_KEY needs FACTORIAL_RUNTIME__OFFERED to "
                 "list sandbox offers only: an agent that runs on the host can read the "
                 "deployment's settings, and with them the key"
+            )
+        return self
+
+
+    @model_validator(mode="after")
+    def _github_app_key_stays_off_the_host(self) -> Settings:
+        """The key reaches every installation of the App, so no host agent may read it."""
+        if self.github_app.configured and any(
+            offer.endswith("@local_cli") for offer in self.offers
+        ):
+            raise ValueError(
+                "FACTORIAL_GITHUB_APP__PRIVATE_KEY needs FACTORIAL_RUNTIME__OFFERED to list "
+                "sandbox offers only: an agent that runs on the host can read the deployment's "
+                "settings, and with them the key"
             )
         return self
 

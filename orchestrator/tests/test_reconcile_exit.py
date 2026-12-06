@@ -604,3 +604,24 @@ async def test_un_block_still_says_un_blocked(world: World) -> None:
     assert EventType.UNBLOCKED in await event_types(world)
     assert any(c.startswith("Unblocked") for c in comments(world))
     assert not await reentered_events(world)
+
+
+async def test_a_closed_ticket_at_a_gate_exits_when_merges_close_nothing(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _build_world(maker)
+    await advance_to_gate(world)
+    world.use_tracker(closes_on_merge=False)
+    world.github.issue = replace(world.github.issue, state="closed")
+    await run_tick(world)
+    assert (await ticket_row(world)).status == TicketStatus.EXITED
+
+
+async def test_a_closed_ticket_at_a_gate_exits_when_it_lives_in_another_issues_repository(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _build_world(maker, intake_repo="acme/issues")
+    await advance_to_gate(world)
+    world.github.issue = replace(world.github.issue, state="closed")
+    await run_tick(world)
+    assert (await ticket_row(world)).status == TicketStatus.EXITED

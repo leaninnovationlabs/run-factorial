@@ -32,7 +32,7 @@ from typing import Any, Literal, get_args
 
 import yaml
 
-from orchestrator.config.loader import MCP_EXAMPLE_SUFFIX, MCP_SUFFIX
+from orchestrator.config.loader import MCP_JSON_EXAMPLE
 from orchestrator.config.models import ProcessConfig
 from orchestrator.config.scaffold.facts import MARKERS, is_stacked, stub_reason
 
@@ -60,7 +60,7 @@ class VariantMeta:
     files: Mapping[str, str]          # relative path -> unsubstituted body
     markers: frozenset[str]
     declares_skills: tuple[str, ...]  # skills.shared, read back out of the manifest
-    declares_mcp: tuple[str, ...]     # mcp.shared, same
+    declares_mcp: tuple[str, ...]     # the `mcp:` list, same
     lane: Lane | None = None          # None: fits any lane
     forge: Forge | None = None        # None: its prompts serve both forges
 
@@ -86,6 +86,8 @@ def _read_tree(folder: Path) -> Mapping[str, str]:
 
 def _declared(files: Mapping[str, str], block: str) -> tuple[str, ...]:
     manifest = yaml.safe_load(files.get("agent.yaml", "")) or {}
+    if block == "mcp":
+        return tuple(manifest.get("mcp") or ())
     return tuple(manifest.get(block, {}).get("shared", ()))
 
 
@@ -157,8 +159,12 @@ def entries() -> Mapping[tuple[Kind, str], CatalogEntry]:
             offered_with=tuple(spec.get("offered_with") or ()),
         )
     for name, spec in (meta.get("mcp") or {}).items():
-        file = f"{name}{MCP_EXAMPLE_SUFFIX if spec.get('example') else MCP_SUFFIX}"
-        files = {file: (TEMPLATE_ROOT / "mcp" / file).read_text()}
+        # One file holds every server, so a catalog server ships as a whole inert
+        # `.mcp.json.example`: a live `.mcp.json` from the catalog would write over the repo's.
+        if not spec.get("example"):
+            raise ValueError(f"MCP server {name!r}: the catalog ships MCP servers as examples")
+        template = TEMPLATE_ROOT / "mcp" / f"{name}{MCP_JSON_EXAMPLE}"
+        files = {MCP_JSON_EXAMPLE: template.read_text()}
         found[("mcp", name)] = CatalogEntry(
             name,
             "mcp",
@@ -198,6 +204,6 @@ def variant_fit(
     meta = entry.variants[variant]
     missing = sorted(meta.markers - set(facts))
     if missing:
-        return False, False, stub_reason(missing, config)
+        return False, False, stub_reason(missing)
     default_on = meta.lane is None or (meta.lane == "stacked") == is_stacked(config)
     return True, default_on, None

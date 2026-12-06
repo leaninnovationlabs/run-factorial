@@ -584,7 +584,7 @@ def test_a_gitlab_host_changes_the_clone_url_and_github_stays_the_default() -> N
     assert remote_url(REPO, "github.com") == github_url(REPO)
     assert remote_url(REPO, "gitlab.com") == f"https://gitlab.com/{REPO}.git"
     github = git_env({"GH_TOKEN": TOKEN})
-    gitlab = git_env({"GH_TOKEN": TOKEN, "GIT_HTTP_HOST": "gitlab.com"})
+    gitlab = git_env({"GH_TOKEN": TOKEN, "GIT_HTTP_HOST": "gitlab.com", "GIT_FORGE": "gitlab"})
     assert github["GIT_CONFIG_COUNT"] == "2"
     assert github["GIT_CONFIG_KEY_0"] == "credential.helper"
     assert github["GIT_CONFIG_VALUE_0"] == ""

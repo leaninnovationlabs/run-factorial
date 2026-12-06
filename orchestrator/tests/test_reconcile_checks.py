@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from orchestrator.adapters.display import GITHUB_DISPLAY, GITLAB_DISPLAY, HostDisplay
 from orchestrator.config import ProcessConfig
 from orchestrator.db.models import (
     StepKind,
@@ -34,6 +35,7 @@ from tests.reconcile_world import (
     _remove_blocked_label,
     event_rows,
     event_types,
+    name_forge,
     run_tick,
     step_runs,
     ticket_row,
@@ -271,14 +273,16 @@ async def test_check_start_is_idempotent_under_concurrency(
     assert (await event_types(world)).count("step_started") == 1
 
 
+@pytest.mark.parametrize("display", [GITHUB_DISPLAY, GITLAB_DISPLAY], ids=["github", "gitlab"])
 async def test_unreadable_conditions_still_time_out(
-    maker: async_sessionmaker[AsyncSession],
+    maker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, display: HostDisplay
 ) -> None:
     """A persistently erroring conditions read must not disable the timeout. The 2026-08-21
     incident shape — every check-runs read 403s — parks an agent step visibly RUNNING to be
     re-asked; a check step has no adapter timeout as a second net, so its own deadline must
     still fire: the entry tick anchors the row despite the failed first read, pre-deadline
     ticks say nothing, and the deadline ends the wait with "unreadable", not silence."""
+    name_forge(monkeypatch, display)
     world = await _build_world(maker, config=_process_with_check("proc-check-unreadable"))
     # A branch the glob matches, so evaluation reaches the failing check-runs read at all —
     # with no matching branch, ci_green is False without ever asking.
@@ -305,7 +309,7 @@ async def test_unreadable_conditions_still_time_out(
     assert "conditions unreadable" in (run.failure_reason or "")
     failed = next(row for row in await event_rows(world) if row.type == "check_failed")
     assert failed.details["failure_summary"] == (
-        "Couldn't read GitHub for 30 minutes to check this step."
+        f"Couldn't read {display.name} for 30 minutes to check this step."
     )
     types = await event_types(world)
     assert "retry_scheduled" in types

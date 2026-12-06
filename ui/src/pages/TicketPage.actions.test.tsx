@@ -16,7 +16,15 @@ import { SLOW_AFTER_MS } from "../components/ui";
 import { formatClock } from "../format";
 import { byText, click, hover, type Mounted, mount, settle, type } from "../testDom";
 import { TicketPage } from "./TicketPage";
-import { CONFIG, type Entry, run, seeded, TICKET_ID, type TicketOver } from "./TicketPage.fixture";
+import {
+  CONFIG,
+  type Entry,
+  PROJECT_ID,
+  run,
+  seeded,
+  TICKET_ID,
+  type TicketOver,
+} from "./TicketPage.fixture";
 
 let view: Mounted | null = null;
 
@@ -27,8 +35,14 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function page(over: TicketOver = {}, issueState?: string, extra: Entry[] = []) {
+async function page(
+  over: TicketOver = {},
+  issueState?: string,
+  extra: Entry[] = [],
+  project: Record<string, unknown> = {},
+) {
   const qc = seeded(extra, over, issueState);
+  qc.setQueryData(keys.project(PROJECT_ID), (old: object | undefined) => ({ ...old, ...project }));
   // Nothing refetches under the test: the seeded answers are the page's whole world.
   qc.setDefaultOptions({ queries: { retry: false, staleTime: Number.POSITIVE_INFINITY } });
   vi.spyOn(api, "authMe").mockResolvedValue({ email: "operator@example.com" });
@@ -151,6 +165,35 @@ describe("the action row", () => {
     expect(controls[3]?.querySelector("svg")?.getAttribute("data-glyph")).toBe(
       "exclamation-circle",
     );
+  });
+});
+
+describe("the issue link", () => {
+  const link = (root: HTMLElement) =>
+    root.querySelector<HTMLAnchorElement>('[role="group"][aria-label="Ticket actions"] a');
+
+  it("points at the project's own repository for a GitHub project", async () => {
+    const root = await page();
+    expect(link(root)?.href).toBe(`https://github.com/northwind/harbor-invoices/issues/204`);
+  });
+
+  it("points at the tracker the API names, whatever the code host", async () => {
+    const root = await page({}, undefined, [], {
+      tracker: {
+        kind: "chime",
+        name: "Chime",
+        ticket_noun: "ticket",
+        ticket_url: "https://chime.example/browse/{key}",
+        new_ticket_url: null,
+      },
+    });
+    expect(link(root)?.href).toBe(`https://chime.example/browse/204`);
+    expect(link(root)?.getAttribute("aria-label")).toContain("on Chime");
+  });
+
+  it("draws no link when the project's tracker is not installed", async () => {
+    const root = await page({}, undefined, [], { ticket_source: { kind: "chime" } });
+    expect(link(root)).toBeNull();
   });
 });
 
@@ -315,6 +358,67 @@ describe("a gate whose pull request closed without a merge", () => {
     if (popup) await click(byText(popup, "button", "Close and exit"));
     await settle();
     expect(exit).toHaveBeenCalledWith(TICKET_ID, { close_issue: true });
+  });
+});
+
+describe("closing the ticket with the pull request", () => {
+  /** The confirmation that "Close and exit" opens for a ticket keyed `key` on `tracker`. */
+  async function confirmation(
+    tracker: { kind: string; name: string; ticket_noun: string; ticket_url: string },
+    key: string,
+  ): Promise<HTMLElement | null> {
+    vi.spyOn(api, "getTicketGatePullRequest").mockResolvedValue({
+      ticket_id: TICKET_ID,
+      number: 57,
+      url: "https://github.com/acme/app/pull/57",
+      head_ref: "spec/abc-12-remit-to",
+      state: "closed",
+      merged: false,
+    });
+    const root = await page({ external_key: key }, undefined, [], {
+      ticket_source: { kind: tracker.kind, external_ref: key.split("-")[0] },
+      tracker: { ...tracker, new_ticket_url: null },
+    });
+    await settle();
+    const message = [...root.querySelectorAll<HTMLElement>("section")].find(
+      (section) => section.querySelector("h3")?.textContent === "Pull request closed",
+    );
+
+    await click(byText(message as HTMLElement, "button", "Close and exit"));
+    await settle();
+    return document.querySelector<HTMLElement>('[role="dialog"]');
+  }
+
+  it("names the ticket and its tracker in the tracker's words", async () => {
+    const popup = await confirmation(
+      {
+        kind: "chime",
+        name: "Chime",
+        ticket_noun: "ticket",
+        ticket_url: "https://chime.example/browse/{key}",
+      },
+      "CH-12",
+    );
+
+    expect(popup?.getAttribute("aria-label")).toBe("Close the ticket and exit this ticket?");
+    expect(popup?.textContent).toContain(
+      "This closes ticket CH-12 on Chime and exits the ticket. To bring it back, reopen the ticket, then press Re-enter.",
+    );
+  });
+
+  it("names a Jira issue by its key, with no #", async () => {
+    const popup = await confirmation(
+      {
+        kind: "jira",
+        name: "Jira",
+        ticket_noun: "issue",
+        ticket_url: "https://jira.acme.example/browse/{key}",
+      },
+      "ABC-12",
+    );
+
+    expect(popup?.textContent).toContain("This closes issue ABC-12 on Jira and exits the ticket.");
+    expect(popup?.textContent).not.toContain("#ABC-12");
   });
 });
 
@@ -619,12 +723,8 @@ describe("Force complete", () => {
     const buttons = [...root.querySelectorAll("button")].filter(
       (button) => button.textContent === "Force complete",
     );
-    // Only the gate's, which a review passes.
-    expect(buttons.map((button) => button.getAttribute("aria-disabled"))).toEqual(["true"]);
-    // The reason is the button's description, hidden from sight; hover or focus shows it.
-    const reason = document.getElementById(buttons[0]?.getAttribute("aria-describedby") ?? "");
-    expect(reason?.textContent).toBe("A gate step completes only through its review.");
-    expect(reason?.className).toContain("sr-only");
+    // Only the waiting gate's, offered for the gate run now.
+    expect(buttons.map((button) => button.getAttribute("aria-disabled"))).toEqual([null]);
   });
 });
 

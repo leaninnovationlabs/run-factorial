@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 import httpx
@@ -20,17 +23,31 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.bindings import TrackerCheck
+from orchestrator.adapters.display import GITHUB_DISPLAY, GITLAB_DISPLAY
+from orchestrator.adapters.keys import NUMERIC_KEYS
+from orchestrator.adapters.labels import LabelRule
+from orchestrator.adapters.registry import HostFailure, TrackerEntry, tracker_entry
 from orchestrator.api.deps import (
     GITHUB_NOT_CONNECTED,
     GITLAB_NOT_CONFIGURED,
+    LabelReader,
     access_reader_dependency,
     config_branch_reader_dependency,
     config_source_dependency,
     label_reader_dependency,
+    label_writer_dependency,
     protection_reader_dependency,
     workflows_reader_dependency,
 )
-from orchestrator.api.readiness import secret_gap
+from orchestrator.api.readiness import (
+    _protection_unread,  # pyright: ignore[reportPrivateUsage]
+    all_label_palettes,
+    config_branch_items,
+    label_item,
+    secret_gap,
+    tracker_label_item,
+)
 from orchestrator.config import ProcessConfig
 from orchestrator.db.models import (
     StepKind,
@@ -47,6 +64,7 @@ from orchestrator.github import (
     InstallationAccess,
 )
 from orchestrator.secrets import store
+from orchestrator.secrets.crypto import DecryptionError
 from tests.api_harness import (
     build_app,
     client_for,
@@ -65,6 +83,7 @@ from tests.api_probes import (
     probe_app,
     seed_probe_project,
 )
+from tests.tracker_entries import registered
 
 pytestmark = [
     pytest.mark.usefixtures("master_key"),
@@ -786,7 +805,7 @@ async def test_created_labels_carry_a_colour_derived_from_their_role(
     assert colours["factorial:waiting"] == "d93f0b"  # bootstrap step 6's colour
     descriptions = {name: description for name, _, description in created}
     assert descriptions["factorial:waiting"] == (
-        "Agent waiting for an answer. Remove this label or press Resume to continue."
+        "Agent waiting for an answer. Remove this label or press Open session to continue."
     )
     assert descriptions["factorial:blocked"] == (
         "Stopped on a failure. Fix it, then remove this label to retry."
@@ -1731,7 +1750,7 @@ async def test_sync_warns_when_a_referenced_agent_does_not_resolve(
     the process did parse — but the gap is now named in the response."""
     project = await seed_project(async_session)
     files = mini_config_files(["SERVICE_TOKEN"]) | {
-        ".factorial/process.yaml": MINI_PROCESS_YAML
+        ".factorial/processes/process-mini.yaml": MINI_PROCESS_YAML
     }
     del files[".factorial/agents/mini-agent/instructions.md"]  # a declared prompt that is not there
 
@@ -1753,7 +1772,7 @@ async def test_sync_reports_no_warnings_when_every_agent_resolves(
 ) -> None:
     project = await seed_project(async_session)
     files = mini_config_files(["SERVICE_TOKEN"]) | {
-        ".factorial/process.yaml": MINI_PROCESS_YAML
+        ".factorial/processes/process-mini.yaml": MINI_PROCESS_YAML
     }
 
     app = build_app(make_settings(), async_session)
@@ -1828,3 +1847,473 @@ async def test_a_project_secret_can_be_deleted(
     assert again.status_code == 404
     missing = await client.delete("/api/projects/999999999/secrets/OPENAI_API_KEY", headers=auth)
     assert missing.status_code == 404
+
+
+@pytest.mark.postgres
+async def test_an_unread_config_branch_on_gitlab_does_not_ask_for_a_github_connection(
+    async_session: AsyncSession,
+) -> None:
+    project = await seed_project(async_session)
+
+    branch, rules = await config_branch_items(
+        None, async_session, None, project, host=GITLAB_DISPLAY
+    )
+
+    assert (branch.detail, rules.detail) == (GITLAB_NOT_CONFIGURED, GITLAB_NOT_CONFIGURED)
+
+
+@pytest.mark.postgres
+async def test_missing_labels_on_gitlab_are_not_explained_by_github(
+    async_session: AsyncSession,
+) -> None:
+    project = await seed_project(async_session)
+    config = ProcessConfig.model_validate(yaml.safe_load(MINI_PROCESS_YAML))
+
+    async def no_labels(_repo: str) -> frozenset[str]:
+        return frozenset()
+
+    row = await label_item(
+        no_labels,
+        project.github_repo,
+        {"mini": config},
+        host=GITLAB_DISPLAY,
+        rule=tracker_entry("gitlab").labels,
+    )
+
+    assert row.state == "warn"
+    assert "Create the missing labels below, or by hand." in (row.detail or "")
+    assert "GitHub" not in (row.detail or "")
+
+
+def _labels(read: list[str], names: Collection[str]) -> LabelReader:
+    async def labels(ref: str) -> frozenset[str]:
+        read.append(ref)
+        return frozenset(names)
+
+    return labels
+
+
+def _config() -> ProcessConfig:
+    return ProcessConfig.model_validate(yaml.safe_load(MINI_PROCESS_YAML))
+
+
+async def test_label_readiness_reads_the_issues_repository() -> None:
+    read: list[str] = []
+    item = await label_item(
+        _labels(read, {"factorial:new"}),
+        "acme/issues",
+        {"p": _config()},
+        host=GITHUB_DISPLAY,
+        rule=LabelRule(max_chars=50),
+    )
+    assert read == ["acme/issues"] and item.state == "warn"
+    assert "acme/issues" in (item.detail or "")
+
+
+async def test_a_label_github_cannot_hold_warns_and_gitlab_holds_it() -> None:
+    """GitHub refuses a label name over 50 characters, so a process whose label is longer is
+    said before anyone tries to create it; GitLab takes 255."""
+    long_key = "p" * 40
+    configs = {long_key: _config()}
+    every = all_label_palettes(configs)
+    github, gitlab = [
+        await label_item(
+            _labels([], every), "acme/app", configs, host=host, rule=tracker_entry(kind).labels
+        )
+        for kind, host in (("github", GITHUB_DISPLAY), ("gitlab", GITLAB_DISPLAY))
+    ]
+    assert (github.state, gitlab.state) == ("warn", "ok")
+    assert f"factorial:process:{long_key} (longer than 50 characters)" in (github.detail or "")
+
+
+async def _issues_in_acme_issues(session: AsyncSession) -> Any:
+    """A GitHub project whose issues are in `acme/issues`, apart from its code."""
+    project = await seed_probe_project(session)
+    source = (
+        await session.execute(select(TicketSource).where(TicketSource.project_id == project.id))
+    ).scalar_one()
+    source.external_ref = "acme/issues"
+    await session.flush()
+    return project
+
+
+@pytest.mark.postgres
+async def test_the_readiness_route_reads_labels_where_the_issues_are(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A project whose issues are in another repository has its labels there: the projector
+    writes them on its issues."""
+    project = await _issues_in_acme_issues(async_session)
+    read: list[str] = []
+    app = recording_probe_app(async_session, [], files=mini_config_files([]))
+    app.dependency_overrides[label_reader_dependency] = lambda: _labels(read, set())
+    async with client_for(app) as client:
+        body = (await client.get(f"/api/projects/{project.id}/readiness", headers=auth)).json()
+
+    (labels,) = [row for row in body["readiness"] if row["key"] == "labels"]
+    assert read == ["acme/issues"]
+    assert "do not exist in acme/issues" in labels["detail"]
+    assert "tracker" not in {row["key"] for row in body["readiness"]}
+
+
+class _Palette:
+    """Labels by the reference they are defined at, read and created as a tracker does."""
+
+    def __init__(self, *defined: str) -> None:
+        self.defined: dict[str, set[str]] = {}
+        self.initial = set(defined)
+        self.calls: list[tuple[str, str]] = []
+
+    async def read(self, ref: str) -> frozenset[str]:
+        self.calls.append(("read", ref))
+        return frozenset(self.defined.setdefault(ref, set(self.initial)))
+
+    async def write(self, ref: str, name: str, colour: str, description: str) -> None:
+        self.calls.append(("write", ref))
+        self.defined.setdefault(ref, set(self.initial)).add(name)
+
+
+@pytest.mark.postgres
+async def test_labels_are_listed_and_created_where_the_issues_are(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The Create button writes where the readiness row reads, so the row clears."""
+    project = await _issues_in_acme_issues(async_session)
+    palette = _Palette()
+    app = recording_probe_app(async_session, [], files=mini_config_files([]))
+    app.dependency_overrides[label_reader_dependency] = lambda: palette.read
+    app.dependency_overrides[label_writer_dependency] = lambda: palette.write
+    async with client_for(app) as client:
+        listed = await client.get(f"/api/projects/{project.id}/labels", headers=auth)
+        created = await client.post(f"/api/projects/{project.id}/labels", headers=auth)
+        body = (await client.get(f"/api/projects/{project.id}/readiness", headers=auth)).json()
+
+    assert {ref for _, ref in palette.calls} == {"acme/issues"}
+    assert ("write", "acme/issues") in palette.calls
+    assert all(label["exists"] is False for label in listed.json()["labels"])
+    assert set(created.json()["created"]) == palette.defined["acme/issues"]
+    (labels,) = [row for row in body["readiness"] if row["key"] == "labels"]
+    assert labels["state"] == "ok"
+
+
+#: Holds every label the mini process makes.
+CHIME_LABELS = LabelRule(max_chars=40, forbidden=frozenset(" "))
+#: A tracker that defines a label the first time a ticket carries it.
+CHIME_ON_USE = LabelRule(max_chars=255, forbidden=frozenset(" "), defined_on_use=True)
+
+
+class _ChimeTracker:
+    """What the label routes and readiness use of a tracker that is not the code host."""
+
+    def __init__(
+        self,
+        token: str,
+        read: list[str],
+        rule: LabelRule = CHIME_LABELS,
+        palette: _Palette | None = None,
+    ) -> None:
+        self.token = token
+        self.read = read
+        self.label_rule = rule
+        self.palette = palette or _Palette("factorial:new")
+
+    async def check(self, ref: str) -> TrackerCheck:
+        return TrackerCheck("warn", f"{ref} answers", "The account cannot assign tickets.")
+
+    async def labels(self, ref: str) -> frozenset[str]:
+        self.read.append(ref)
+        return await self.palette.read(ref)
+
+    async def create_label(self, ref: str, name: str, colour: str, description: str) -> None:
+        await self.palette.write(ref, name, colour, description)
+
+
+async def _chime_token(session: AsyncSession, project: Any) -> str | None:
+    token = await store.get(session, project.id, "CHIME_TOKEN")
+    return None if token is None else token.get_secret_value()
+
+
+def _chime(
+    read: list[str],
+    palette: _Palette | None = None,
+    *,
+    port: type[_ChimeTracker] = _ChimeTracker,
+    failure: Callable[[BaseException], HostFailure | None] = lambda _exc: None,
+    connection: Callable[[AsyncSession, Any], Awaitable[str | None]] = _chime_token,
+    rule: LabelRule = CHIME_LABELS,
+) -> TrackerEntry:
+    return TrackerEntry(
+        kind="chime",
+        name="Chime",
+        keys=NUMERIC_KEYS,
+        code_host=False,
+        connection="chime",
+        build=lambda token: cast("Any", port(token, read, rule=rule, palette=palette)),
+        failure=failure,
+        default_connection=connection,
+        labels=rule,
+        credentials=frozenset({"CHIME_TOKEN"}),
+    )
+
+
+class _QuotingChime(_ChimeTracker):
+    """A client that quotes its request, credential and all, in what it raises."""
+
+    async def check(self, ref: str) -> TrackerCheck:
+        raise RuntimeError(f"401 for GET /{ref} with token {self.token}")
+
+    async def labels(self, ref: str) -> frozenset[str]:
+        raise RuntimeError(f"403 for GET /{ref}/labels with token {self.token}")
+
+
+class _SilentChime(_ChimeTracker):
+    async def check(self, ref: str) -> TrackerCheck:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def labels(self, ref: str) -> frozenset[str]:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+async def _readiness_of(
+    session: AsyncSession, project: Any, auth: dict[str, str], entry: TrackerEntry
+) -> tuple[int, str, dict[str, Any]]:
+    app = recording_probe_app(session, [], files=mini_config_files([]))
+    with registered(entry):
+        async with client_for(app) as client:
+            answer = await client.get(f"/api/projects/{project.id}/readiness", headers=auth)
+    rows = {row["key"]: row for row in answer.json()["readiness"]}
+    return answer.status_code, answer.text, rows
+
+
+@pytest.mark.postgres
+async def test_a_tracker_that_quotes_its_credential_is_never_echoed(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """Neither the exception's text nor the host's own words reach the page: the row says
+    what Factorial knows, the status the tracker answered."""
+    project = await _chime_project(async_session, token="chime-token")
+    entry = _chime([], port=_QuotingChime, failure=lambda exc: HostFailure(401, str(exc)))
+
+    status_code, text, rows = await _readiness_of(async_session, project, auth, entry)
+
+    assert status_code == 200 and "chime-token" not in text
+    assert (rows["tracker"]["state"], rows["tracker"]["detail"]) == ("warn", "Chime answered 401.")
+    assert rows["labels"]["state"] == "unknown"
+    assert "Chime answered 401" in rows["labels"]["detail"]
+
+
+@pytest.mark.postgres
+async def test_a_tracker_that_does_not_answer_is_not_waited_on(
+    auth: dict[str, str], async_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orchestrator.api import readiness
+
+    monkeypatch.setattr(readiness, "TRACKER_TIMEOUT_SECONDS", 0.05)
+    project = await _chime_project(async_session, token="chime-token")
+
+    async with asyncio.timeout(5):
+        status_code, _, rows = await _readiness_of(
+            async_session, project, auth, _chime([], port=_SilentChime)
+        )
+
+    assert status_code == 200
+    said = "Chime did not answer within 0.05 seconds"
+    assert (rows["tracker"]["state"], rows["tracker"]["detail"]) == ("warn", f"{said}.")
+    assert said in rows["labels"]["detail"]
+
+
+@pytest.mark.postgres
+async def test_a_connection_that_will_not_resolve_is_a_missing_one(
+    auth: dict[str, str], async_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A credential that will not decrypt, say: readiness, the label list and Create answer as
+    for no connection, never a 500, and nothing quotes the failure, the log included."""
+
+    async def broken(session: AsyncSession, project: Any) -> str | None:
+        raise DecryptionError("cannot decrypt CHIME_TOKEN=chime-token")
+
+    caplog.set_level(logging.DEBUG)
+    project = await _chime_project(async_session, token="chime-token")
+    app = probe_app(async_session, files=mini_config_files([]))
+    with registered(_chime([], connection=broken)):
+        async with client_for(app) as client:
+            readiness = await client.get(f"/api/projects/{project.id}/readiness", headers=auth)
+            listed = await client.get(f"/api/projects/{project.id}/labels", headers=auth)
+            created = await client.post(f"/api/projects/{project.id}/labels", headers=auth)
+
+    assert (readiness.status_code, listed.status_code, created.status_code) == (200, 200, 503)
+    rows = {row["key"]: row for row in readiness.json()["readiness"]}
+    assert rows["tracker"]["summary"] == "not connected"
+    assert all(label["exists"] is None for label in listed.json()["labels"])
+    for answer in (readiness, listed, created):
+        assert "chime-token" not in answer.text
+    assert "DecryptionError" in caplog.text and "chime-token" not in caplog.text
+
+
+async def _chime_project(session: AsyncSession, *, token: str | None) -> Any:
+    project = await seed_probe_project(session)
+    project.settings = {**project.settings, "forge": "github"}
+    source = (
+        await session.execute(select(TicketSource).where(TicketSource.project_id == project.id))
+    ).scalar_one()
+    source.kind = "chime"
+    source.external_ref = "CH"
+    if token is not None:
+        await store.put(session, project.id, "CHIME_TOKEN", token)
+    await session.flush()
+    return project
+
+
+@pytest.mark.postgres
+async def test_a_tracker_that_is_not_the_code_host_is_checked_through_its_own_port(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """Its connection is the row its check gives, and its labels are read through it at its
+    reference under its own limit, never through the code host's reader. Neither waits on the
+    code host's access."""
+    project = await _chime_project(async_session, token="chime-token")
+    read: list[str] = []
+    calls: list[str] = []
+    app = recording_probe_app(async_session, calls, files=mini_config_files([]))
+    with registered(_chime(read)):
+        async with client_for(app) as client:
+            body = (await client.get(f"/api/projects/{project.id}/readiness", headers=auth)).json()
+            page = (await client.get(f"/api/projects/{project.id}", headers=auth)).json()
+
+    assert page["probe_keys"] == [row["key"] for row in body["readiness"]]
+    rows = {row["key"]: row for row in body["readiness"]}
+    assert (rows["tracker"]["state"], rows["tracker"]["summary"]) == ("warn", "CH answers")
+    assert rows["tracker"]["detail"] == "The account cannot assign tickets."
+    assert read == ["CH"] and "labels" not in calls
+    assert "do not exist in CH" in rows["labels"]["detail"]
+    assert "chime-token" not in json.dumps(body)
+
+
+@pytest.mark.postgres
+async def test_the_label_routes_go_through_the_tracker_port(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A tracker that is not the code host lists and creates its own labels at its own
+    reference; nothing is read or written on the code host for it."""
+    project = await _chime_project(async_session, token="chime-token")
+    read: list[str] = []
+    palette = _Palette("factorial:new")
+    app = probe_app(async_session, files=mini_config_files([]))
+    with registered(_chime(read, palette)):
+        async with client_for(app) as client:
+            listed = await client.get(f"/api/projects/{project.id}/labels", headers=auth)
+            created = await client.post(f"/api/projects/{project.id}/labels", headers=auth)
+            body = (await client.get(f"/api/projects/{project.id}/readiness", headers=auth)).json()
+
+    assert read == ["CH", "CH", "CH"]
+    assert {ref for _, ref in palette.calls} == {"CH"}
+    exists = {label["name"]: label["exists"] for label in listed.json()["labels"]}
+    assert exists["factorial:new"] is True and exists["factorial:done"] is False
+    assert created.status_code == 200, created.text
+    assert "factorial:new" not in created.json()["created"]
+    (labels,) = [row for row in body["readiness"] if row["key"] == "labels"]
+    assert labels["state"] == "ok"
+
+
+@pytest.mark.postgres
+async def test_a_label_defined_on_use_reads_ok_without_a_read(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """Such a tracker has no palette to diff, so the row asks for no definitions."""
+    project = await _chime_project(async_session, token="chime-token")
+    read: list[str] = []
+
+    _, _, rows = await _readiness_of(async_session, project, auth, _chime(read, rule=CHIME_ON_USE))
+
+    assert (rows["labels"]["state"], rows["labels"]["summary"]) == (
+        "ok",
+        "defined when a ticket first carries them",
+    )
+    assert read == []
+
+
+async def test_a_label_the_rule_refuses_is_still_said() -> None:
+    read: list[str] = []
+    rule = LabelRule(max_chars=20, defined_on_use=True)
+    tracker = _ChimeTracker("chime-token", read, rule=rule)
+
+    item = await tracker_label_item(
+        cast("Any", tracker), "CH", {"mini": _config()}, host=GITHUB_DISPLAY, entry=_chime(read)
+    )
+
+    assert item.state == "warn" and read == []
+    assert "factorial:process:mini (longer than 20 characters)" in (item.detail or "")
+
+
+@pytest.mark.postgres
+async def test_create_labels_creates_nothing_for_a_tracker_that_defines_on_use(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The Create button has nothing to define, and the list claims neither a missing label
+    nor a defined one: none is defined until a ticket carries it."""
+    project = await _chime_project(async_session, token="chime-token")
+    read: list[str] = []
+    palette = _Palette()
+    app = probe_app(async_session, files=mini_config_files([]))
+    with registered(_chime(read, palette, rule=CHIME_ON_USE)):
+        async with client_for(app) as client:
+            created = await client.post(f"/api/projects/{project.id}/labels", headers=auth)
+            listed = await client.get(f"/api/projects/{project.id}/labels", headers=auth)
+
+    assert (created.status_code, created.json()) == (200, {"created": []})
+    assert listed.status_code == 200
+    assert {label["exists"] for label in listed.json()["labels"]} == {None}
+    assert read == [] and palette.calls == []
+
+
+async def test_a_tracker_elsewhere_holds_labels_to_its_own_rule() -> None:
+    read: list[str] = []
+    tracker = _ChimeTracker("chime-token", read, rule=LabelRule(max_chars=20))
+
+    item = await tracker_label_item(
+        cast("Any", tracker), "CH", {"mini": _config()}, host=GITHUB_DISPLAY, entry=_chime(read)
+    )
+
+    assert item.state == "warn" and read == []
+    assert "factorial:process:mini (longer than 20 characters)" in (item.detail or "")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("installed", "summary", "says"),
+    [
+        (True, "not connected", "This project has no Chime connection."),
+        (False, "not installed", "No tracker named chime is installed on this deployment."),
+    ],
+    ids=["no-connection", "not-installed"],
+)
+async def test_a_tracker_it_cannot_ask_says_why_once(
+    auth: dict[str, str],
+    async_session: AsyncSession,
+    installed: bool,
+    summary: str,
+    says: str,
+) -> None:
+    """The `tracker` row says why; the labels row only that it was not checked, and nothing is
+    read through the code host in the tracker's place."""
+    project = await _chime_project(async_session, token=None)
+    read: list[str] = []
+    calls: list[str] = []
+    app = recording_probe_app(async_session, calls, files=mini_config_files([]))
+    with registered(_chime(read)) if installed else contextlib.nullcontext():
+        async with client_for(app) as client:
+            body = (await client.get(f"/api/projects/{project.id}/readiness", headers=auth)).json()
+
+    rows = {row["key"]: row for row in body["readiness"]}
+    assert (rows["tracker"]["state"], rows["tracker"]["summary"]) == ("blocked", summary)
+    assert rows["tracker"]["detail"] == says
+    assert (rows["labels"]["state"], rows["labels"]["detail"]) == ("unknown", None)
+    assert read == [] and "labels" not in calls
+
+
+def test_an_unread_branch_protection_names_the_host_that_did_not_answer() -> None:
+    said = _protection_unread(RuntimeError("down"), "group/app", GITLAB_DISPLAY)
+
+    assert said == "GitLab did not answer the branch protection read."

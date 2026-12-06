@@ -36,7 +36,6 @@ import type {
   RuntimeCredential,
   RuntimeLogin,
   RuntimeLoginState,
-  RuntimeTemplateBuild,
 } from "../../api/types";
 import { formatRelative, NO_VALUE } from "../../format";
 import {
@@ -58,7 +57,7 @@ import {
   TextField,
   useDismissible,
 } from "../ui";
-import { managedKeyMeta, offerKey, runCount } from "./runtimeChoice";
+import { hoursLead, managedKeyMeta, offerKey, runCount } from "./runtimeChoice";
 import {
   buildVerdict,
   type CredentialForm as CredentialCopy,
@@ -68,25 +67,32 @@ import {
   E2B_CREDENTIAL,
   E2B_KEY_FORM,
   isolationOf,
-  orderBuilds,
   RUNTIME_TYPE_LABELS,
+  recentBuilds,
   requiresStoredCredential,
   SUBSCRIPTION_CREDENTIAL,
   smokeKeyOf,
   templateOf,
+  templateOptions,
   typeAvailable,
+  usableBuild,
 } from "./runtimes";
 
-/** What an own-key runtime's group offers: a move to the Factorial-managed key, when the
+/** What an own-key runtime's group offers: a move to the Factorial Managed Key, when the
  *  deployment covers its offer and its organization may use the key. */
-function useManagedOffer(runtime: Runtime): { covered: boolean; limit: number | null } {
+function useManagedOffer(runtime: Runtime): {
+  covered: boolean;
+  limit: number | null;
+  hours: number | null;
+} {
   const options = useRuntimeOptions();
-  const limit = useOrganizationDetail().data?.managed_sandbox_limit ?? null;
+  const organization = useOrganizationDetail().data;
+  const limit = organization?.managed_sandbox_limit ?? null;
   const covered =
     options.data?.managed_sandbox.includes(offerKey(runtime.type, "e2b")) === true &&
     limit !== null &&
     limit > 0;
-  return { covered, limit };
+  return { covered, limit, hours: organization?.managed_weekly_hours ?? null };
 }
 
 export function Credentials({ runtime }: { runtime: Runtime }) {
@@ -112,7 +118,16 @@ export function Credentials({ runtime }: { runtime: Runtime }) {
         ) : !requiresStoredCredential(runtime.type) ? (
           <HostRoleRow />
         ) : copy ? (
-          <SecretRow runtime={runtime} name={credentialNameFor(runtime.type)} copy={copy} />
+          <>
+            {runtime.details.model_key === "managed" ? (
+              <ManagedModelRows runtime={runtime} copy={copy} />
+            ) : (
+              <>
+                <SecretRow runtime={runtime} name={credentialNameFor(runtime.type)} copy={copy} />
+                {runtime.type === "claude_api" && <ClaudeKeyRow runtime={runtime} />}
+              </>
+            )}
+          </>
         ) : (
           <SubscriptionRow runtime={runtime} />
         )}
@@ -129,7 +144,7 @@ export function Credentials({ runtime }: { runtime: Runtime }) {
         >
           {managed ? (
             <>
-              <ManagedKeyRow runtime={runtime} limit={offer.limit} />
+              <ManagedKeyRow runtime={runtime} limit={offer.limit} hours={offer.hours} />
               <ManagedTemplateRow runtime={runtime} />
             </>
           ) : (
@@ -141,7 +156,9 @@ export function Credentials({ runtime }: { runtime: Runtime }) {
                 id="field-credential-e2b"
                 extra={
                   offer.covered &&
-                  offer.limit !== null && <UseManagedKey runtime={runtime} limit={offer.limit} />
+                  offer.limit !== null && (
+                    <UseManagedKey runtime={runtime} limit={offer.limit} hours={offer.hours} />
+                  )
                 }
               />
               <TemplateRow runtime={runtime} />
@@ -224,12 +241,78 @@ function Row({
   );
 }
 
+/** On the managed key the runtime needs no key of its own, so its key row stays hidden until
+ *  asked for; the move off the managed key still waits for a stored key. */
+function ManagedModelRows({ runtime, copy }: { runtime: Runtime; copy: CredentialCopy }) {
+  const name = credentialNameFor(runtime.type);
+  const held = stored(runtime, name) !== undefined;
+  const [revealed, setRevealed] = useState(false);
+  return (
+    <>
+      <ClaudeKeyRow
+        runtime={runtime}
+        onReveal={held || revealed ? undefined : () => setRevealed(true)}
+      />
+      {(held || revealed) && (
+        <SecretRow
+          runtime={runtime}
+          name={name}
+          copy={copy}
+          optional
+          onCancel={held ? undefined : () => setRevealed(false)}
+        />
+      )}
+    </>
+  );
+}
+
+/** The deployment's Claude key in place of the runtime's own (decision 105). The key is never
+ *  shown; only which one the runs use. `onReveal`, while no own key is stored, opens its form. */
+function ClaudeKeyRow({ runtime, onReveal }: { runtime: Runtime; onReveal?: () => void }) {
+  const offered = useRuntimeOptions().data?.managed_model === true;
+  const update = useUpdateRuntime(runtime.id);
+  const inUse = runtime.details.model_key === "managed";
+  if (!inUse && !offered) return null;
+  const to = inUse ? "own" : "managed";
+  const ownKeyMissing = inUse && stored(runtime, credentialNameFor(runtime.type)) === undefined;
+  return (
+    <Row
+      title="Factorial Managed Key"
+      status={inUse ? <Lozenge appearance="success">In use</Lozenge> : undefined}
+      meta={
+        inUse
+          ? "Runs use the Factorial Managed Key, with a monthly model credit."
+          : "Use the Factorial Managed Key, with a monthly model credit, in place of this key."
+      }
+      actions={
+        onReveal ? (
+          <Button appearance="link" spacing="compact" onClick={onReveal}>
+            Use your own key
+          </Button>
+        ) : (
+          <Button
+            appearance={inUse ? "link" : undefined}
+            spacing="compact"
+            isLoading={update.isPending}
+            disabledReason={ownKeyMissing ? "Store your own key below first." : undefined}
+            onClick={() => update.mutate({ details: { ...runtime.details, model_key: to } })}
+          >
+            {inUse ? "Use your own key" : "Use the Factorial Managed Key"}
+          </Button>
+        )
+      }
+    >
+      {update.error && <ErrorMessage error={update.error} title="Couldn't change the key" />}
+    </Row>
+  );
+}
+
 function HostRoleRow() {
   return (
     <Row
       title="Host AWS role"
       status={<Lozenge appearance="success">Connected</Lozenge>}
-      meta="No key to store. Each run gets a short-lived Bedrock token from the host's AWS role."
+      meta="No key to store."
     />
   );
 }
@@ -293,12 +376,9 @@ export function Outcome({ title, check }: { title: string; check: CredentialChec
   );
 }
 
-function SetLozenge({ set }: { set: boolean }) {
-  return set ? (
-    <Lozenge appearance="success">Stored</Lozenge>
-  ) : (
-    <Lozenge appearance="warning">Needed to run</Lozenge>
-  );
+function SetLozenge({ set, optional = false }: { set: boolean; optional?: boolean }) {
+  if (set) return <Lozenge appearance="success">Stored</Lozenge>;
+  return optional ? null : <Lozenge appearance="warning">Needed to run</Lozenge>;
 }
 
 function clocks(credential: RuntimeCredential): string {
@@ -320,11 +400,17 @@ function SecretRow({
   copy,
   id = "field-credential",
   extra,
+  optional = false,
+  onCancel,
 }: {
   runtime: Runtime;
   name: string;
   copy: CredentialCopy;
   id?: string;
+  /** Runs do not need it: nothing says it is missing. */
+  optional?: boolean;
+  /** Closes the form while nothing is stored. */
+  onCancel?: () => void;
   /** One more action beside the row's own. */
   extra?: ReactNode;
 }) {
@@ -333,7 +419,7 @@ function SecretRow({
   return (
     <Row
       title={copy.label}
-      status={<SetLozenge set={held !== undefined} />}
+      status={<SetLozenge set={held !== undefined} optional={optional} />}
       meta={
         <>
           <Code>{name}</Code> · {held ? clocks(held) : copy.hint}
@@ -361,7 +447,7 @@ function SecretRow({
           name={name}
           copy={copy}
           id={id}
-          onCancel={held ? () => setReplacing(false) : undefined}
+          onCancel={held ? () => setReplacing(false) : onCancel}
           onSaved={() => setReplacing(false)}
         />
       )}
@@ -426,6 +512,12 @@ function SecretForm({
             spellCheck={false}
             placeholder={copy.placeholder}
             onChange={(event) => setFilled(event.target.value !== "")}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && onCancel) {
+                event.preventDefault();
+                onCancel();
+              }
+            }}
             errorMessage={attempted && !filled ? `Paste the ${copy.noun} to save it.` : undefined}
           />
           <ErrorMessage error={put.error} />
@@ -441,18 +533,26 @@ function SecretForm({
   );
 }
 
-/** A runtime on the Factorial-managed key holds no key. Storing its own is the move off it: the
+/** A runtime on the Factorial Managed Key holds no key. Storing its own is the move off it: the
  *  API flips the runtime in the same request, so the row reuses the key form. */
-function ManagedKeyRow({ runtime, limit }: { runtime: Runtime; limit: number | null }) {
+function ManagedKeyRow({
+  runtime,
+  limit,
+  hours,
+}: {
+  runtime: Runtime;
+  limit: number | null;
+  hours: number | null;
+}) {
   const [storing, setStoring] = useState(false);
   return (
     <Row
       title="Sandbox key"
       status={<Lozenge appearance="neutral">Managed</Lozenge>}
-      meta={managedKeyMeta(limit)}
+      meta={managedKeyMeta(limit, hours)}
       actions={
         !storing && (
-          <Button spacing="compact" onClick={() => setStoring(true)}>
+          <Button appearance="link" spacing="compact" onClick={() => setStoring(true)}>
             Use your own key
           </Button>
         )
@@ -462,6 +562,14 @@ function ManagedKeyRow({ runtime, limit }: { runtime: Runtime; limit: number | n
         <SectionMessage appearance="warning" title="No sandbox can start">
           {runtime.sandbox_gap}
         </SectionMessage>
+      )}
+      {storing && hours !== null && (
+        <p className="text-body-sm text-subtle">
+          {"The key can't change while a run on this runtime is live or paused. "}
+          {hours > 0
+            ? "If a ticket is paused because the hours are used, restart it first, or resume it after Monday, 00:00 UTC, and change the key when it finishes."
+            : "If a ticket is paused, restart it first."}
+        </p>
       )}
       {storing && (
         <SecretForm
@@ -493,18 +601,26 @@ function managedDetails(details: Record<string, unknown>): Record<string, unknow
   return { ...kept, isolation: "e2b", sandbox_key: "managed" };
 }
 
-function UseManagedKey({ runtime, limit }: { runtime: Runtime; limit: number }) {
+function UseManagedKey({
+  runtime,
+  limit,
+  hours,
+}: {
+  runtime: Runtime;
+  limit: number;
+  hours: number | null;
+}) {
   const update = useUpdateRuntime(runtime.id);
   const [confirming, setConfirming] = useState(false);
   return (
     <>
       <Button spacing="compact" onClick={() => setConfirming(true)}>
-        Use the Factorial-managed key
+        Use the Factorial Managed Key
       </Button>
       {confirming && (
         <ConfirmDialog
-          title="Use the Factorial-managed key?"
-          consequence={`The runtime's own sandbox key and its template are removed. Sandboxes then run in Factorial's sandbox account, up to ${runCount(limit)} at a time for this organization.`}
+          title="Use the Factorial Managed Key?"
+          consequence={`The runtime's own sandbox key and its template are removed. Sandboxes then run in Factorial's sandbox account, ${hoursLead(hours)}up to ${runCount(limit)} at a time for this organization.`}
           confirmLabel="Use the managed key"
           isPending={update.isPending}
           error={update.error}
@@ -610,7 +726,7 @@ function BuildVerdict({ runtime }: { runtime: Runtime }) {
   const pin = templateOf(runtime.details);
   const builds = useRuntimeTemplates(runtime.id, { enabled: true });
   const verdict = buildVerdict(builds.data, pin);
-  if (verdict !== "unverified" && verdict !== "unlisted") return null;
+  if (verdict === null || verdict === "passed") return null;
   return (
     <p className="flex items-start gap-1 text-body-sm text-warning">
       <Icon glyph="status-warning" size="small" className="mt-0.5" />
@@ -619,10 +735,15 @@ function BuildVerdict({ runtime }: { runtime: Runtime }) {
           This template isn&apos;t among the team&apos;s builds, so no run can start on it. Choose
           another build.
         </span>
+      ) : verdict === "other_cli" ? (
+        <span>
+          This template is built for the other CLI, so no run can start on it. Choose a build under
+          Ready.
+        </span>
       ) : (
         <span>
           This template hasn&apos;t passed the interactive test, so no run can start on it. Choose a
-          build marked verified, or test it:{" "}
+          build under Ready, or test it:{" "}
           <Code>
             E2B_API_KEY=YOUR_E2B_KEY {smokeKeyOf(runtime.type)}=YOUR_MODEL_KEY uv run python -m
             orchestrator.e2b_template --interactive-smoke {pin}
@@ -638,13 +759,22 @@ function BuildVerdict({ runtime }: { runtime: Runtime }) {
   );
 }
 
-export function buildLabel(build: RuntimeTemplateBuild, current: string): string {
-  const size = `${build.cpu_count} vCPU, ${build.memory_mb / 1024} GiB`;
-  const built = `built ${formatRelative(build.created_at)}`;
-  const verdict = build.verified ? " · verified" : "";
-  const mark = build.pin === current ? " (current)" : "";
-  const harness = build.matches_harness ? "" : " · other CLI";
-  return `${build.template} · ${build.build_id.slice(0, 8)} · ${built} · ${size}${verdict}${mark}${harness}`;
+/** Under a template picker: the older builds E2B still lists, behind one click. */
+export function OlderBuildsToggle({
+  hidden,
+  showing,
+  onToggle,
+}: {
+  hidden: number;
+  showing: boolean;
+  onToggle: () => void;
+}) {
+  if (hidden === 0) return null;
+  return (
+    <Button appearance="link" spacing="compact" aria-expanded={showing} onClick={onToggle}>
+      {showing ? "Hide older builds" : `Show older builds (${hidden})`}
+    </Button>
+  );
 }
 
 function TemplatePicker({
@@ -660,9 +790,12 @@ function TemplatePicker({
 }) {
   const builds = useRuntimeTemplates(runtime.id, { enabled: true });
   const update = useUpdateRuntime(runtime.id);
-  const ordered = orderBuilds(builds.data ?? []);
+  const listed = builds.data ?? [];
   const [picked, setPicked] = useState<string | null>(null);
-  const choice = picked ?? defaultBuild(ordered, current)?.pin ?? current;
+  const [older, setOlder] = useState(false);
+  // A pick a refetch no longer lists falls back, so Save never writes a build the team lost.
+  const kept = listed.some((build) => build.pin === picked) ? picked : null;
+  const choice = kept ?? defaultBuild(listed, current)?.pin ?? current;
 
   if (builds.isPending) {
     return <p className="text-body-sm text-subtle">Loading this team's builds…</p>;
@@ -670,7 +803,7 @@ function TemplatePicker({
   if (builds.error) {
     return <ErrorMessage error={builds.error} onRetry={() => builds.refetch()} />;
   }
-  if (ordered.length === 0) {
+  if (listed.length === 0) {
     return (
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-neutral p-3">
         <p className="text-body-sm text-subtle">
@@ -688,6 +821,8 @@ function TemplatePicker({
       </div>
     );
   }
+  const noneReady = !listed.some(usableBuild);
+  const recent = recentBuilds(listed, [current, choice]);
   return (
     <form
       className="space-y-2"
@@ -712,16 +847,41 @@ function TemplatePicker({
         value={choice}
         onChange={(event) => setPicked(event.target.value)}
         options={[
-          // A current pin the team no longer lists, or none at all, has no option of its own.
-          ...(ordered.some((build) => build.pin === choice)
+          // The current pin when the team no longer lists it, or a prompt when there is none.
+          ...(listed.some((build) => build.pin === choice)
             ? []
-            : [{ value: choice, label: "Choose a build" }]),
-          ...ordered.map((build) => ({
-            value: build.pin,
-            label: buildLabel(build, current),
-          })),
+            : [
+                {
+                  value: choice,
+                  label: choice
+                    ? `${choice} (current, not among the team's builds)`
+                    : "Choose a build",
+                  isDisabled: true,
+                },
+              ]),
+          ...templateOptions(older ? listed : recent, current),
         ]}
       />
+      <OlderBuildsToggle
+        hidden={listed.length - recent.length}
+        showing={older}
+        onToggle={() => setOlder((now) => !now)}
+      />
+      {noneReady && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-neutral p-3">
+          <p className="text-body-sm text-subtle">
+            None of this team&apos;s builds is ready: a build is ready once it passes the
+            interactive test for this runtime&apos;s CLI. Test one with its pin:{" "}
+            <Code>
+              E2B_API_KEY=YOUR_E2B_KEY {smokeKeyOf(runtime.type)}=YOUR_MODEL_KEY uv run python -m
+              orchestrator.e2b_template --interactive-smoke PIN
+            </Code>
+          </p>
+          <Button spacing="compact" isLoading={builds.isFetching} onClick={() => builds.refetch()}>
+            Look again
+          </Button>
+        </div>
+      )}
       <ErrorMessage error={update.error} />
       <FormFooter>
         {onCancel && <Button onClick={onCancel}>Cancel</Button>}
@@ -729,7 +889,7 @@ function TemplatePicker({
           type="submit"
           appearance="primary"
           isLoading={update.isPending}
-          isDisabled={choice === current}
+          isDisabled={choice === current || !listed.some((b) => b.pin === choice && usableBuild(b))}
         >
           Save template
         </Button>

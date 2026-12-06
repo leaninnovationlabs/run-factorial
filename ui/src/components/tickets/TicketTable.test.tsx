@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import type { TicketListItem } from "../../api/types";
 import { NO_VALUE } from "../../format";
+import { GITHUB_FORGE, GITHUB_TRACKER } from "../../testDom";
 import { TicketTable } from "./TicketTable";
 
 const TICKET: TicketListItem = {
@@ -59,7 +60,12 @@ const render = (tickets: TicketListItem[]) =>
   plain(
     renderToString(
       <MemoryRouter>
-        <TicketTable tickets={tickets} repo="acme/repo" isLoading={false} />
+        <TicketTable
+          tickets={tickets}
+          tracker={GITHUB_TRACKER}
+          forge={GITHUB_FORGE}
+          isLoading={false}
+        />
       </MemoryRouter>,
     ),
   );

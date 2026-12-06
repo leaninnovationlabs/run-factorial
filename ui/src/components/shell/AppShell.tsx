@@ -9,11 +9,13 @@
  */
 
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { useOrg } from "../../org";
 import { usePageTransition } from "../../pageTransition";
 import { usePersistentState } from "../../storage";
 import { AssistantDock, AssistantProvider } from "../assistant/AssistantProvider";
-import { cx, ErrorBoundary, FlagGroup, Spinner } from "../ui";
+import { formToReturnTo, OUTCOME_WORDS, outcomeOf } from "../configuration/githubReturn";
+import { cx, ErrorBoundary, FlagGroup, Spinner, showFlag } from "../ui";
 import { BELOW_LG, PHONE, useMedia } from "../ui/media";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { FocusModeContext } from "./focusMode";
@@ -25,6 +27,25 @@ import { TabBar } from "./TabBar";
 import { TopNav } from "./TopNav";
 
 const COMPACT_STORAGE_KEY = "sf-ui:nav-compact";
+/** The organization's home. A GitHub sign-in that lost its way ends here, and goes on to the form
+ *  it left when this tab still holds that. */
+export function Home() {
+  const org = useOrg();
+  const { search } = useLocation();
+  const outcome = outcomeOf(search);
+  const form = outcome ? formToReturnTo(org) : null;
+  const lost = outcome !== null && outcome !== "connected" && form === null ? outcome : null;
+  useEffect(() => {
+    if (!lost) return;
+    showFlag({
+      appearance: "error",
+      title: "The GitHub sign-in did not finish",
+      description: OUTCOME_WORDS[lost],
+    });
+  }, [lost]);
+  return <Navigate to={form ?? "/overview"} replace />;
+}
+
 const serializeFlag = (on: boolean) => (on ? "1" : "0");
 
 /**
@@ -154,6 +175,7 @@ export function AppShell({
             navLabel={nav.label}
             navExpanded={nav.expanded}
             onToggleNav={focused || narrow ? undefined : toggleNav}
+            showAssistant={focused}
           />
           <ConnectionBanner />
           <div className="flex min-h-0 flex-1">
@@ -191,7 +213,7 @@ export function AppShell({
                     so a cached chunk never flashes it. */}
                     <Suspense fallback={<Spinner label="Loading the page" />}>
                       <Routes location={page}>
-                        <Route path="/" element={<Navigate to="/overview" replace />} />
+                        <Route path="/" element={<Home />} />
                         {ROUTES.map(({ path, page: { Component }, needs }) => (
                           <Route
                             key={path}

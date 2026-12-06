@@ -15,19 +15,30 @@ from typing import Final
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.labels import LABEL_INTERRUPTED, LABEL_WAITING
 from orchestrator.config import AgentStep
-from orchestrator.db.models import Event, StepRun, StepRunStatus, Ticket, TicketStatus
+from orchestrator.db.models import Event, Runtime, StepRun, StepRunStatus, Ticket, TicketStatus
 from orchestrator.events import EventType, ResumedVia, append
 from orchestrator.events.read_models import latest_park, latest_run_event
 from orchestrator.events.terminals import stretch_starts
 from orchestrator.events.types import REQUESTED_VIA_WORDS, RequestedVia, requested_via
-from orchestrator.github import LABEL_INTERRUPTED, LABEL_WAITING
 from orchestrator.github.media import ItemRef
 from orchestrator.github.state import CommentState
+from orchestrator.plans import Compute, Credit
 from orchestrator.worker.attachments import TextItem, attachment_details, resolve_attachments
 from orchestrator.worker.exits import RESETS, pending_request
-from orchestrator.worker.inputs import media_for, release_run_credential, run_secrets
+from orchestrator.worker.inputs import media_for, run_secrets
 from orchestrator.worker.projection import _steady_label
+from orchestrator.worker.run_credentials import release_run_credentials
+from orchestrator.worker.sandbox_limit import (
+    NO_PLAN_WORDS,
+    compute_details,
+    compute_words,
+    credit_exhausted,
+    credit_words,
+    reset_words,
+    run_compute_exhausted,
+)
 from orchestrator.worker.sessions import _terminal, _terminal_link, _when
 from orchestrator.worker.tick_context import _runs_for, _Tick, latest_current_run
 from runtime.contract import (
@@ -91,7 +102,7 @@ async def _honour_interrupt(tick: _Tick, step: AgentStep, run: StepRun) -> None:
     adapter = await tick.deps.adapter_for_run(tick.session, run)
     assert run.runtime_run_id is not None
     await adapter.interrupt(run.runtime_run_id)
-    await release_run_credential(tick, run.id)
+    await release_run_credentials(tick, run.id)
     await park_interrupted(tick, step, run, REQUESTED_VIA_WORDS[await _interrupt_via(tick, run)])
 
 
@@ -155,7 +166,7 @@ async def _resume_parked(tick: _Tick) -> bool:
         _refuse_ceiling_release(tick, step, latest)
         return True
     if not _can_resume(latest):
-        _repark(tick, step, latest, park, ResumeRefusal.NO_SESSION)
+        _repark(tick, step, latest, park, _Refusal(ResumeRefusal.NO_SESSION))
         return True
 
     # Before the secrets and the resume: a transient image failure raises, the tick rolls back,
@@ -165,7 +176,7 @@ async def _resume_parked(tick: _Tick) -> bool:
     turn = _steering_turn(park, steering)
     attachments, missing = await _steering_images(tick, latest, turn, steering)
 
-    why = await _resume_session(
+    refused = await _resume_session(
         tick,
         step,
         latest,
@@ -176,8 +187,24 @@ async def _resume_parked(tick: _Tick) -> bool:
         missing=missing,
         via=ResumedVia.LABEL,
     )
-    if why is not None:
-        _repark(tick, step, latest, park, why)
+    if refused is not None:
+        said = await _hours_said(tick, latest, park, refused)
+        recorded = (
+            refused.compute is not None
+            or refused.credit is not None
+            or refused.why == ResumeRefusal.NO_PLAN
+        )
+        if recorded and not said:
+            # A label release has no request to answer: this is what keeps the next one quiet.
+            await tick.emit(
+                EventType.SESSION_RESUME_REFUSED,
+                run=latest,
+                step=step.name,
+                attempt=latest.attempt,
+                via=ResumedVia.LABEL,
+                **refused.details(),
+            )
+        _repark(tick, step, latest, park, refused, say=not said)
     return True
 
 
@@ -200,7 +227,7 @@ async def _steering_images(
             (
                 turn,
                 tuple(
-                    TextItem("steering", ItemRef("issue_comment", tick.issue.number, c.id), c.body)
+                    TextItem("steering", ItemRef("issue_comment", tick.issue.key, c.id), c.body)
                     for c in steering
                     if c.id is not None
                 ),
@@ -249,17 +276,95 @@ class ResumeRefusal(StrEnum):
     NO_ATTACHMENTS = "no_attachments"
     #: No agent source is configured, so the run's secrets cannot be resolved.
     NO_AGENT_SOURCE = "no_agent_source"
+    #: The organization used its hours of the Factorial Managed Key, until the event's
+    #: `resets_at`; the key is not available to it at all where that is absent.
+    NO_HOURS = "no_hours"
+    #: The organization has no plan: no active trial or subscription.
+    NO_PLAN = "no_plan"
+    #: The organization used its Claude credit on the Factorial key for the month, until the
+    #: event's `resets_at`; the key is not on the deployment at all where that is absent.
+    NO_CREDIT = "no_credit"
 
 
-#: Each code as the comment on the issue words it; the dashboard has its own table.
+#: Each code as the comment on the issue words it, but `NO_HOURS`, which `compute_words` does;
+#: the dashboard has its own table.
 _REFUSAL_WORDS: Final[Mapping[str, str]] = MappingProxyType(
     {
         ResumeRefusal.NOT_PARKED: "the run it named is no longer the paused one",
         ResumeRefusal.NO_SESSION: "this run never started a session, so there is none to continue",
         ResumeRefusal.NO_ATTACHMENTS: "this runtime can't pass on the images in the comments",
         ResumeRefusal.NO_AGENT_SOURCE: "this agent's settings couldn't be loaded",
+        ResumeRefusal.NO_PLAN: NO_PLAN_WORDS,
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _Refusal:
+    #: A `ResumeRefusal`, or a reason's text.
+    why: str
+    #: `NO_HOURS` only.
+    compute: Compute | None = None
+    #: `NO_CREDIT` only.
+    credit: Credit | None = None
+
+    def details(self) -> dict[str, str]:
+        """What the refusing event says of it."""
+        said = {"reason": self.why}
+        if self.compute is not None:
+            said |= compute_details(self.compute)
+        if self.credit is not None and self.credit.limit_usd > 0:
+            said["resets_at"] = self.credit.resets_at.isoformat()
+        return said
+
+    def words(self) -> str:
+        if self.credit is not None:
+            return resume_refusal_words(credit_words(self.credit))
+        return resume_refusal_words(
+            self.why if self.compute is None else compute_words(self.compute)
+        )
+
+
+async def _hours_said(tick: _Tick, run: StepRun, park: _Park | None, refused: _Refusal) -> bool:
+    """Whether this park was already refused for the same hours or credit, or for no plan:
+    until their reset, or a subscription, taking the label off again is no news. Read before the
+    refusal's own event is written."""
+    if refused.why == ResumeRefusal.NO_PLAN:
+        return bool(
+            await tick.session.scalar(
+                select(
+                    select(Event.id)
+                    .where(
+                        Event.ticket_id == tick.ticket.id,
+                        Event.step_run_id == run.id,
+                        Event.id > (park.event_id if park is not None else 0),
+                        Event.type == EventType.SESSION_RESUME_REFUSED,
+                        Event.details["reason"].astext == refused.why,
+                    )
+                    .exists()
+                )
+            )
+        )
+    if refused.compute is None and refused.credit is None:
+        return False
+    resets_at = refused.details().get("resets_at")
+    seen = Event.details["resets_at"].astext
+    return bool(
+        await tick.session.scalar(
+            select(
+                select(Event.id)
+                .where(
+                    Event.ticket_id == tick.ticket.id,
+                    Event.step_run_id == run.id,
+                    Event.id > (park.event_id if park is not None else 0),
+                    Event.type == EventType.SESSION_RESUME_REFUSED,
+                    Event.details["reason"].astext == refused.why,
+                    seen.is_(None) if resets_at is None else seen == resets_at,
+                )
+                .exists()
+            )
+        )
+    )
 
 
 def resume_refusal_words(why: str) -> str:
@@ -277,7 +382,7 @@ def _refuse_ceiling_release(tick: _Tick, step: AgentStep, run: StepRun) -> None:
     tick.plan.comments.append(
         f"`{step.name}` (attempt {run.attempt}) stays paused: its session ran for the most time "
         "one session may run without a person, so neither removing the "
-        f"`{LABEL_INTERRUPTED}` label nor re-entering the ticket resumes it. Press Resume "
+        f"`{LABEL_INTERRUPTED}` label nor re-entering the ticket resumes it. Press Open session "
         f"{_terminal_link(tick, run)} to resume it."
     )
 
@@ -307,7 +412,7 @@ async def _resume_requested(tick: _Tick, request: Event) -> bool:
         # read the question this park asks, so the request cannot be its answer.
         or park.event_id > request.id
     ):
-        await _refuse_request(tick, request, ResumeRefusal.NOT_PARKED)
+        await _refuse_request(tick, request, _Refusal(ResumeRefusal.NOT_PARKED))
         return False
 
     steering = await _comments_since(tick, park)
@@ -319,7 +424,7 @@ async def _resume_requested(tick: _Tick, request: Event) -> bool:
         answer=None if answer is None else (str(request.details["by"]), via, answer),
     )
     attachments, missing = await _steering_images(tick, run, turn, steering)
-    why = await _resume_session(
+    refused = await _resume_session(
         tick,
         step,
         run,
@@ -331,13 +436,14 @@ async def _resume_requested(tick: _Tick, request: Event) -> bool:
         via=ResumedVia(via),
         request_id=request.id,
     )
-    if why is not None:
-        await _refuse_request(tick, request, why)
-        _repark(tick, step, run, park, why)
+    if refused is not None:
+        said = await _hours_said(tick, run, park, refused)
+        await _refuse_request(tick, request, refused)
+        _repark(tick, step, run, park, refused, say=not said)
     return True
 
 
-async def _refuse_request(tick: _Tick, request: Event, why: str) -> None:
+async def _refuse_request(tick: _Tick, request: Event, refused: _Refusal) -> None:
     await append(
         tick.session,
         type=EventType.SESSION_RESUME_REFUSED,
@@ -347,7 +453,7 @@ async def _refuse_request(tick: _Tick, request: Event, why: str) -> None:
         step=request.details.get("step"),
         attempt=request.details.get("attempt"),
         request_id=request.id,
-        reason=why,
+        **refused.details(),
     )
 
 
@@ -368,10 +474,9 @@ async def _resume_session(
     via: ResumedVia,
     request_id: int | None = None,
     announce: bool = True,
-) -> str | None:
-    """Resume a parked run's own session on the SAME attempt. Returns why it could not, a
-    `ResumeRefusal` or a reason's text, and then has changed nothing: what a refusal means — a
-    re-park, a refused request — is the caller's.
+) -> _Refusal | None:
+    """Resume a parked run's own session on the SAME attempt. Returns why it could not, and then
+    has changed nothing: what a refusal means — a re-park, a refused request — is the caller's.
 
     `steering` is what `turn` was built from, recorded by reference. `announce` is the label and
     the "Resumed" comment, which a rollover's same-tick park and resume has no reason to write.
@@ -379,24 +484,50 @@ async def _resume_session(
     An unreachable substrate and a failed token mint raise instead: the tick rolls back and the
     next one retries the release, where a re-park would wait on a human for a passing fault.
     """
-    adapter = await tick.deps.adapter_for_run(tick.session, run)
+    if (refused := await tick.deps.host_refusal_for(tick.session, run)) is not None:
+        return _Refusal(refused)
     if not _can_resume(run):
-        return ResumeRefusal.NO_SESSION
+        return _Refusal(ResumeRefusal.NO_SESSION)
+    # Not a rollover's, the loop's own: refusing it would park live work. Before the adapter's
+    # lookup, which decrypts the runtime's sandbox key.
+    if via is not ResumedVia.ROLLOVER:
+        if await tick.deps.plans.without_access(
+            tick.session, tick.project.organization_id, now=tick.now
+        ):
+            return _Refusal(ResumeRefusal.NO_PLAN)
+        compute = await run_compute_exhausted(
+            tick.session, run, tick.deps.managed_sandbox, now=tick.now, plans=tick.deps.plans
+        )
+        if compute is not None:
+            return _Refusal(ResumeRefusal.NO_HOURS, compute)
+        credit = await credit_exhausted(
+            tick.session,
+            None if run.runtime_id is None else await tick.session.get(Runtime, run.runtime_id),
+            tick.project.organization_id,
+            tick.deps.managed_model,
+            now=tick.now,
+            plans=tick.deps.plans,
+        )
+        if credit is not None:
+            return _Refusal(ResumeRefusal.NO_CREDIT, credit=credit)
+    adapter = await tick.deps.adapter_for_run(tick.session, run)
     assert run.runtime_run_id is not None
     if attachments and not adapter.supports_attachments:
-        return ResumeRefusal.NO_ATTACHMENTS
+        return _Refusal(ResumeRefusal.NO_ATTACHMENTS)
 
     # Credentials come from the store, never from the worker's own environment: the adapter used
     # to read os.environ, which made the encrypted store authoritative in name only and broke on
     # the first host that kept credentials out of the service environment.
     if tick.deps.resolve_agent is None:
-        return ResumeRefusal.NO_AGENT_SOURCE
+        return _Refusal(ResumeRefusal.NO_AGENT_SOURCE)
     try:
         resolved = await tick.deps.resolve_agent(
             tick.session, tick.project, step.agent, tick.agent_pins, tick.config_repo
         )
     except Exception as exc:
-        return f"couldn't load this agent: {exc}"
+        return _Refusal(f"couldn't load this agent: {exc}")
+    # A fresh mint, which revokes the run's last token: the session is stopped, so that token is
+    # out of use. A resume that kept the session running would have to keep it alive instead.
     secrets = (
         await run_secrets(
             tick,
@@ -412,8 +543,8 @@ async def _resume_session(
     except SubstrateUnavailable:
         raise
     except AgentRuntimeError as exc:
-        await release_run_credential(tick, run.id)
-        return str(exc)
+        await release_run_credentials(tick, run.id)
+        return _Refusal(str(exc))
 
     # A stop requested after the tick that parked the run read its requests: the park overtook
     # it, and left pending it would stop the session it was never about. Not after a rollover,
@@ -466,27 +597,66 @@ async def _resume_session(
     return None
 
 
-def _repark(tick: _Tick, step: AgentStep, run: StepRun, park: _Park | None, why: str) -> None:
+def _repark(
+    tick: _Tick,
+    step: AgentStep,
+    run: StepRun,
+    park: _Park | None,
+    refused: _Refusal,
+    *,
+    say: bool = True,
+) -> None:
     """A release that could not resume: the ticket goes back under the label it was parked by,
-    so an idle park still reads as waiting on a human, and a stop as a stop."""
+    so an idle park still reads as waiting on a human, and a stop as a stop. `say`: write the
+    comment too."""
     tick.ticket.status = TicketStatus.BLOCKED
     label = LABEL_WAITING if _parked_idle(park) else LABEL_INTERRUPTED
     tick.plan.label = label
-    if why == ResumeRefusal.NO_SESSION:
+    if not say:
+        return
+    ceiling = park is not None and park.reason == ParkReason.CEILING
+    if refused.compute is not None:
+        again = _after_hours(tick, run, refused.compute, label=None if ceiling else label)
+    elif refused.why == ResumeRefusal.NO_PLAN:
+        then = (
+            f"press Open session {_terminal_link(tick, run)}"
+            if ceiling
+            else f"remove the `{label}` label"
+        )
+        again = f"An owner can subscribe, then {then} to try again."
+    elif refused.why == ResumeRefusal.NO_SESSION:
         again = "Restart the ticket from the dashboard to run it again."
-    elif park is not None and park.reason == ParkReason.CEILING:
+    elif ceiling:
         again = (
-            f"Press Resume {_terminal_link(tick, run)} to try again, or restart the ticket from "
-            "the dashboard."
+            f"Press Open session {_terminal_link(tick, run)} to try again, "
+            "or restart the ticket from the dashboard."
         )
     else:
         again = (
             f"Remove the `{label}` label to try again, or restart the ticket from the dashboard."
         )
     tick.plan.comments.append(
-        f"Couldn't resume `{step.name}`: {resume_refusal_words(why)}\n\n"
+        f"Couldn't resume `{step.name}`: {refused.words()}\n\n"
         f"The ticket stays paused. {again}"
     )
+
+
+def _after_hours(tick: _Tick, run: StepRun, compute: Compute, *, label: str | None) -> str:
+    """How a park refused for hours goes on. `label` is None where no label releases it."""
+    # `_refuse_moving_a_live_team`: a paused sandbox resumes only with its own team's key.
+    held = "The key can't change while a paused session uses it."
+    own = (
+        "restart the ticket from the dashboard and use your own Sandbox Provider key on the "
+        "runtime."
+    )
+    if compute.limit_hours == 0:
+        return f"To continue, {own} {held}"
+    act = (
+        f"press Open session {_terminal_link(tick, run)} to try again"
+        if label is None
+        else f"remove the `{label}` label to try again"
+    )
+    return f"After {reset_words(compute.resets_at)}, {act}. To continue before then, {own} {held}"
 
 
 def _parked_idle(park: _Park | None) -> bool:
@@ -563,12 +733,14 @@ async def _comments_since(tick: _Tick, park: _Park | None) -> Sequence[CommentSt
     run should not have to remember a syntax, and one who forgets it would be silently ignored,
     which is the worst failure available to a steering feature.
 
-    HUMAN comments only. The cutoff decides which comments count; `bot_login` decides whose.
+    HUMAN comments only. The cutoff decides which comments count; the tracker's bot login
+    decides whose.
     """
-    # Author-fenced on `bot_login`, the same fence `issue_comment_contains` uses: the projector
-    # writes its own "run interrupted" notice onto the ticket, and a time-only cutoff would hand
-    # the machine's output back to the agent as human instruction.
-    comments = [c for c in await tick.source.issue_comments() if c.author != tick.ctx.bot_login]
+    # Author-fenced on the tracker's bot, the same fence `issue_comment_contains` uses: the
+    # projector writes its own "run interrupted" notice onto the ticket, and a time-only cutoff
+    # would hand the machine's output back to the agent as human instruction.
+    bot_login = tick.host().tracker.bot_login
+    comments = [c for c in await tick.source.issue_comments() if c.author != bot_login]
     if park is None:
         return comments
     # GitHub stamps whole seconds, so a comment from the cutoff's own second counts: dropping

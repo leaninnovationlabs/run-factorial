@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from githubkit.exception import RequestFailed
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.registry import display_of, project_display, project_forge
 from orchestrator.api.services.actor import Actor
 from orchestrator.api.services.config import SyncedConfig, sync_config
 from orchestrator.api.services.errors import (
@@ -25,7 +26,7 @@ from orchestrator.api.services.errors import (
     UpstreamFailed,
 )
 from orchestrator.api.services.refs import ticket_source
-from orchestrator.db.models import Project, TicketSourceKind
+from orchestrator.db.models import Project
 from orchestrator.events import EventType, append
 from orchestrator.events.types import RequestedVia
 from orchestrator.factorial import CONFIG_BRANCH, RepoConfigSource
@@ -35,9 +36,11 @@ from orchestrator.factorial.registry import (
     is_known_commit,
     known_base,
 )
+from orchestrator.forge.host import github_host
 from orchestrator.github import Comparison, ContentsNotFound
 from orchestrator.github.client import refusal_reason
-from orchestrator.gitlab.urls import gitlab_commit_url, gitlab_compare_url
+from orchestrator.gitlab.client import GitLabError
+from orchestrator.gitlab.urls import gitlab_compare_url
 
 __all__ = ["Adopted", "UnknownHead", "adopt_head", "preview_unknown_head"]
 
@@ -88,17 +91,20 @@ async def _base_of(
         ) from None
 
 
-async def _compare(source: RepoConfigSource, project: Project, base: str, head: str) -> Comparison:
+async def _compare(
+    session: AsyncSession, source: RepoConfigSource, project: Project, base: str, head: str
+) -> Comparison:
     try:
         return await source.compare(project.github_repo, base, head)
-    except ContentsNotFound as exc:
-        raise Conflict(
-            f"GitHub cannot compare {base[:7]} with {head[:7]}. Reset the branch or try again."
-        ) from exc
-    except RequestFailed as exc:
-        raise UpstreamFailed(
-            f"GitHub did not answer the comparison ({refusal_reason(exc)}). Try again."
-        ) from exc
+    except (ContentsNotFound, RequestFailed, GitLabError) as exc:
+        row = await ticket_source(session, project.id)
+        host = display_of(project, row.kind if row is not None else None).name
+        if isinstance(exc, ContentsNotFound):
+            raise Conflict(
+                f"{host} cannot compare {base[:7]} with {head[:7]}. Reset the branch or try again."
+            ) from exc
+        why = refusal_reason(exc) if isinstance(exc, RequestFailed) else str(exc)
+        raise UpstreamFailed(f"{host} did not answer the comparison ({why}). Try again.") from exc
 
 
 async def preview_unknown_head(
@@ -116,9 +122,11 @@ async def preview_unknown_head(
             head_sha=head,
             known_base=None,
             comparison=_EMPTY_COMPARISON,
-            compare_url=await _commit_url(session, project, head),
+            compare_url=(await project_display(session, project)).commit_href(
+                project.github_repo, head
+            ),
         )
-    comparison = await _compare(source, project, base, head)
+    comparison = await _compare(session, source, project, base, head)
     if comparison.status != "ahead":
         # The ruleset forbids force-push, so the last known commit is always an ancestor.
         raise Conflict(
@@ -163,7 +171,7 @@ async def adopt_head(
         base = await _base_of(session, source, project, sha)
         commits = 0
         if base is not None:
-            comparison = await _compare(source, project, base, sha)
+            comparison = await _compare(session, source, project, base, sha)
             if comparison.status != "ahead":
                 raise Conflict(
                     f"{sha[:7]} is not ahead of {base[:7]} ({comparison.status}). Reset the branch."
@@ -200,14 +208,7 @@ async def adopt_head(
 
 
 async def _compare_url(session: AsyncSession, project: Project, base: str, head: str) -> str:
-    source = await ticket_source(session, project.id)
-    if source is not None and source.kind == TicketSourceKind.GITLAB:
+    if await project_forge(session, project) == "gitlab":
         return gitlab_compare_url(project.settings, project.github_repo, base, head)
-    return f"https://github.com/{project.github_repo}/compare/{base}...{head}"
-
-
-async def _commit_url(session: AsyncSession, project: Project, sha: str) -> str:
-    source = await ticket_source(session, project.id)
-    if source is not None and source.kind == TicketSourceKind.GITLAB:
-        return gitlab_commit_url(project.settings, project.github_repo, sha)
-    return f"https://github.com/{project.github_repo}/commit/{sha}"
+    origin = github_host(project.settings).web_origin
+    return f"{origin}/{project.github_repo}/compare/{base}...{head}"

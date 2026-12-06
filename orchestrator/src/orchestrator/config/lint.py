@@ -32,7 +32,7 @@ from orchestrator.config.models import (
 )
 from orchestrator.config.templates import KNOWN_PLACEHOLDERS, ROLE_PREFIX, placeholders
 
-__all__ = ["LintWarning", "condition_sites", "lint_process"]
+__all__ = ["LintWarning", "condition_sites", "lint_process", "principal_sites"]
 
 #: Predicates whose first argument is a branch head glob.
 _HEAD_ARG_PREDICATES = frozenset(
@@ -121,6 +121,14 @@ def _template_strings(config: ProcessConfig) -> Iterator[tuple[str, str]]:
         on_failure = getattr(step, "on_failure", None)
         if on_failure is not None:
             yield from _outcome_strings(f"{loc}.onFailure.escalate", on_failure.escalate)
+
+
+def principal_sites(config: ProcessConfig) -> Iterator[tuple[str, str]]:
+    """Every `roles`, `assign` and `approvers` entry, with its loc: the names a process gives
+    people."""
+    for loc, value in _template_strings(config):
+        if loc.startswith("roles.") or loc.endswith((".assign", ".gate.approvers")):
+            yield loc, value
 
 
 def _static_prefix(value: str) -> str:

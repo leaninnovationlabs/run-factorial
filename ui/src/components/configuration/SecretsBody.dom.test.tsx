@@ -34,6 +34,7 @@ function project(overrides: Partial<ProjectDetail> = {}): ProjectDetail {
     declared_secrets: [KEY],
     runtime_provided_secrets: [],
     secret_deliveries: [],
+    allowed_egress: [],
     blockers: [],
     warnings: [],
     readiness: [],
@@ -171,6 +172,29 @@ describe("the choice with an egress host", () => {
     const page = await show();
     await choose(field(page, "select[data-delivery]"), "header");
     expect(field(page, "[data-egress-host]").value).toBe("api.example.com");
+  });
+
+  it("offers the deployment's egress hosts after the project's", async () => {
+    const page = await show(project({ allowed_egress: ["registry.npmjs.org"] }));
+    await choose(field(page, "select[data-delivery]"), "header");
+    const hosts = [...field(page, "[data-egress-host]").querySelectorAll("option")];
+    expect(hosts.map((option) => option.value)).toEqual([
+      "",
+      "api.example.com",
+      "registry.npmjs.org",
+    ]);
+  });
+
+  it("still picks the project's only egress host beside the deployment's", async () => {
+    const page = await show(project({ allowed_egress: ["registry.npmjs.org", "pypi.org"] }));
+    await choose(field(page, "select[data-delivery]"), "header");
+    expect(field(page, "[data-egress-host]").value).toBe("api.example.com");
+  });
+
+  it("offers a header on the deployment's host alone", async () => {
+    const page = await show(project({ allowed_egress: ["registry.npmjs.org"], settings: {} }));
+    await choose(field(page, "select[data-delivery]"), "header");
+    expect(field(page, "[data-egress-host]").value).toBe("registry.npmjs.org");
   });
 });
 

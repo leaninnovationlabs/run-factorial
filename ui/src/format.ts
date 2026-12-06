@@ -104,6 +104,11 @@ export function formatCost(value: string | null, estimated = false): string {
   return `${mark}$${amount.toFixed(2)}`;
 }
 
+/** `4.1 a week`: a velocity, in the words the dashboard's card and a project's card share. */
+export function formatPerWeek(value: number): string {
+  return `${value.toFixed(1)} a week`;
+}
+
 /** Compact counts for a graph caption: 22104 → 22.1K, 1200000 → 1.2M. */
 export function formatCompactCount(value: number): string {
   const count = Math.max(0, value);
@@ -215,6 +220,28 @@ export function sizerUnit(unit: string): string {
 /** `1 step`, `3 steps`: a count and its noun, the plural given where an `s` will not do. */
 export function plural(count: number, one: string, many = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`;
+}
+
+/** "Monday, 00:00 UTC": when a week's hours reset. The reset is a UTC midnight, so its day is read
+ *  in UTC: in the reader's zone it can be Sunday. Null for anything that is not a time. */
+export function resetText(iso: unknown): string | null {
+  if (typeof iso !== "string" || !Number.isFinite(Date.parse(iso))) return null;
+  const day = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "UTC" });
+  return `${day.format(new Date(iso))}, 00:00 UTC`;
+}
+
+/** "Jan 1, 00:00 UTC": when a month's managed credit resets, read in UTC like `resetText`. */
+export function monthResetText(iso: unknown): string | null {
+  if (typeof iso !== "string" || !Number.isFinite(Date.parse(iso))) return null;
+  const day = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  return `${day.format(new Date(iso))}, 00:00 UTC`;
+}
+
+/** `resetText` with its date, for a record read long after: "Monday, 2026-11-30 00:00 UTC". */
+export function resetDateText(iso: unknown): string | null {
+  const text = resetText(iso);
+  if (text === null) return null;
+  return text.replace(", ", `, ${new Date(iso as string).toISOString().slice(0, 10)} `);
 }
 
 /** `abc1234` — the convention every layer uses for a commit (factorial/source.py `_origin`). */

@@ -1,5 +1,6 @@
 import { type Ref, useState } from "react";
 import { useRedoStep } from "../../api/queries";
+import { type ForgeHost, pullName } from "../../forge";
 import { requestNote } from "../tickets/requestNote";
 import {
   ConfirmPopup,
@@ -34,9 +35,11 @@ export function RedoStep({
   handle,
   spacing = "compact",
   iconBefore,
+  forge,
 }: {
   ticketId: number;
   projectId: number;
+  forge: ForgeHost;
   /** The step a redo takes: `TicketDetail.redo_target`. */
   step: string;
   label: string;
@@ -57,7 +60,7 @@ export function RedoStep({
         name={`Redo ${step}`}
         title={`Redo ${step}?`}
         confirmLabel={`Redo ${step}`}
-        consequence={`Its pull requests close, its branches are deleted, and ${step} runs again fresh, with every step after it. Merged work stays merged.`}
+        consequence={`Its ${pullName(forge)}s close, its branches are deleted, and ${step} runs again fresh, with every step after it. Merged work stays merged.`}
         appearance="danger"
         spacing={spacing}
         iconBefore={iconBefore}

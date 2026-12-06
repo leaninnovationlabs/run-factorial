@@ -20,8 +20,9 @@ exist, and the repo-backed resolver proves the same thing by fetching each file 
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -29,7 +30,16 @@ from typing import Any, Final
 import yaml
 from pydantic import ValidationError
 
-from orchestrator.config.models import AgentManifest, AgentStep, McpServerManifest, ProcessConfig
+from orchestrator.config.models import (
+    AgentManifest,
+    AgentStep,
+    ConfigLoc,
+    GraphProblems,
+    McpJsonFile,
+    McpRefs,
+    McpServerManifest,
+    ProcessConfig,
+)
 
 #: The legacy single-process layout. Still read, for ever; never written again.
 PROCESS_FILE = "process.yaml"
@@ -52,31 +62,53 @@ AGENTS_DIR = "agents"
 AGENT_FILE = "agent.yaml"
 SKILLS_DIR = "skills"
 SKILL_FILE = "SKILL.md"
-#: One YAML document per server, at `<root>/mcp/<name>.yaml` (shared) or
-#: `agents/<agent>/mcp/<name>.yaml` (local).
+#: Every MCP server the repo defines, in the `{"mcpServers": {...}}` shape other tools read
+#: (tech-stack decision 116). An agent selects from it by name.
+MCP_JSON_FILE = ".mcp.json"
+#: The legacy layout: one YAML document per server, at `<root>/mcp/<name>.yaml` (shared) or
+#: `agents/<agent>/mcp/<name>.yaml` (local). Read only at a pinned sha that predates
+#: `MCP_JSON_FILE`; new config leaves it unread and is warned (`legacy_mcp_note`).
 MCP_DIR = "mcp"
 MCP_SUFFIX = ".yaml"
-#: An example server the catalog ships, which nothing reads: renaming it to `.yaml` is what
+#: An example the catalog ships, which nothing reads: moving its entry into `.mcp.json` is what
 #: makes it a server, so an example can never select one by accident.
-MCP_EXAMPLE_SUFFIX = ".yaml.example"
+MCP_JSON_EXAMPLE = ".mcp.json.example"
+#: `mcp_server_names`' answer for a file it cannot parse: every name counts as present.
+MCP_ANY = "*"
 
 
 #: Far above any real config file; checked before parsing, so the parser never sees more.
 MAX_CONFIG_CHARS: Final = 128 * 1024
 
 
+@dataclass(frozen=True, slots=True)
+class ConfigIssue:
+    """One problem in a config file, with where it is when the parser knows. A YAML error knows
+    its `line`; a validation error knows its `loc`, a path into the YAML that `config.locate`
+    turns into lines. An issue with neither is about the whole file."""
+
+    message: str
+    loc: ConfigLoc = ()
+    line: int | None = None
+
+
 class ConfigError(Exception):
     """A `.factorial/` file is missing, unparseable, or invalid.
 
     `origin` is the display string. `path` keeps the caller's original object — a `Path` on
-    disk, or the `owner/name@<sha7>:<path>` string a repo-backed caller passed in.
+    disk, or the `owner/name@<sha7>:<path>` string a repo-backed caller passed in. `issues` is
+    the same failure split into its problems, so an editor can point at each; it defaults to the
+    whole `detail` as one issue placed nowhere.
     """
 
-    def __init__(self, path: Path | str, detail: str) -> None:
+    def __init__(
+        self, path: Path | str, detail: str, issues: Sequence[ConfigIssue] = ()
+    ) -> None:
         super().__init__(f"{path}: {detail}")
         self.path = path
         self.origin = str(path)
         self.detail = detail
+        self.issues = tuple(issues) or (ConfigIssue(detail),)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,9 +119,10 @@ class AdlcConfig:
     #: `process.yaml`'s own `name:`.
     processes: dict[str, ProcessConfig]
     agents: dict[str, AgentManifest]
-    #: The shared `<root>/mcp/` catalog, by name. Agent-local servers are validated in place and
-    #: not collected here — they belong to one agent and nothing else may reference them.
+    #: `<root>/.mcp.json`, by server name.
     mcp_servers: dict[str, McpServerManifest] = field(default_factory=dict)
+    #: Things that load but deserve the operator's attention, such as an unread `mcp/` folder.
+    notes: tuple[str, ...] = ()
 
 
 class _AliasRefused(yaml.YAMLError):
@@ -113,15 +146,22 @@ def _parse_yaml(text: str, origin: Path | str) -> Any:
     try:
         return loader.get_single_data()
     except _AliasRefused as exc:
-        raise ConfigError(
-            origin,
+        detail = (
             f"YAML anchors and aliases are not supported (line {exc.line}). "
-            "Write each value out in full.",
-        ) from None
+            "Write each value out in full."
+        )
+        raise ConfigError(origin, detail, [ConfigIssue(detail, line=exc.line)]) from None
     except yaml.YAMLError as exc:
-        raise ConfigError(origin, _yaml_problem(exc)) from exc
+        detail = _yaml_problem(exc)
+        raise ConfigError(origin, detail, [ConfigIssue(detail, line=_yaml_line(exc))]) from exc
     finally:
         loader.dispose()
+
+
+def _yaml_line(exc: yaml.YAMLError) -> int | None:
+    """The 1-based line `_yaml_problem` names, when it names one."""
+    mark = getattr(exc, "problem_mark", None)
+    return mark.line + 1 if mark is not None and getattr(exc, "problem", None) else None
 
 
 def _yaml_problem(exc: yaml.YAMLError) -> str:
@@ -146,14 +186,42 @@ def _read_yaml(path: Path) -> Any:
     return _parse_yaml(_read_text(path), path)
 
 
-def _invalid(what: str, exc: ValidationError) -> str:
+def _items_failed(loc: tuple[Any, ...], errors: Sequence[Mapping[str, Any]]) -> bool:
+    depth = len(loc)
+    return any(
+        len(other["loc"]) > depth
+        and tuple(other["loc"][:depth]) == loc
+        and isinstance(other["loc"][depth], int)
+        for other in errors
+    )
+
+
+def _invalid(what: str, exc: ValidationError) -> tuple[str, list[ConfigIssue]]:
+    """The detail every reader has always had, and the same errors as issues, one each. The
+    graph check reports several problems as one error, so they are split back out by the place
+    each names."""
     lines = []
-    for error in exc.errors(include_url=False):
+    issues: list[ConfigIssue] = []
+    errors = exc.errors(include_url=False)
+    for error in errors:
         msg = error["msg"].removeprefix("Value error, ")
         msg = msg if msg.endswith((".", "?", "!")) else f"{msg}."
-        where = ".".join(str(part) for part in error["loc"])
+        loc = tuple(error["loc"])
+        where = ".".join(str(part) for part in loc)
         lines.append(f"{where}: {msg}" if where else msg)
-    return f"{what}:\n" + "\n".join(lines)
+        if error["type"] == "too_short" and _items_failed(loc, errors):
+            # The list came up short only because its items failed, and they say why.
+            continue
+        ctx = error.get("ctx", {})
+        cause = ctx.get("error")
+        if error["type"] in ("union_tag_invalid", "union_tag_not_found"):
+            # A wrong or missing `kind:` is about that one key, not the whole step.
+            issues.append(ConfigIssue(msg, loc=(*loc, str(ctx["discriminator"]).strip("'"))))
+        elif isinstance(cause, GraphProblems):
+            issues.extend(ConfigIssue(message, loc=(*loc, *at)) for at, message in cause.problems)
+        else:
+            issues.append(ConfigIssue(msg, loc=loc))
+    return f"{what}:\n" + "\n".join(lines), issues
 
 
 # --- source-agnostic parsing --------------------------------------------------------------------
@@ -172,7 +240,7 @@ def _validate_process(data: Any, origin: Path | str) -> ProcessConfig:
     try:
         return ProcessConfig.model_validate(data)
     except ValidationError as exc:
-        raise ConfigError(origin, _invalid("The process config is invalid", exc)) from exc
+        raise ConfigError(origin, *_invalid("The process config is invalid", exc)) from exc
 
 
 def _validate_agent(data: Any, origin: Path | str) -> AgentManifest:
@@ -181,7 +249,7 @@ def _validate_agent(data: Any, origin: Path | str) -> AgentManifest:
     try:
         return AgentManifest.model_validate(data)
     except ValidationError as exc:
-        raise ConfigError(origin, _invalid("The agent manifest is invalid", exc)) from exc
+        raise ConfigError(origin, *_invalid("The agent manifest is invalid", exc)) from exc
 
 
 def _validate_mcp_server(data: Any, origin: Path | str) -> McpServerManifest:
@@ -190,7 +258,7 @@ def _validate_mcp_server(data: Any, origin: Path | str) -> McpServerManifest:
     try:
         return McpServerManifest.model_validate(data)
     except ValidationError as exc:
-        raise ConfigError(origin, _invalid("The MCP server manifest is invalid", exc)) from exc
+        raise ConfigError(origin, *_invalid("The MCP server manifest is invalid", exc)) from exc
 
 
 def process_file_name(key: str) -> str:
@@ -254,9 +322,78 @@ def parse_agent(text: str, *, origin: str) -> AgentManifest:
     return _validate_agent(_parse_yaml(text, origin), origin)
 
 
+def parse_mcp_json(
+    text: str, *, origin: Path | str, only: Collection[str] | None = None
+) -> dict[str, McpServerManifest]:
+    """Validate `.mcp.json` text into one manifest per server, by name: every server, or with
+    `only` just those, so one bad entry breaks only the agents that use it.
+
+    Each entry is mapped onto `McpServerManifest`, so the operator's allowlist matches a server
+    from this file exactly as it matched the same server from a legacy `mcp/<name>.yaml`.
+    """
+    if len(text) > MAX_CONFIG_CHARS:
+        raise ConfigError(origin, f"The file is larger than {MAX_CONFIG_CHARS // 1024} KiB.")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        detail = f"The file is not valid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}."
+        raise ConfigError(origin, detail, [ConfigIssue(detail, line=exc.lineno)]) from exc
+    if only is not None and isinstance(data, dict) and isinstance(data.get("mcpServers"), dict):
+        data = {**data, "mcpServers": {k: v for k, v in data["mcpServers"].items() if k in only}}
+    try:
+        parsed = McpJsonFile.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigError(origin, *_invalid("The MCP server file is invalid", exc)) from exc
+    servers: dict[str, McpServerManifest] = {}
+    for name, entry in parsed.mcp_servers.items():
+        try:
+            data = entry.manifest_data(name)
+        except ValueError as exc:
+            raise ConfigError(origin, f"MCP server {name!r} is invalid: {exc}") from exc
+        try:
+            servers[name] = McpServerManifest.model_validate(data)
+        except ValidationError as exc:
+            raise ConfigError(origin, *_invalid(f"MCP server {name!r} is invalid", exc)) from exc
+    return servers
+
+
+def refuse_legacy_mcp(manifest: AgentManifest, origin: Path | str) -> None:
+    """New config names servers as a list. The mapping form still parses so a pinned snapshot
+    resolves, but a head that carries it is refused, naming the form to write instead."""
+    if isinstance(manifest.mcp, McpRefs) and manifest.mcp_names:
+        names = ", ".join(manifest.mcp_names)
+        raise ConfigError(
+            origin,
+            "`mcp:` uses the old `{local, shared}` form, which Factorial no longer reads for new "
+            f"config. Define each server in {MCP_JSON_FILE} and list them by name: "
+            f"`mcp: [{names}]`.",
+            [ConfigIssue("Use a list of server names from .mcp.json.", loc=("mcp",))],
+        )
+
+
+def legacy_mcp_note(paths: Sequence[str]) -> str | None:
+    """The warning for `mcp/` files a head still carries, which nothing reads any more."""
+    if not paths:
+        return None
+    return (
+        f"{', '.join(sorted(paths))} {'is' if len(paths) == 1 else 'are'} no longer read. Move "
+        f"each server into .factorial/{MCP_JSON_FILE} under `mcpServers`, then delete the "
+        f"{MCP_DIR}/ folder."
+    )
+
+
+def is_legacy_mcp_path(rest: str) -> bool:
+    """Whether a path relative to the config root sits in a legacy `mcp/` folder."""
+    segments = rest.split("/")
+    return (len(segments) > 1 and segments[0] == MCP_DIR) or (
+        len(segments) > 3 and segments[0] == AGENTS_DIR and segments[2] == MCP_DIR
+    )
+
+
 def parse_mcp_server(text: str, *, name: str, origin: str) -> McpServerManifest:
-    """Validate one `mcp/<name>.yaml`. `name` is the file stem and must equal the manifest's
-    `name:` — an agent references a server by that name, so a mismatch resolves nowhere."""
+    """Validate one legacy `mcp/<name>.yaml`, read only at a pinned sha. `name` is the file stem
+    and must equal the manifest's `name:` — an agent references a server by that name, so a
+    mismatch resolves nowhere."""
     manifest = _validate_mcp_server(_parse_yaml(text, origin), origin)
     if manifest.name != name:
         raise ConfigError(
@@ -315,30 +452,15 @@ def load_agent(path: Path) -> AgentManifest:
             raise ConfigError(
                 path, f"Local skill {skill!r} has no {SKILLS_DIR}/{skill}/{SKILL_FILE}."
             )
-    for server in manifest.mcp.local:
-        # Parsed, not merely existence-checked: an unparseable server must fail here, not at a
-        # spawn an hour later.
-        load_mcp_server(folder / MCP_DIR / f"{server}{MCP_SUFFIX}")
     return manifest
 
 
-def load_mcp_server(path: Path) -> McpServerManifest:
-    """Parse and validate one `mcp/<name>.yaml` on disk; the file stem is the server name."""
-    return parse_mcp_server(
-        _read_text(path), name=path.name.removesuffix(MCP_SUFFIX), origin=str(path)
-    )
-
-
-def load_shared_mcp_servers(root: Path) -> dict[str, McpServerManifest]:
-    """Every `<root>/mcp/*.yaml`, by name. A missing folder means no servers, not an error."""
-    mcp_dir = root / MCP_DIR
-    if not mcp_dir.is_dir():
+def load_mcp_json(root: Path) -> dict[str, McpServerManifest]:
+    """`<root>/.mcp.json`, by server name. No file means no servers, not an error."""
+    path = root / MCP_JSON_FILE
+    if not path.is_file():
         return {}
-    servers: dict[str, McpServerManifest] = {}
-    for file in sorted(mcp_dir.glob(f"*{MCP_SUFFIX}")):
-        manifest = load_mcp_server(file)
-        servers[manifest.name] = manifest
-    return servers
+    return parse_mcp_json(_read_text(path), origin=path)
 
 
 def load_config_folder(root: Path) -> AdlcConfig:
@@ -362,7 +484,13 @@ def load_config_folder(root: Path) -> AdlcConfig:
     else:
         one = load_process(legacy)
         processes = {one.name: one}
-    mcp_servers = load_shared_mcp_servers(root)
+    mcp_servers = load_mcp_json(root)
+    legacy_mcp = sorted(
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and is_legacy_mcp_path(path.relative_to(root).as_posix())
+    )
+    note = legacy_mcp_note(legacy_mcp)
 
     agents: dict[str, AgentManifest] = {}
     agents_dir = root / AGENTS_DIR
@@ -385,12 +513,12 @@ def load_config_folder(root: Path) -> AdlcConfig:
                     f"Shared skill {skill!r} has no {SKILLS_DIR}/{skill}/{SKILL_FILE} at the "
                     f"{root.name} root.",
                 )
-        for server in manifest.mcp.shared:
+        for server in manifest.mcp_names:
             if server not in mcp_servers:
                 raise ConfigError(
                     manifest_path,
-                    f"Shared MCP server {server!r} has no {MCP_DIR}/{server}{MCP_SUFFIX} at the "
-                    f"{root.name} root.",
+                    f"MCP server {server!r} is not in {root.name}/{MCP_JSON_FILE}.",
+                    [ConfigIssue(f"{server!r} is not in {MCP_JSON_FILE}.", loc=("mcp",))],
                 )
         agents[manifest.name] = manifest
 
@@ -410,4 +538,9 @@ def load_config_folder(root: Path) -> AdlcConfig:
                 + ".",
             )
 
-    return AdlcConfig(processes=processes, agents=agents, mcp_servers=mcp_servers)
+    return AdlcConfig(
+        processes=processes,
+        agents=agents,
+        mcp_servers=mcp_servers,
+        notes=(note,) if note else (),
+    )

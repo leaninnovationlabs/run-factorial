@@ -1,7 +1,9 @@
 import { useId, useRef, useState } from "react";
 import { useRestartPreview, useRestartTicket } from "../../api/queries";
 import type { RequestResult, RestartPreview, RestartRun, TicketDetail } from "../../api/types";
+import { type ForgeHost, pullName } from "../../forge";
 import { shortSha } from "../../format";
+import { ticketLabel } from "../../ticketKey";
 import { Button, Checkbox, Code, ErrorMessage, ModalDialog, ServerText } from "../ui";
 
 /**
@@ -12,10 +14,12 @@ import { Button, Checkbox, Code, ErrorMessage, ModalDialog, ServerText } from ".
  */
 export function RestartDialog({
   ticket,
+  forge,
   onClose,
   onRestarted,
 }: {
   ticket: Pick<TicketDetail, "id" | "project_id" | "external_key">;
+  forge: ForgeHost;
   onClose: () => void;
   onRestarted: (result: RequestResult) => void;
 }) {
@@ -36,7 +40,7 @@ export function RestartDialog({
 
   return (
     <ModalDialog
-      title={`Restart #${ticket.external_key} on the latest process?`}
+      title={`Restart ${ticketLabel(ticket.external_key)} on the latest process?`}
       appearance="warning"
       width="medium"
       initialFocusRef={cancel}
@@ -69,7 +73,7 @@ export function RestartDialog({
     >
       <div className="space-y-4">
         <ErrorMessage error={preview.error} />
-        {preview.data && <Changes preview={preview.data} />}
+        {preview.data && <Changes preview={preview.data} forge={forge} />}
         {merged.length > 0 && (
           <section className="space-y-2">
             <h3 className={HEADING}>Already merged</h3>
@@ -129,9 +133,11 @@ function blockedBy(data: RestartPreview | undefined, loading: boolean): string |
 
 const HEADING = "text-heading-xxs text-subtle uppercase";
 
-function Changes({ preview }: { preview: RestartPreview }) {
+function Changes({ preview, forge }: { preview: RestartPreview; forge: ForgeHost }) {
   const { live_run: live, parked_run: parked, close_prs: prs, delete_branches: branches } = preview;
   const removes = live !== null || parked !== null || prs.length > 0 || branches.length > 0;
+  const pull = pullName(forge);
+  const closes = `${pull.charAt(0).toUpperCase()}${pull.slice(1)}s it closes`;
   return (
     <>
       <p className="text-body">
@@ -146,7 +152,7 @@ function Changes({ preview }: { preview: RestartPreview }) {
       {parked && <RunSection heading="The paused session this closes" run={parked} />}
       {prs.length > 0 && (
         <section className="space-y-2">
-          <h3 className={HEADING}>Pull requests it closes</h3>
+          <h3 className={HEADING}>{closes}</h3>
           <ul className="divide-y divide-default rounded border border-default">
             {prs.map((pr) => (
               <li key={pr.number} className="flex flex-wrap items-center gap-2 px-3 py-2">
@@ -180,12 +186,12 @@ function Changes({ preview }: { preview: RestartPreview }) {
       )}
       {!removes && (
         <p className="text-body-sm text-subtle">
-          Nothing is running, and the ticket has no pull request or branch to remove.
+          Nothing is running, and the ticket has no {pull} or branch to remove.
         </p>
       )}
       <p className="text-body-sm text-subtle">
-        You can't undo this. A closed pull request keeps its commits, and GitHub can restore a
-        deleted branch.
+        You can't undo this. A closed {pull} keeps its commits
+        {forge?.kind === "gitlab" ? "." : ", and GitHub can restore a deleted branch."}
       </p>
     </>
   );

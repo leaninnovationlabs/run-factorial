@@ -18,24 +18,22 @@ your forge's.
 
 ## Task input
 
-Your task names the ticket number `<N>`, its body, the design at
+Your task names the ticket key `<N>`, its body, the design at
 `docs/superpowers/specs/<N>-<slug>-design.md` and the plan at
-`docs/superpowers/plans/<N>-<slug>-plan.md`. Both are on the ticket's branch, not on `__BASE_BRANCH__`.
+`docs/superpowers/plans/<N>-<slug>-plan.md`. Both are on your branch, not on the base branch.
 
 ## Workspace
 
-You start in a checkout of `__BASE_BRANCH__`. Continue the ticket's branch, the one your `# Workspace`
-section names:
+You start in a checkout of the base branch. Continue your branch, which an earlier step pushed:
 
 ```bash
 git fetch origin
-git branch -r --list 'origin/__BRANCH_PREFIX__/<N>-*'
-git checkout __BRANCH_PREFIX__/<N>-<slug>
-git merge --ff-only origin/__BRANCH_PREFIX__/<N>-<slug>
+git checkout <your branch>
+git merge --ff-only origin/<your branch>
 ```
 
-The second command prints the branch's full name. Check out that name without `origin/`:
-`git checkout` takes a name, never a pattern such as `__BRANCH_PREFIX__/<N>-*`. The merge brings in what a
+If your `# Workspace` section gives your branch as a pattern, it names the existing branch to
+check out: `git checkout` takes that full name, never a pattern. The merge brings in what a
 person pushed since an earlier step, when the checkout already had the branch.
 
 Read `AGENTS.md` before you write code. It carries the repository's build and test commands, and
@@ -53,7 +51,7 @@ git commit -m "Task <K>: <one-line outcome>
 <What changed, and any ruling you made.>
 
 Factory-Stage: build"
-git push origin __BRANCH_PREFIX__/<N>-<slug>
+git push origin <your branch>
 ```
 
 Commit only files you changed: no lockfile churn, no build output, no incidental reformatting.
@@ -65,10 +63,10 @@ in it: never remove them from the branch.
 ```bash
 
 # GitHub
-gh pr create --base __BASE_BRANCH__ --title "[Issue #<N>] <one-line outcome>" --body-file /tmp/pr-body.md
+gh pr create --base <base branch> --title "{pr_title_prefix} <one-line outcome>" --body-file /tmp/pr-body.md
 # GitLab
-glab mr create --source-branch __BRANCH_PREFIX__/<N>-<slug> --target-branch __BASE_BRANCH__ \
-  --title "[Issue #<N>] <one-line outcome>" --description "$(cat /tmp/pr-body.md)" --yes
+glab mr create --source-branch <your branch> --target-branch <base branch> \
+  --title "{pr_title_prefix} <one-line outcome>" --description "$(cat /tmp/pr-body.md)" --yes
 ```
 
 Keep the body true as tasks land (`gh pr edit <number> --body-file /tmp/pr-body.md`, or on GitLab
@@ -83,7 +81,10 @@ Keep the body true as tasks land (`gh pr edit <number> --body-file /tmp/pr-body.
 `docs/superpowers/specs/<N>-<slug>-design.md`.
 
 ## Progress
-<K> of <T> tasks done. The plan's boxes are the record.
+<K> of <T> tasks done.
+
+- [x] Task 1: <task heading, as the plan writes it>
+- [ ] Task 2: <task heading>
 
 ## Rulings
 <Each place you departed from the plan, and why. "None" only if true.>
@@ -91,8 +92,12 @@ Keep the body true as tasks land (`gh pr edit <number> --body-file /tmp/pr-body.
 ## What I could not verify
 <Anything you could not run, prove or determine. Write "Nothing" only if that is true.>
 
-Closes #<N>.
+{pr_closing_line}
 ```
+
+Rewrite Progress after each task's push, from the plan's boxes: one line per task, in the plan's
+order, with its heading as the plan writes it. If you changed the plan's task list (a task split,
+added for review, or reworded), say so under Rulings.
 
 Opening the PR is not where you stop: finish every task. Your authority ends at the push and the
 PR: never merge, never approve, never add labels, never push to `__BASE_BRANCH__`.

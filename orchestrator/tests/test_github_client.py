@@ -27,6 +27,7 @@ from githubkit.exception import RateLimitExceeded, RequestFailed
 from githubkit_schemas.latest.models import InstallationToken
 from pydantic import SecretStr
 
+from orchestrator.forge.host import ForgeHost
 from orchestrator.github import client as client_module
 from orchestrator.github.client import (
     APP_PERMISSIONS,
@@ -390,9 +391,15 @@ def _well_formed_pem() -> str:
 
 def _live_client(private_key: str, *, api_url: str = _NOWHERE) -> GitHubClient:
     return GitHubClient(
-        _app_connection(private_key=SecretStr(private_key), installations={"acme": 2}),
-        api_url=api_url,
+        _app_connection(
+            private_key=SecretStr(private_key), installations={"acme": 2}, host=_at(api_url)
+        )
     )
+
+
+def _at(api_url: str) -> ForgeHost:
+    """A host whose API is `api_url`, for a local stand-in server no project could name."""
+    return ForgeHost("github", api_url, api_url, None, None)
 
 
 async def test_a_present_but_malformed_private_key_is_a_permanent_app_credential_error() -> None:
@@ -495,6 +502,19 @@ async def test_a_wrong_installation_id_is_a_permanent_app_credential_error() -> 
             await client.mint_run_token("acme/widgets", {"contents": "read"})
 
     assert "no such installation" in str(excinfo.value)
+
+
+async def test_another_connection_s_signed_jwt_is_never_reused() -> None:
+    """githubkit's default cache is one per process and keys a signed JWT by App ID alone: a
+    project that named another's App ID, with any key, acted as that App."""
+    with _github_answering(404) as api_url:
+        owner = _live_client(_well_formed_pem(), api_url=api_url)
+        with pytest.raises(AppCredentialError, match="no such installation"):
+            await owner.mint_run_token("acme/widgets", {"contents": "read"})
+
+        thief = _live_client(_MALFORMED_PEM, api_url=api_url)
+        with pytest.raises(AppCredentialError, match="private key is present but unusable"):
+            await thief.mint_run_token("acme/widgets", {"contents": "read"})
 
 
 async def test_a_forbidden_mint_stays_retryable_and_unclassified() -> None:
@@ -677,7 +697,7 @@ async def test_the_installation_is_found_per_owner(monkeypatch: pytest.MonkeyPat
 async def test_an_owner_the_app_is_not_installed_on_names_it() -> None:
     with _github_answering(404) as api_url:
         client = GitHubClient(
-            _app_connection(private_key=SecretStr(_well_formed_pem())), api_url=api_url
+            _app_connection(private_key=SecretStr(_well_formed_pem()), host=_at(api_url))
         )
 
         with pytest.raises(AppNotInstalled) as excinfo:
@@ -692,7 +712,7 @@ async def test_a_refused_jwt_on_the_installation_lookup_is_a_permanent_app_crede
 ):
     with _github_answering(401) as api_url:
         client = GitHubClient(
-            _app_connection(private_key=SecretStr(_well_formed_pem())), api_url=api_url
+            _app_connection(private_key=SecretStr(_well_formed_pem()), host=_at(api_url))
         )
 
         with pytest.raises(AppCredentialError, match="refused the App JWT"):
@@ -762,8 +782,13 @@ async def test_a_spent_rate_limit_is_waited_out_by_the_connection_not_the_call()
     thread.start()
     try:
         client = GitHubClient(
-            _app_connection(mode="token", app_id="", private_key=None, token=SecretStr("ghp_x")),
-            api_url=f"http://127.0.0.1:{server.server_port}",
+            _app_connection(
+                mode="token",
+                app_id="",
+                private_key=None,
+                token=SecretStr("ghp_x"),
+                host=_at(f"http://127.0.0.1:{server.server_port}"),
+            )
         )
         api = await client.api("acme/widgets")
         async with asyncio.timeout(10):
@@ -817,3 +842,44 @@ async def test_one_installation_s_spent_limit_never_holds_another_s(
         await client.api("spent/other")
     assert client.backoff_until("fresh/app") is None
     await (await client.api("fresh/app")).rest.repos.async_get("fresh", "app")
+
+
+# --- revoke_run_token -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [204, 401])
+async def test_a_run_token_is_revoked_by_itself_on_the_installation_token_route(
+    status: int,
+) -> None:
+    """401 is a token already dead, which is what a revoke wants."""
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status)
+
+    client = GitHubClient(_app_connection(installations={"acme": 2}))
+    client._transport = httpx.MockTransport(answer)  # pyright: ignore[reportAttributeAccessIssue]
+
+    await client.revoke_run_token(SecretStr("ghs_run"), repo="acme/widgets")
+
+    (request,) = seen
+    assert (request.method, request.url.path) == ("DELETE", "/installation/token")
+    assert request.headers["authorization"].endswith("ghs_run")
+
+
+async def test_a_failed_revoke_is_tried_once() -> None:
+    """A revoke runs inside a tick's transaction: a slow or failing GitHub gets one try."""
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(502)
+
+    client = GitHubClient(_app_connection(installations={"acme": 2}))
+    client._transport = httpx.MockTransport(answer)  # pyright: ignore[reportAttributeAccessIssue]
+
+    with pytest.raises(RequestFailed):
+        await client.revoke_run_token(SecretStr("ghs_run"), repo="acme/widgets")
+
+    assert len(seen) == 1

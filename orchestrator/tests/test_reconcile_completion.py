@@ -37,6 +37,7 @@ from tests.reconcile_world import (
     event_rows,
     exited_via_label,
     interactive_world,
+    request_changes,
     run_tick,
     running_run,
     step_runs,
@@ -467,3 +468,104 @@ async def test_a_waiting_check_step_can_be_forced_past_its_conditions(
     (run,) = await step_runs(world)
     assert (run.status, run.forced_by) == (StepRunStatus.SUCCEEDED, "op@example.com")
     assert (await ticket_row(world)).current_step == "done"
+
+
+async def test_force_at_a_waiting_gate_advances_without_merging_its_open_pull_request(
+    world: World,
+) -> None:
+    await run_tick(world)
+    world.github.deliver_spec(world.issue_number)
+    world.adapter.complete(RunStatus.SUCCEEDED)
+    await run_tick(world)  # accept -> spec_gate
+    await run_tick(world)  # the gate opens on the open PR
+    gate = (await step_runs(world))[-1]
+    assert (gate.step_name, gate.status) == ("spec_gate", StepRunStatus.WAITING)
+
+    forced = await _ask(world, gate)
+    await run_tick(world)
+
+    ((kind, _),) = await _answers(world, forced)
+    assert kind == EventType.STEP_FORCED
+    run = next(r for r in await step_runs(world) if r.id == gate.id)
+    assert (run.status, run.forced_by) == (StepRunStatus.APPROVED, "op@example.com")
+    (approved,) = [r.details for r in await event_rows(world) if r.type == EventType.GATE_APPROVED]
+    assert (approved["qualified_as"], approved["decided_by"], approved["merged_sha"]) == (
+        "forced",
+        "op@example.com",
+        None,
+    )
+    assert (await ticket_row(world)).current_step == "done"
+    (said,) = [c for c in _comments(world) if "forced complete" in c]
+    assert "was not merged" in said
+    await run_tick(world)
+    assert not [c for c in world.projector.calls if c[0] == "merge_pr"]
+    assert world.github.pulls[0].state == "open"
+
+
+async def test_force_at_a_gate_whose_pull_request_merged_says_it_merged(world: World) -> None:
+    await run_tick(world)
+    world.github.deliver_spec(world.issue_number)
+    world.adapter.complete(RunStatus.SUCCEEDED)
+    await run_tick(world)
+    await run_tick(world)
+    gate = (await step_runs(world))[-1]
+    world.github.merge_externally(by=None)
+
+    await _ask(world, gate)
+    await run_tick(world)
+
+    (said,) = [c for c in _comments(world) if "forced complete" in c]
+    assert "was already merged" in said
+    assert "not merged" not in said
+
+
+async def test_force_at_a_gate_refuses_a_pending_change_request_as_forced(
+    world: World,
+) -> None:
+    await run_tick(world)
+    world.github.deliver_spec(world.issue_number)
+    world.adapter.complete(RunStatus.SUCCEEDED)
+    await run_tick(world)
+    await run_tick(world)
+    gate = (await step_runs(world))[-1]
+    await _ask(world, gate)
+    request_id = await request_changes(world)
+    await run_tick(world)
+
+    refused = [
+        r.details for r in await event_rows(world) if r.type == EventType.STEP_CHANGES_REFUSED
+    ]
+    assert [(r["request_id"], r["reason"]) for r in refused] == [(request_id, "forced")]
+    assert "gate_rejected" not in {r.type for r in await event_rows(world)}
+
+
+async def test_force_at_a_gate_refuses_a_pending_conflict_fix_as_forced_not_merged(
+    world: World,
+) -> None:
+    await run_tick(world)
+    world.github.deliver_spec(world.issue_number)
+    world.adapter.complete(RunStatus.SUCCEEDED)
+    await run_tick(world)
+    await run_tick(world)
+    gate = (await step_runs(world))[-1]
+    async with world.sessions() as session:
+        asked = await append(
+            session,
+            type=EventType.CONFLICT_FIX_REQUESTED,
+            project_id=world.project_id,
+            ticket_id=world.ticket_id,
+            step_run_id=gate.id,
+            step=gate.step_name,
+            attempt=gate.attempt,
+            requested_by="reviewer@example.com",
+            idempotency_key="conflict-fix-before-force",
+        )
+        request_id = asked.id
+
+    await _ask(world, gate)
+    await run_tick(world)
+
+    (refused,) = [
+        r.details for r in await event_rows(world) if r.type == EventType.CONFLICT_FIX_REFUSED
+    ]
+    assert (refused["request_id"], refused["reason"]) == (request_id, "forced")

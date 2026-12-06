@@ -42,17 +42,20 @@ import type {
   ConfigPreview,
   ConflictFixResult,
   CredentialTest,
-  DefaultBranchConfig,
   DraftCheck,
+  EditableProposal,
   EditorDraftPayload,
   FleetRefreshResult,
   GatePullRequest,
+  GitHubApp,
   GitHubConnection,
   GitHubConnectionIn,
+  GitHubPermission,
   Invite,
   InviteCreated,
   InvitePreview,
   LabelSpec,
+  ManagedRuntimeState,
   McpTokenIndex,
   McpTokenMinted,
   McpTokenMintIn,
@@ -75,9 +78,13 @@ import type {
   ProjectIn,
   ProjectListItem,
   ProjectPatch,
+  ProjectPatched,
   ProjectReadiness,
+  ProjectsUsage,
   ProposalDecision,
   RefreshResult,
+  RepositorySearch,
+  RepositorySearchIn,
   RequestResult,
   RestartPreview,
   RestorePreview,
@@ -99,7 +106,6 @@ import type {
   SecretDelivery,
   SecretDeliveryWrite,
   SecretWrite,
-  SeedSource,
   SelectedFile,
   Span,
   TerminalInfo,
@@ -111,6 +117,12 @@ import type {
   TicketSourceIn,
   TicketStatus,
   TimelineResponse,
+  TrackerConnectionIn,
+  TrackerConnectionOut,
+  TrackerOut,
+  TrackerPersonOut,
+  TrackerUsersChange,
+  TrackerUsersOut,
   UnknownHead,
   Version,
 } from "./types";
@@ -161,8 +173,9 @@ export class ApiError extends Error {
   /** The technical text behind a plain message: why the browser could not reach the API, or what
    *  the server said with its 5xx. Null where the message is the server's own. */
   readonly detail: string | null;
-  /** The runtime slugs a sync named that do not exist, beside `code: "runtime_missing"`. */
-  readonly missingRuntimes: string[] | null;
+  /** Each runtime slug a sync named that does not exist, mapped to the processes naming it,
+   *  beside `code: "runtime_missing"`. */
+  readonly missingRuntimes: Record<string, string[]> | null;
   /** The config file a refusal is about, where the API names one. */
   readonly path: string | null;
 
@@ -178,7 +191,7 @@ export class ApiError extends Error {
     }: {
       hint?: string | null;
       detail?: string | null;
-      missingRuntimes?: string[] | null;
+      missingRuntimes?: Record<string, string[]> | null;
       path?: string | null;
     } = {},
   ) {
@@ -213,7 +226,7 @@ export function setOrganization(slug: string): void {
 }
 
 /** An org-scoped API path: `/api/orgs/<slug>` and `rest`. */
-function orgPath(rest: string): string {
+export function orgPath(rest: string): string {
   return `/api/orgs/${encodeURIComponent(organization)}${rest}`;
 }
 
@@ -247,7 +260,7 @@ async function call(path: string, init: RequestInit): Promise<Response> {
   return response;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await call(path, init);
   // A 204 is not the only empty answer: Stop's 202 has no body either.
   const body = await response.text();
@@ -264,11 +277,7 @@ async function refusal(response: Response): Promise<ApiError> {
   const fields = body as
     | { code?: unknown; hint?: unknown; missing_runtimes?: unknown; path?: unknown }
     | undefined;
-  const slugs = fields?.missing_runtimes;
-  const missingRuntimes =
-    Array.isArray(slugs) && slugs.every((slug) => typeof slug === "string")
-      ? (slugs as string[])
-      : null;
+  const missingRuntimes = processesBySlug(fields?.missing_runtimes);
   const code = typeof fields?.code === "string" ? fields.code : null;
   const hint = typeof fields?.hint === "string" && fields.hint !== "" ? fields.hint : null;
   const said = errorDetail(response, body);
@@ -277,6 +286,15 @@ async function refusal(response: Response): Promise<ApiError> {
   }
   const path = typeof fields?.path === "string" && fields.path !== "" ? fields.path : null;
   return new ApiError(response.status, said, code, { hint, missingRuntimes, path });
+}
+
+function processesBySlug(value: unknown): Record<string, string[]> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const entries = Object.entries(value);
+  const valid = entries.every(
+    ([, keys]) => Array.isArray(keys) && keys.every((key) => typeof key === "string"),
+  );
+  return valid ? Object.fromEntries(entries as [string, string[]][]) : null;
 }
 
 function explained(body: unknown): boolean {
@@ -305,7 +323,7 @@ function errorDetail(response: Response, body: unknown): string {
 }
 
 /** A write. The body, when there is one, goes as JSON. */
-function send<T>(
+export function send<T>(
   method: "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
   body?: unknown,
@@ -429,6 +447,7 @@ export const api = {
     ),
 
   listProjects: () => request<ProjectListItem[]>(orgPath("/projects")),
+  getProjectsUsage: () => request<ProjectsUsage>(orgPath("/projects/usage")),
 
   getProject: (id: number) => request<ProjectDetail>(`/api/projects/${id}`),
 
@@ -438,7 +457,7 @@ export const api = {
   createProject: (body: ProjectIn) => send<Project>("POST", orgPath("/projects"), body),
 
   updateProject: (id: number, body: ProjectPatch) =>
-    send<Project>("PATCH", `/api/projects/${id}`, body),
+    send<ProjectPatched>("PATCH", `/api/projects/${id}`, body),
 
   changePermits: (id: number, body: PermitsChange) =>
     send<Project>("PATCH", `/api/projects/${id}/permits`, body),
@@ -452,11 +471,36 @@ export const api = {
       ...body,
     }),
 
+  listTrackers: () => request<TrackerOut[]>("/api/trackers"),
+
+  getTrackerConnection: (id: number) =>
+    request<TrackerConnectionOut>(`/api/projects/${id}/tracker-connection`),
+
+  putTrackerConnection: (id: number, body: TrackerConnectionIn) =>
+    send<TrackerConnectionOut>("PUT", `/api/projects/${id}/tracker-connection`, body),
+
+  getTrackerUsers: (id: number) => request<TrackerUsersOut>(`/api/projects/${id}/tracker-users`),
+
+  searchTrackerPeople: (id: number, query: string) =>
+    request<TrackerPersonOut[]>(
+      `/api/projects/${id}/tracker-users/search?${new URLSearchParams({ q: query })}`,
+    ),
+
+  patchTrackerUsers: (id: number, body: TrackerUsersChange) =>
+    send<Project>("PATCH", `/api/projects/${id}/tracker-users`, body),
+
+  listGitHubPermissions: () => request<GitHubPermission[]>("/api/github-permissions"),
+
   getGitHubConnection: (id: number) =>
     request<GitHubConnection>(`/api/projects/${id}/github-connection`),
 
   putGitHubConnection: (id: number, body: GitHubConnectionIn) =>
     send<GitHubConnection>("PUT", `/api/projects/${id}/github-connection`, body),
+
+  getGitHubApp: () => request<GitHubApp>(orgPath("/github-app")),
+
+  searchRepositories: (body: RepositorySearchIn) =>
+    send<RepositorySearch>("POST", orgPath("/repositories/search"), body),
 
   putSecret: (id: number, name: string, body: SecretWrite) =>
     send<{ name: string }>("PUT", `/api/projects/${id}/secrets/${encodeURIComponent(name)}`, body),
@@ -469,10 +513,9 @@ export const api = {
 
   createLabels: (id: number) => send<{ created: string[] }>("POST", `/api/projects/${id}/labels`),
 
-  /** Create the `factorial` branch: a copy of the default branch's config folder, or with
-   *  `"empty"` only a README, for an operator starting from a template. */
-  createConfigBranch: (id: number, from: SeedSource = "default_branch") =>
-    send<ConfigBranchResult>("POST", `/api/projects/${id}/config-branch`, { from }),
+  /** Create the `factorial` branch, empty but for a README. */
+  createConfigBranch: (id: number) =>
+    send<ConfigBranchResult>("POST", `/api/projects/${id}/config-branch`),
 
   /** The commits and files a direct push added to `factorial` since the last known commit. */
   getUnknownHead: (id: number) =>
@@ -481,10 +524,6 @@ export const api = {
   /** Vouch for the head the person reviewed, by its full sha, then sync it. */
   adoptConfigHead: (id: number, sha: string) =>
     send<ConfigAdoption>("POST", `/api/projects/${id}/config-branch/adoptions`, { sha }),
-
-  /** The default branch's config folder as a seed would copy it, or null when it has none. */
-  getDefaultBranchConfig: (id: number) =>
-    request<DefaultBranchConfig | null>(`/api/projects/${id}/default-branch-config`),
 
   /** Snapshot every lane the repo offers, at one sha (design.md §2.8). `ref` null = the repo's
    *  `factorial` branch. One outcome per lane comes back — see `ProcessSyncResult`. */
@@ -529,6 +568,7 @@ export const api = {
     edits: ConfigEdit[],
     created: SelectedFile[] = [],
     deleted: ConfigDelete[] = [],
+    expectedHead?: string,
   ) =>
     send<ConfigCommitResult>("POST", `/api/projects/${id}/config-commits`, {
       content,
@@ -536,6 +576,7 @@ export const api = {
       edits,
       created,
       deleted,
+      ...(expectedHead ? { expected_head: expectedHead } : {}),
     }),
 
   /** Every snapshot of every process, the current one first within each process. */
@@ -593,6 +634,10 @@ export const api = {
    *  its own listing before reading, so a path from the client cannot steer the read. */
   readConfigFile: (id: number, versionId: number, path: string) =>
     request<ConfigFileContent>(`/api/projects/${id}/process-versions/${versionId}/files/${path}`),
+
+  /** One config file's text at the `factorial` head, for a change that commits on that head. */
+  readConfigBranchFile: (id: number, path: string) =>
+    request<ConfigFileContent>(`/api/projects/${id}/config-branch/files/${path}`),
 
   /** Every agent a version's process names, parsed at its pinned commit. */
   listProcessVersionAgents: (id: number, versionId: number) =>
@@ -672,7 +717,7 @@ export const api = {
   requeueTicket: (ticketId: number) =>
     send<RequestResult>("POST", `/api/tickets/${ticketId}/requeue`),
 
-  /** What a restart would cancel, close and delete, read live off GitHub. A forecast: the worker
+  /** What a restart would cancel, close and delete, read live off the forge. A forecast: the worker
    *  works it out again from its own observation when it answers. */
   getRestartPreview: (ticketId: number) =>
     request<RestartPreview>(`/api/tickets/${ticketId}/restart/preview`),
@@ -760,6 +805,13 @@ export const api = {
   listRuntimes: () => request<Runtime[]>(orgPath("/runtimes")),
 
   createRuntime: (body: RuntimeIn) => send<Runtime>("POST", orgPath("/runtimes"), body),
+
+  /** Whether the deployment offers the Factorial Managed runtime, and whether this org has it. */
+  managedRuntime: () => request<ManagedRuntimeState>(orgPath("/runtimes/managed")),
+
+  /** Re-adds the Factorial Managed runtime. 409 with a plain sentence when it is present or not
+   *  offered. Never `createRuntime` for this: that POST would clear the org's removed flag. */
+  addManagedRuntime: () => send<Runtime>("POST", orgPath("/runtimes/managed")),
 
   /** Tests the keys a create would store; nothing is stored. */
   checkRuntime: (body: RuntimeCheckIn) =>
@@ -954,6 +1006,19 @@ export const api = {
     request<ProposalDecision>(`/api/assistant/proposals/${proposalId}/decline`, {
       method: "POST",
       credentials: "include",
+    }),
+
+  getEditableProposal: (proposalId: number) =>
+    request<EditableProposal>(`/api/assistant/proposals/${proposalId}/editable`, {
+      credentials: "include",
+    }),
+
+  /** Only the keys the person changed; the server re-checks the whole proposal. */
+  editProposal: (proposalId: number, values: Record<string, string | null>) =>
+    request<ProposalDecision>(`/api/assistant/proposals/${proposalId}/edit`, {
+      method: "POST",
+      credentials: "include",
+      body: JSON.stringify({ values }),
     }),
 
   /** An `editor_draft` card's draft, for the process editor to load. */

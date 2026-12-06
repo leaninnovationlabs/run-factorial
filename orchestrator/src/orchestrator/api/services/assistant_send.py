@@ -26,6 +26,8 @@ from orchestrator.assistant.items import append_item, notify_items
 from orchestrator.assistant.turns import budget_spent, enqueue_turn, live_turn
 from orchestrator.assistant.vocabulary import takes_images
 from orchestrator.db.models import ChatAttachment, ChatItemKind, ChatTurn, ChatTurnTrigger
+from orchestrator.plans import Plans
+from orchestrator.settings import ManagedModel
 
 __all__ = ["NO_IMAGES", "TURN_LIVE", "SendRefused", "queue_user_message"]
 
@@ -53,15 +55,19 @@ async def queue_user_message(
     text: str,
     page: str | None,
     multi_org: bool,
+    managed: ManagedModel,
+    plans: Plans,
     context: Sequence[Mapping[str, Any]] = (),
     attachments: Sequence[tuple[str, bytes]] = (),
 ) -> ChatTurn:
     """`attachments` are each file's name and bytes. A file the assistant will not take refuses
-    the whole message before anything is written, so no turn runs on half of what was sent."""
+    the whole message before anything is written, so no turn runs on half of what was sent.
+    `managed` is the deployment's lent Claude key, and `plans` meters it."""
+    lent = managed.anthropic_api_key is not None
     organization_id = await conversation_organization_id(session, conversation_id)
-    assistant = await svc.load_assistant_settings(session, organization_id)
+    assistant = await svc.load_assistant_settings(session, organization_id, managed_key=lent)
     not_ready = await svc.assistant_not_ready(
-        session, organization_id, assistant, multi_org=multi_org
+        session, organization_id, assistant, multi_org=multi_org, managed_key=lent
     )
     if not_ready is not None:
         raise SendRefused(409, "not_configured", not_ready)
@@ -92,6 +98,16 @@ async def queue_user_message(
             f"Today's assistant budget of {assistant.organization_daily_budget_usd} USD for this "
             "organization is spent.",
         )
+    no_access = await svc.managed_access_refused(
+        session, organization_id, assistant, managed, plans, now=datetime.now(UTC)
+    )
+    if no_access is not None:
+        raise SendRefused(402, "no_access", no_access)
+    exhausted = await svc.managed_credit_refused(
+        session, organization_id, assistant, managed, plans, now=datetime.now(UTC)
+    )
+    if exhausted is not None:
+        raise SendRefused(429, "managed_credit_exhausted", exhausted)
     turn = await enqueue_turn(session, conversation_id, trigger=ChatTurnTrigger.USER)
     if turn is None:
         # A queued turn the check above did not see: only its meaning is certain.

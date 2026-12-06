@@ -1,20 +1,33 @@
-"""Forge display metadata and readiness copy. The API sends this so the UI does not branch."""
+"""Tracker and code host display metadata and readiness copy. The API sends this so the UI does
+not branch on a host's kind."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final
 from urllib.parse import quote
 
 GITHUB_NOT_CONNECTED = (
-    "This project has no GitHub connection. Connect it with an App or a token on Ticket source."
+    "This project has no GitHub connection. Connect it with an App or a token on Git source."
 )
 GITLAB_NOT_CONFIGURED = (
     "GitLab is not configured for this project. Set settings.gitlab.base_url and save GITLAB_TOKEN."
 )
 
-__all__ = ["GITHUB_DISPLAY", "GITLAB_DISPLAY", "HostDisplay", "display_for", "protection_command"]
+__all__ = [
+    "GITHUB_DISPLAY",
+    "GITLAB_DISPLAY",
+    "HostDisplay",
+    "TrackerDisplay",
+    "UnknownHost",
+    "display_for",
+    "protection_command",
+]
+
+
+class UnknownHost(LookupError):
+    """A tracker or code host kind that no installed adapter registered."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +38,8 @@ class HostDisplay:
     name: str
     origin: str
     pull_noun: str
+    #: `pull_noun` in words, for a sentence.
+    pull_name: str
     github_app: bool
     unconfigured: str
     labels_hand: str
@@ -35,13 +50,9 @@ class HostDisplay:
     protection_remedy: Callable[[str, str, frozenset[str]], str]
     config_protection_remedy: Callable[[str], str]
     config_rules_shared: str
-    issue_path: str
     pull_path: str
     tree_path: str
     commit_path: str
-
-    def issue_href(self, repo: str, key: str) -> str:
-        return f"{self.origin}/{repo}{self.issue_path.format(key=key)}"
 
     def pull_href(self, repo: str, number: str) -> str:
         return f"{self.origin}/{repo}{self.pull_path.format(number=number)}"
@@ -59,10 +70,35 @@ class HostDisplay:
             "name": self.name,
             "origin": self.origin,
             "pull_noun": self.pull_noun,
-            "issue_path": self.issue_path,
             "pull_path": self.pull_path,
             "tree_path": self.tree_path,
             "commit_path": self.commit_path,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TrackerDisplay:
+    """What the API and the dashboard need to name and link a project's tickets, whichever host
+    keeps them. It is static, so nothing reads a credential to build it."""
+
+    kind: str
+    name: str
+    ticket_noun: str
+    #: The ticket's page, with `{key}` where the key goes.
+    ticket_url: str
+    #: Where a person files a new ticket; None for a tracker with no such page.
+    new_ticket_url: str | None
+
+    def ticket_href(self, key: str) -> str:
+        return self.ticket_url.replace("{key}", quote(key, safe=""))
+
+    def payload(self) -> dict[str, str | None]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "ticket_noun": self.ticket_noun,
+            "ticket_url": self.ticket_url,
+            "new_ticket_url": self.new_ticket_url,
         }
 
 
@@ -130,6 +166,7 @@ GITHUB_DISPLAY = HostDisplay(
     name="GitHub",
     origin="https://github.com",
     pull_noun="PR",
+    pull_name="pull request",
     github_app=True,
     unconfigured=GITHUB_NOT_CONNECTED,
     labels_hand="Create them by hand, as the connect docs describe.",
@@ -145,7 +182,6 @@ GITHUB_DISPLAY = HostDisplay(
         " The command adds the factorial-config ruleset, which blocks force-push and "
         "deletion together and lets a repository admin bypass it to reset the branch."
     ),
-    issue_path="/issues/{key}",
     pull_path="/pull/{number}",
     tree_path="/tree/{branch}",
     commit_path="/commit/{sha}",
@@ -157,6 +193,7 @@ GITLAB_DISPLAY = HostDisplay(
     name="GitLab",
     origin="https://gitlab.com",
     pull_noun="MR",
+    pull_name="merge request",
     github_app=False,
     unconfigured=GITLAB_NOT_CONFIGURED,
     labels_hand="Create the labels by hand.",
@@ -172,38 +209,22 @@ GITLAB_DISPLAY = HostDisplay(
         " The command protects the branch, which blocks force-push and deletion together and "
         "leaves Developers able to push, so the builder's commits still land."
     ),
-    issue_path="/-/issues/{key}",
     pull_path="/-/merge_requests/{number}",
     tree_path="/-/tree/{branch}",
     commit_path="/-/commit/{sha}",
 )
 
 
-_DISPLAY = {"github": GITHUB_DISPLAY, "gitlab": GITLAB_DISPLAY}
-
-
 def display_for(kind: str | None, *, origin: str | None = None) -> HostDisplay:
-    """Display metadata for a forge kind. Unknown or missing kinds are GitHub."""
-    base = _DISPLAY.get(kind or "github", GITHUB_DISPLAY)
+    """Display metadata for a code host kind, from its registration. A missing kind is GitHub;
+    an unregistered one is an error, never GitHub."""
+    # Deferred: the registry imports this module.
+    from orchestrator.adapters.registry import registered_forges
+
+    entry = registered_forges().get(kind or "github")
+    if entry is None:
+        raise UnknownHost(f"no code host named {kind} is installed")
+    base = entry.display
     if origin and origin != base.origin:
-        return HostDisplay(
-            kind=base.kind,
-            name=base.name,
-            origin=origin.rstrip("/"),
-            pull_noun=base.pull_noun,
-            github_app=base.github_app,
-            unconfigured=base.unconfigured,
-            labels_hand=base.labels_hand,
-            config_rules_cannot_write=base.config_rules_cannot_write,
-            no_ci=base.no_ci,
-            workflows_unconfigured=base.workflows_unconfigured,
-            gate_approvers_fix=base.gate_approvers_fix,
-            protection_remedy=base.protection_remedy,
-            config_protection_remedy=base.config_protection_remedy,
-            config_rules_shared=base.config_rules_shared,
-            issue_path=base.issue_path,
-            pull_path=base.pull_path,
-            tree_path=base.tree_path,
-            commit_path=base.commit_path,
-        )
+        return replace(base, origin=origin.rstrip("/"))
     return base

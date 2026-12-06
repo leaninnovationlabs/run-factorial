@@ -16,7 +16,7 @@ import { Select, TextArea, TextField } from "./TextField";
 
 const ROLES: Role[] = ["neutral", "information", "success", "warning", "danger", "discovery"];
 const CONDITIONS = Object.keys(CONDITION_TONES) as TicketCondition[];
-const APPEARANCES = ["default", "primary", "ghost", "warning", "danger"] as const;
+const APPEARANCES = ["default", "primary", "ghost", "warning", "danger", "link"] as const;
 
 export function Section({ title, children }: { title: string; children: ReactNode }) {
   return (

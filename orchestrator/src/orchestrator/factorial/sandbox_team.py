@@ -51,12 +51,12 @@ def managed_gap(team: SandboxTeam, slug: str) -> str | None:
         return None
     if team.api_key is None:
         return (
-            f"The Factorial-managed key is not available on this deployment, so runtime {slug!r} "
+            f"The Factorial Managed Key is not available on this deployment, so runtime {slug!r} "
             "needs its own E2B key. Store it on the Runtime page."
         )
     if team.template is None:
         return (
-            f"The Factorial-managed key no longer covers runtime {slug!r}. Store its own E2B key "
+            f"The Factorial Managed Key no longer covers runtime {slug!r}. Store its own E2B key "
             "on the Runtime page."
         )
     return None

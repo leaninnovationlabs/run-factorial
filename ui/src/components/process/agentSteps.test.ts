@@ -21,8 +21,7 @@ const agent = (name: string, overrides: Partial<AgentDetail> = {}): AgentDetail 
   max_turns: 40,
   skills_local: [],
   skills_shared: [],
-  mcp_local: [],
-  mcp_shared: [],
+  mcp: [],
   secrets: [],
   permissions: null,
   ...overrides,
@@ -52,7 +51,7 @@ describe("agentSteps", () => {
       agent("build-agent", {
         skills_shared: ["constitution"],
         skills_local: ["notes"],
-        mcp_shared: ["docs"],
+        mcp: ["docs"],
       }),
     ]);
     expect(chips.map(({ name, kind, scope, agents }) => [name, kind, scope, agents])).toEqual([
@@ -70,13 +69,12 @@ describe("toolPath", () => {
       agent("plan-agent", {
         skills_shared: ["constitution"],
         skills_local: ["notes"],
-        mcp_shared: ["docs"],
-        mcp_local: ["tracker"],
+        mcp: ["docs", "tracker"],
       }),
     ]).map(toolPath);
     expect(paths).toEqual([
-      "mcp/docs.yaml",
-      "agents/plan-agent/mcp/tracker.yaml",
+      ".mcp.json",
+      ".mcp.json",
       "skills/constitution/SKILL.md",
       "agents/plan-agent/skills/notes/SKILL.md",
     ]);

@@ -33,7 +33,7 @@ from runtime import (
     Workspace,
     unmet_expectations,
 )
-from runtime.contract import CONTROL_PLANE_PORT, PreviewServiceSpec
+from runtime.contract import CONTROL_PLANE_PORT, PreviewServiceSpec, SecretRoute
 
 SECRET_VALUE = "ghs_thisMustNeverBeLogged"
 SYSTEM_PROMPT = "You are the plan agent."
@@ -234,6 +234,21 @@ def test_skills_default_to_empty() -> None:
     assert make_spec(skills=()).skills == ()
 
 
+@pytest.mark.parametrize("rel", ["../x.md", "/etc/passwd", "a/../../b", "a//b", "a\\b"])
+def test_a_reference_that_leaves_its_skill_folder_is_refused(rel: str) -> None:
+    """Every writer joins these paths under the skill's folder and trusts them to stay there."""
+    with pytest.raises(ValidationError, match="leaves its folder"):
+        AgentSkill(name="s", content="x", scope=SkillScope.SHARED, references={rel: b"x"})
+
+
+def test_a_skill_s_files_put_its_references_beside_skill_md() -> None:
+    skill = AgentSkill(
+        name="s", content="# S\n", scope=SkillScope.SHARED, references={"deep/a.png": b"\xff\x00"}
+    )
+    assert skill.files() == {"SKILL.md": b"# S\n", "references/deep/a.png": b"\xff\x00"}
+    assert AgentSkill.model_validate_json(skill.model_dump_json()) == skill
+
+
 # ------------------------------------------------------------------ secret containment
 # design.md §7.1: values are injected at spawn and never logged. A RunSpec reaches logs, the
 # event table, and exception payloads, so every rendering of it must be inert.
@@ -281,6 +296,48 @@ def test_prompt_and_skill_text_dumps_in_the_clear_while_secrets_still_redact() -
     as_json = spec.model_dump_json()
     assert SYSTEM_PROMPT in as_json
     assert SECRET_VALUE not in as_json
+
+
+ROUTE = {"name": "RAILWAY_TOKEN_X", "host": "backboard.railway.com", "header": "x-token"}
+
+
+def test_a_route_without_prefix_or_placeholder_loads_and_both_may_be_given_empty() -> None:
+    """A run state written before the two fields existed holds neither."""
+    for route in (SecretRoute(**ROUTE), SecretRoute(**ROUTE, prefix="", placeholder="")):
+        assert (route.prefix, route.placeholder) == ("", "")
+
+
+def test_a_route_serializes_its_prefix_and_placeholder_only_when_they_are_set() -> None:
+    """A release from before the two fields forbids keys it does not know, and reads a run state
+    an adapter wrote with this route in it."""
+    plain = SecretRoute(**ROUTE)
+    assert plain.model_dump() == ROUTE
+    assert json.loads(plain.model_dump_json()) == ROUTE
+    prefixed = SecretRoute(**ROUTE, prefix="Bearer ", placeholder="tok_placeholder")
+    assert prefixed.model_dump() == {**ROUTE, "prefix": "Bearer ", "placeholder": "tok_placeholder"}
+    assert SecretRoute.model_validate_json(prefixed.model_dump_json()) == prefixed
+
+
+@pytest.mark.parametrize(
+    "prefix", ["Bearer\r\nX-Injected: 1\r\n", "Bearer\n", "Bearer\x00", "Bearer\t", "Bearer\x7f"]
+)
+def test_a_route_prefix_holds_no_control_character(prefix: str) -> None:
+    with pytest.raises(ValidationError, match="control character"):
+        SecretRoute(**ROUTE, prefix=prefix)
+
+
+@pytest.mark.parametrize(
+    "placeholder", ["fgt\nOTHER=set", "fgt\r", "fgt\x00", "fgt\t", "fgt\x7f", "\x1b[0m"]
+)
+def test_a_route_placeholder_holds_no_control_character(placeholder: str) -> None:
+    with pytest.raises(ValidationError, match="control character"):
+        SecretRoute(**ROUTE, placeholder=placeholder)
+
+
+@pytest.mark.parametrize("placeholder", [" ", "   ", "\u00a0"])
+def test_a_route_placeholder_is_empty_or_holds_text(placeholder: str) -> None:
+    with pytest.raises(ValidationError, match="blank"):
+        SecretRoute(**ROUTE, placeholder=placeholder)
 
 
 # ------------------------------------------------------------------ status

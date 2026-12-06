@@ -1,6 +1,7 @@
-"""Template values against observed state: `{slug}` carry-forward, predicate-derived
-expected artifacts, and the globbed matchers (`_glob`, `_find_pr`, `_pr_values`) the
-orchestrator's own lookups use. See reconcile.py's module docstring for the tick's rules."""
+"""Template values: a ticket's own, then against observed state `{slug}` carry-forward,
+predicate-derived expected artifacts, and the globbed matchers (`_glob`, `_find_pr`,
+`_pr_values`) the orchestrator's own lookups use. See reconcile.py's module docstring for the
+tick's rules."""
 
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.people import People
 from orchestrator.config import (
     AgentStep,
     ProcessConfig,
@@ -46,6 +48,21 @@ from runtime.contract import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def ticket_values(ticket: Ticket, *, repo: str, people: People) -> dict[str, str]:
+    """The template values a ticket has without reading its tracker or code host.
+
+    `owner_at_admission` is the tracker's user, and `{ticket_owner}` is the code-host login it
+    maps to, as every other name in a process file is: empty, and so matching nobody, when no
+    login maps to it.
+    """
+    return {
+        "ticket": ticket.external_key,
+        "ticket_owner": people.login(ticket.owner_at_admission) or "",
+        "repo": repo,
+    }
+
 
 #
 # `{slug}` is the part of a branch name an agent chooses at runtime.

@@ -35,6 +35,7 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, MappedColumn, column_property, mapped_column, relationship
 
 from orchestrator.db.base import Base, CreatedAt, IdPk, JsonDict, UpdatedAt
@@ -55,7 +56,6 @@ __all__ = [
     "RUNTIME_TYPES",
     "STEP_KINDS",
     "STEP_RUN_STATUSES",
-    "TICKET_SOURCE_KINDS",
     "TICKET_STATUSES",
     "VERIFICATION_PURPOSES",
     "Agent",
@@ -64,6 +64,7 @@ __all__ = [
     "Artifact",
     "ArtifactDirection",
     "ArtifactKind",
+    "BillingEvent",
     "ChatAttachment",
     "ChatBackendState",
     "ChatConversation",
@@ -78,6 +79,7 @@ __all__ = [
     "EmailVerification",
     "EnteredBy",
     "Event",
+    "GitHubRepoProof",
     "McpAccess",
     "McpMintedVia",
     "McpToken",
@@ -112,6 +114,10 @@ __all__ = [
 
 
 class TicketSourceKind(StrEnum):
+    """The kinds a ticket source held before trackers registered themselves (revision 0051). A
+    row may name any registered tracker (`adapters.registry`), so this is not the column's
+    vocabulary."""
+
     GITHUB = "github"
     JIRA = "jira"
     GITLAB = "gitlab"
@@ -291,7 +297,6 @@ class ChatProposalStatus(StrEnum):
     EXPIRED = "expired"
 
 
-TICKET_SOURCE_KINDS: Final[tuple[str, ...]] = tuple(TicketSourceKind)
 RUNTIME_KINDS: Final[tuple[str, ...]] = tuple(RuntimeKind)
 RUNTIME_TYPES: Final[tuple[str, ...]] = tuple(RuntimeType)
 TICKET_STATUSES: Final[tuple[str, ...]] = tuple(TicketStatus)
@@ -323,7 +328,11 @@ class Organization(Base):
     renamed it, as `app_setting` does."""
 
     __tablename__ = "organization"
-    __table_args__ = (UniqueConstraint("slug"),)
+    __table_args__ = (
+        UniqueConstraint("slug"),
+        UniqueConstraint("stripe_customer_id"),
+        CheckConstraint("weekly_hours >= 0", name="weekly_hours"),
+    )
 
     id: Mapped[IdPk]
     slug: Mapped[str]
@@ -332,6 +341,23 @@ class Organization(Base):
     #: until something needs one.
     settings: Mapped[JsonDict] = mapped_column(server_default=text("'{}'::jsonb"))
     updated_by: Mapped[str]
+    #: The account that created it through the API; NULL for `default`, seeded ones and any
+    #: whose creator is gone.
+    created_by_user_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("app_user.id", ondelete="SET NULL")
+    )
+    #: Whether the weekly managed-compute allowance applies. An account's first organization
+    #: gets it; rows made any other way keep the default.
+    free_compute: Mapped[bool] = mapped_column(server_default=text("true"))
+    #: The entitlement a plan reads (`orchestrator.plans`); NULL is none. A paid period
+    #: beats a trial, and `weekly_hours` NULL takes the plan's default.
+    trial_ends_at: Mapped[datetime | None]
+    paid_until: Mapped[datetime | None]
+    weekly_hours: Mapped[int | None]
+    #: Stripe's ids for it (tech-stack decision 104). Only billing's reconcile writes
+    #: `paid_until` from them, from what Stripe answers, never from a webhook's body.
+    stripe_customer_id: Mapped[str | None]
+    stripe_subscription_id: Mapped[str | None]
     created_at: Mapped[CreatedAt]
     updated_at: Mapped[UpdatedAt]
 
@@ -387,15 +413,14 @@ class TicketSource(Base):
     """What the project reacts to. Separate from `github_repo`: intake and artifacts can differ."""
 
     __tablename__ = "ticket_source"
-    __table_args__ = (
-        CheckConstraint(_one_of("kind", TICKET_SOURCE_KINDS), name="kind"),
-        UniqueConstraint("project_id"),  # one source per project (relax later)
-    )
+    __table_args__ = (UniqueConstraint("project_id"),)  # one source per project (relax later)
 
     id: Mapped[IdPk]
     project_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("project.id", ondelete="CASCADE")
     )
+    #: A registered tracker's kind. Trackers register in code, so the API checks it and no CHECK
+    #: does (revision 0051).
     kind: Mapped[str]
     external_ref: Mapped[str]
     #: Name of the `secret` row holding the webhook secret, not the secret itself.
@@ -405,6 +430,9 @@ class TicketSource(Base):
     #: did not. Overwritten in place; the dashboard shows whether the webhook works.
     webhook_verified_at: Mapped[datetime | None]
     webhook_failed_at: Mapped[datetime | None]
+    #: The same for a tracker off the code host, on its own URL (revision 0055).
+    tracker_webhook_verified_at: Mapped[datetime | None]
+    tracker_webhook_failed_at: Mapped[datetime | None]
     created_at: Mapped[CreatedAt]
     updated_at: Mapped[UpdatedAt]
 
@@ -665,7 +693,21 @@ class StepRun(Base):
         CheckConstraint(_one_of("runtime_kind", RUNTIME_KINDS), name="runtime_kind"),
         CheckConstraint(_one_of("cost_source", COST_SOURCES), name="cost_source"),
         CheckConstraint(_one_of("entered_by", ENTERED_BY), name="entered_by"),
+        CheckConstraint("sandbox_key IN ('managed', 'own')", name="sandbox_key"),
+        CheckConstraint("model_key IN ('managed', 'own')", name="model_key"),
         UniqueConstraint("ticket_id", "step_name", "attempt"),  # idempotent spawns key on this
+        # The weekly allowance sums managed runs by end time.
+        Index(
+            "step_run_managed_ended_idx",
+            "ended_at",
+            postgresql_where=text("sandbox_key = 'managed'"),
+        ),
+        # The monthly Claude credit sums runs on the deployment's key by end time.
+        Index(
+            "step_run_managed_model_ended_idx",
+            "ended_at",
+            postgresql_where=text("model_key = 'managed'"),
+        ),
     )
 
     id: Mapped[IdPk]
@@ -689,6 +731,12 @@ class StepRun(Base):
     runtime_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("runtime.id", ondelete="SET NULL")
     )
+    #: Whose E2B key ran this: `managed` is the deployment's, `own` the runtime's. NULL on runs
+    #: that used no sandbox.
+    sandbox_key: Mapped[str | None]
+    #: Whose Claude key ran this (decision 105): `managed` is the deployment's, `own` the
+    #: runtime's. NULL on runs on any other type.
+    model_key: Mapped[str | None]
     status: Mapped[str]
     failure_reason: Mapped[str | None]
     decided_by: Mapped[str | None]
@@ -800,6 +848,13 @@ class Event(Base):
             "project_id",
             "created_at",
             postgresql_where=text("type IN ('ticket_done', 'ticket_exited')"),
+        ),
+        # The allowance reads each run's interrupt, park and resume marks.
+        Index(
+            "event_session_marks_idx",
+            "step_run_id",
+            "id",
+            postgresql_where=text("type IN ('agent_interrupted', 'agent_parked', 'agent_resumed')"),
         ),
     )
 
@@ -1119,6 +1174,54 @@ class EmailVerification(Base):
     consumed_at: Mapped[datetime | None]
 
 
+class GitHubRepoProof(Base):
+    """The repositories GitHub said a person administers, read once with a token that is not kept
+    (`api.services.github_app`): what a project in mode `factorial` may be connected to. It stands
+    until `expires_at` on the database's clock, for the one dashboard session that made it."""
+
+    __tablename__ = "github_repo_proof"
+    __table_args__ = (
+        UniqueConstraint("user_id", "organization_id"),
+        Index("github_repo_proof_organization_idx", "organization_id"),
+        Index("github_repo_proof_expires_idx", "expires_at"),
+    )
+
+    id: Mapped[IdPk]
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("app_user.id", ondelete="CASCADE")
+    )
+    #: The organization the person was in: the proof serves its projects alone.
+    organization_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("organization.id", ondelete="CASCADE")
+    )
+    #: SHA-256 of the session cookie.
+    session_key: Mapped[str]
+    github_login: Mapped[str]
+    #: `[{id, full_name, installation_id}]`.
+    repositories: Mapped[list[JsonDict]] = mapped_column(JSONB)
+    #: GitHub listed more than was read.
+    truncated: Mapped[bool] = mapped_column(Boolean)
+    expires_at: Mapped[datetime]
+    created_at: Mapped[CreatedAt]
+
+
+class BillingEvent(Base):
+    """An organization's billing history, append-only like `event`, which cannot hold it:
+    `event.project_id` is NOT NULL. One row each time a reconcile changes `paid_until` or the
+    subscription; `payload` holds the old and new values and Stripe's status."""
+
+    __tablename__ = "billing_event"
+    __table_args__ = (Index("billing_event_organization_idx", "organization_id", "id"),)
+
+    id: Mapped[IdPk]
+    organization_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("organization.id", ondelete="CASCADE")
+    )
+    type: Mapped[str]
+    payload: Mapped[JsonDict] = mapped_column(JSONB)
+    created_at: Mapped[CreatedAt]
+
+
 class ChatConversation(Base):
     """One person's chat, in one organization: its turns run on that organization's assistant
     settings and its tools see that organization alone. Retention counts from `updated_at`: a
@@ -1147,6 +1250,7 @@ class ChatTurn(Base):
         CheckConstraint(_one_of("status", CHAT_TURN_STATUSES), name="status"),
         CheckConstraint(_one_of("trigger", CHAT_TURN_TRIGGERS), name="trigger"),
         CheckConstraint(_one_of("cost_source", COST_SOURCES), name="cost_source"),
+        CheckConstraint("model_key IN ('managed', 'own')", name="model_key"),
         UniqueConstraint("conversation_id", "seq"),
         Index(
             "chat_turn_one_queued",
@@ -1171,6 +1275,8 @@ class ChatTurn(Base):
     status: Mapped[str]
     trigger: Mapped[str]
     model: Mapped[str | None]
+    #: `managed` when the turn ran on the deployment's lent Claude key, else `own`.
+    model_key: Mapped[str | None]
     lease_owner: Mapped[str | None]
     lease_expires_at: Mapped[datetime | None]
     cancel_requested: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
@@ -1281,9 +1387,10 @@ class ChatBackendState(Base):
 class ChatSpend(Base):
     """One person's estimated assistant spend in one organization on one UTC day, the daily
     budget's ledger: a budget is an organization's, so spend in one never uses another's. Filled
-    by the `chat_turn_record_spend` trigger from every change of a turn's `cost_usd`, and kept
-    for ever: the turns go with their conversation, the spend does not. No `updated_at`: the
-    only change a row sees is its running total."""
+    by the `chat_turn_record_spend` trigger from every change of a turn's cost and tokens, and kept
+    for ever: the turns go with their conversation, the spend does not. The `managed_*` columns
+    are the managed-key turns' share, which the monthly Claude credit counts. No `updated_at`:
+    the only change a row sees is its running totals."""
 
     __tablename__ = "chat_spend"
 
@@ -1293,4 +1400,35 @@ class ChatSpend(Base):
     owner: Mapped[str] = mapped_column(primary_key=True)
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+    managed_cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 4), server_default=text("0"))
+    managed_input_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    managed_output_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    created_at: Mapped[CreatedAt]
+
+
+#: A host or a `*.` wildcard of one, as E2B's egress rules take them. Never `*`, an address or a
+#: CIDR: each opens a sandbox to far more than the one service an operator meant. POSIX-safe, so
+#: Postgres checks the same shape as `runtime_policy`.
+EGRESS_HOST_PATTERN: Final = (
+    r"^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?$"
+)
+
+
+class EgressHost(Base):
+    """A host this deployment knows for sandbox egress: its label, whether a new project's list
+    starts with it, and which Add-menu entry offers it. Admins edit it with SQL; no route writes
+    it. Revision 0054 seeds it. A default host has no menu group, because the menu already offers
+    a removed default by itself."""
+
+    __tablename__ = "egress_host"
+    __table_args__ = (
+        CheckConstraint(f"host ~ '{EGRESS_HOST_PATTERN}'", name="host"),
+        CheckConstraint("NOT (is_default AND menu_group IS NOT NULL)", name="default_not_in_menu"),
+    )
+
+    host: Mapped[str] = mapped_column(primary_key=True)
+    purpose: Mapped[str]
+    menu_group: Mapped[str | None]
+    is_default: Mapped[bool] = mapped_column(server_default=text("false"))
+    position: Mapped[int] = mapped_column(server_default=text("0"))
     created_at: Mapped[CreatedAt]

@@ -21,6 +21,14 @@ export function issueNumber(value: unknown): string | null {
   return raw !== null && /^\d+$/.test(raw.trim()) ? raw.trim() : null;
 }
 
+/** A ticket key, as text: a trimmed string of 1 to 64 characters with no whitespace, or a number. */
+export function ticketKey(value: unknown): string | null {
+  if (typeof value === "number") return String(value);
+  if (typeof value !== "string") return null;
+  const key = value.trim();
+  return /^\S{1,64}$/.test(key) ? key : null;
+}
+
 /** The newest row, by id rather than position, that `match` accepts. */
 export function newest(
   entries: readonly TimelineEntry[],

@@ -24,7 +24,7 @@ import type {
   Runtime,
 } from "../../api/types";
 import { DOCS } from "../../docs";
-import { plural } from "../../format";
+import { NO_VALUE, plural } from "../../format";
 import { unpermitted } from "../process/commitGate";
 import { isolationOf, RUNTIME_TYPE_LABELS } from "../runtimes/runtimes";
 import {
@@ -32,8 +32,12 @@ import {
   Checkbox,
   Code,
   CodeBlock,
+  DataTable,
+  DropdownMenu,
   ErrorMessage,
   Icon,
+  IconButton,
+  type MenuEntry,
   showFlag,
   Tag,
   TagGroup,
@@ -56,6 +60,58 @@ export function listSetting(settings: Record<string, unknown>, key: string): str
     : [];
 }
 
+/** Whether `entry` lets a run reach `host`: the server's rule (`runtime_policy.egress_covers`). */
+function covers(entry: string, host: string): boolean {
+  return host === entry || (entry.startsWith("*.") && host.endsWith(entry.slice(1)));
+}
+
+/** Why `typed` cannot join the project's list, which holds `hosts` (the row being edited left
+ *  out), or undefined when it can. */
+function hostProblem(project: ProjectDetail, hosts: string[], typed: string): string | undefined {
+  if (!HOST.test(typed)) {
+    return "Enter a host such as api.example.com or *.example.com. Addresses and ranges are refused.";
+  }
+  if (project.allowed_egress.some((entry) => covers(entry, typed))) {
+    return "Always reachable for every project.";
+  }
+  if (project.always_egress.some((row) => covers(row.host, typed))) {
+    return "A sandbox run always reaches this host.";
+  }
+  return hosts.includes(typed) ? "Already permitted." : undefined;
+}
+
+/** The server's cap (`runtime_policy.EGRESS_NOTE_MAX`). */
+const NOTE_MAX = 80;
+
+function noteProblem(note: string): string | undefined {
+  return note.trim().length > NOTE_MAX ? `Keep the note to ${NOTE_MAX} characters.` : undefined;
+}
+
+/** The note change that leaves `host` with `note`, an empty note deleting it. */
+function noteChange(host: string, note: string): PermitsChange["egress_notes"] {
+  return note ? { set: { [host]: note } } : { remove: [host] };
+}
+
+/** Every host a header secret may name: the project's own first, then the deployment's. */
+export function egressHostsOf(project: ProjectDetail): string[] {
+  return [
+    ...new Set([...listSetting(project.settings, EGRESS_ALLOWLIST), ...project.allowed_egress]),
+  ];
+}
+
+/** The Add menu's entries other than "Another host": defaults not on the list, then common hosts. */
+export function egressOffers(project: ProjectDetail) {
+  const hosts = listSetting(project.settings, EGRESS_ALLOWLIST);
+  const missingDefaults = project.default_egress.filter((host) => !hosts.includes(host));
+  const catalog = project.egress_menu
+    .map((entry) => ({
+      ...entry,
+      hosts: entry.hosts.filter((host) => !hosts.includes(host)),
+    }))
+    .filter((entry) => entry.hosts.length > 0);
+  return { missingDefaults, catalog };
+}
+
 function reversed(change: PermitsChange): PermitsChange {
   const flip = (list?: ListChange) => list && { add: list.remove, remove: list.add };
   return {
@@ -68,14 +124,20 @@ function reversed(change: PermitsChange): PermitsChange {
  *  runtime row's one-click permit, so both save the same way. */
 export function usePermitChange(projectId: number) {
   const mutation = useChangePermits(projectId);
-  const apply = (change: PermitsChange, title: string, description?: string) =>
+  // `undo` for a change that drops a note, which its reverse cannot bring back.
+  const apply = (
+    change: PermitsChange,
+    title: string,
+    description?: string,
+    undo: PermitsChange = reversed(change),
+  ) =>
     mutation.mutate(change, {
       onSuccess: () =>
         showFlag({
           appearance: "success",
           title,
           description,
-          actions: [{ text: "Undo", onClick: () => mutation.mutate(reversed(change)) }],
+          actions: [{ text: "Undo", onClick: () => mutation.mutate(undo) }],
         }),
     });
   return { apply, isPending: mutation.isPending, error: mutation.error };
@@ -139,16 +201,21 @@ export function runTimeStatus(
 function Subsection({
   title,
   note,
+  actions,
   children,
 }: {
   title: string;
   note: string;
+  actions?: React.ReactNode;
   children: React.ReactNode;
 }) {
   return (
     <section className="space-y-2 px-4 py-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-4">
-        <h3 className="text-body-sm font-semibold text-subtle">{title}</h3>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="flex flex-wrap items-center gap-3">
+          <h3 className="text-body-sm font-semibold text-subtle">{title}</h3>
+          {actions}
+        </div>
         <p className="text-body-sm text-subtlest">{note}</p>
       </div>
       {children}
@@ -162,6 +229,9 @@ export function PermitsBody({ project }: { project: ProjectDetail }) {
   const runtimes = useRuntimes({ enabled: canRuntimes });
   const permits = usePermitChange(project.id);
   const [host, setHost] = useState("");
+  const [addNote, setAddNote] = useState("");
+  const [typing, setTyping] = useState(false);
+  const [edit, setEdit] = useState<{ from: string; host: string; note: string } | null>(null);
 
   const allowed = listSetting(project.settings, RUNTIME_ALLOWLIST);
   const hosts = listSetting(project.settings, EGRESS_ALLOWLIST);
@@ -175,15 +245,26 @@ export function PermitsBody({ project }: { project: ProjectDetail }) {
     : [];
   const mcp = project.settings[MCP_ALLOWLIST];
 
+  const notes = project.egress_notes ?? {};
   const typed = host.trim().toLowerCase();
-  const hostError =
-    typed === ""
+  const hostError = typed === "" ? undefined : hostProblem(project, hosts, typed);
+  const addNoteError = noteProblem(addNote);
+
+  const editTo = edit ? edit.host.trim().toLowerCase() : "";
+  const [editTried, setEditTried] = useState(false);
+  const editHostError =
+    !edit || editTo === edit.from
       ? undefined
-      : !HOST.test(typed)
-        ? "Enter a host such as registry.npmjs.org or *.example.com. Addresses and ranges are refused."
-        : hosts.includes(typed)
-          ? "Already permitted."
-          : undefined;
+      : editTo === ""
+        ? editTried
+          ? "Enter a host."
+          : undefined
+        : hostProblem(
+            project,
+            hosts.filter((name) => name !== edit.from),
+            editTo,
+          );
+  const editNoteError = edit ? noteProblem(edit.note) : undefined;
 
   const setRuntime = (slug: string, on: boolean) =>
     permits.apply(
@@ -191,14 +272,108 @@ export function PermitsBody({ project }: { project: ProjectDetail }) {
       on ? `Permitted ${slug}` : `No longer permitting ${slug}`,
     );
 
+  const addHosts = (names: string[], title: string) =>
+    permits.apply({ egress_allowlist: { add: names } }, title);
+
   const addHost = () => {
-    if (typed === "" || hostError) return;
-    permits.apply({ egress_allowlist: { add: [typed] } }, `Added ${typed}`);
+    if (typed === "" || hostError || addNoteError) return;
+    const note = addNote.trim();
+    permits.apply(
+      {
+        egress_allowlist: { add: [typed] },
+        ...(note && { egress_notes: noteChange(typed, note) }),
+      },
+      `Added ${typed}`,
+    );
     setHost("");
+    setAddNote("");
+    setTyping(false);
   };
 
+  const closeEdit = () => {
+    setEdit(null);
+    setEditTried(false);
+  };
+
+  const saveEdit = () => {
+    if (!edit) return;
+    const { from } = edit;
+    const note = edit.note.trim();
+    const was = notes[from] ?? "";
+    if (editTo === from && note === was) {
+      closeEdit();
+      return;
+    }
+    if (editTo === "") setEditTried(true);
+    if (editTo === "" || editHostError || editNoteError) return;
+    if (editTo === from) {
+      permits.apply(
+        { egress_notes: noteChange(from, note) },
+        `Changed the note on ${from}`,
+        undefined,
+        { egress_notes: noteChange(from, was) },
+      );
+    } else {
+      permits.apply(
+        {
+          egress_allowlist: { add: [editTo], remove: [from] },
+          ...(note && { egress_notes: noteChange(editTo, note) }),
+        },
+        `Changed ${from} to ${editTo}`,
+        undefined,
+        {
+          egress_allowlist: { add: [from], remove: [editTo] },
+          ...(was && { egress_notes: noteChange(from, was) }),
+        },
+      );
+    }
+    closeEdit();
+  };
+
+  const editKeys = (event: React.KeyboardEvent) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      saveEdit();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeEdit();
+    }
+  };
+
+  const egress = egressOffers(project);
+  const addMenu: MenuEntry[] = [
+    ...(egress.missingDefaults.length > 0
+      ? [
+          {
+            group: "Defaults not on this list",
+            items: egress.missingDefaults.map((name) => ({
+              label: name,
+              description: project.egress_purposes[name],
+              onClick: () => addHosts([name], `Added ${name}`),
+            })),
+          },
+        ]
+      : []),
+    ...(egress.catalog.length > 0
+      ? [
+          {
+            group: "Common hosts",
+            items: egress.catalog.map((entry) => ({
+              label: entry.label,
+              description: entry.hosts.join(", "),
+              onClick: () => addHosts(entry.hosts, `Added ${entry.hosts.join(", ")}`),
+            })),
+          },
+        ]
+      : []),
+    { label: "Another host", onClick: () => setTyping(true) },
+  ];
+
   const removeHost = (name: string) =>
-    permits.apply({ egress_allowlist: { remove: [name] } }, `Removed ${name}`);
+    permits.apply({ egress_allowlist: { remove: [name] } }, `Removed ${name}`, undefined, {
+      egress_allowlist: { add: [name] },
+      ...(notes[name] && { egress_notes: noteChange(name, notes[name]) }),
+    });
 
   return (
     <div className="divide-y divide-default">
@@ -278,23 +453,137 @@ export function PermitsBody({ project }: { project: ProjectDetail }) {
         )}
       </Subsection>
 
-      <Subsection title="Egress hosts" note="Always reachable: GitHub, the model API, MCP servers">
-        {hosts.length === 0 ? (
+      <Subsection
+        title="Egress hosts"
+        note="What a cloud sandbox run may reach"
+        actions={
+          canManage && (
+            <div className="flex flex-wrap items-center gap-2">
+              <DropdownMenu
+                placement="bottom-start"
+                trigger={{ label: "Add host", icon: "plus" }}
+                items={addMenu}
+              />
+              {egress.missingDefaults.length > 0 && (
+                <Button
+                  appearance="default"
+                  isDisabled={permits.isPending}
+                  onClick={() =>
+                    addHosts(
+                      egress.missingDefaults,
+                      `Restored ${plural(egress.missingDefaults.length, "default host")}`,
+                    )
+                  }
+                >
+                  Add defaults ({egress.missingDefaults.length})
+                </Button>
+              )}
+            </div>
+          )
+        }
+      >
+        {hosts.length === 0 &&
+        project.always_egress.length === 0 &&
+        project.allowed_egress.length === 0 ? (
           <p className="text-body-sm text-subtle">None added.</p>
         ) : (
-          <TagGroup label="Permitted egress hosts">
-            {hosts.map((name) => (
-              <Tag
-                key={name}
-                onRemove={canManage ? () => removeHost(name) : undefined}
-                removeLabel={`Remove ${name}`}
-              >
-                {name}
-              </Tag>
-            ))}
-          </TagGroup>
+          <DataTable
+            label="Permitted egress hosts"
+            head={[
+              { key: "host", content: "Host" },
+              { key: "purpose", content: "For" },
+              { key: "source", content: "Source" },
+              ...(canManage
+                ? [{ key: "remove" as const, content: "", align: "end" as const }]
+                : []),
+            ]}
+            rows={[
+              ...project.always_egress.map((row) => ({
+                host: row.host,
+                purpose: row.purpose as string | undefined,
+                source: row.when_used ? "When used" : "Always",
+              })),
+              ...project.allowed_egress.map((name) => ({
+                host: name,
+                purpose: undefined,
+                source: "Deployment",
+              })),
+              ...hosts.map((name) => ({
+                host: name,
+                purpose: notes[name],
+                source: project.default_egress.includes(name) ? "Default" : "Added",
+              })),
+            ]}
+            rowKey={(row) => `${row.source}:${row.host}`}
+            cells={({ host: name, purpose, source }) => {
+              const editable = canManage && (source === "Default" || source === "Added");
+              if (editable && edit?.from === name) {
+                return {
+                  host: (
+                    <TextField
+                      label="Host"
+                      labelHidden
+                      autoFocus
+                      spacing="compact"
+                      isMonospaced
+                      value={edit.host}
+                      onChange={(event) => setEdit({ ...edit, host: event.target.value })}
+                      onKeyDown={editKeys}
+                      errorMessage={editHostError}
+                    />
+                  ),
+                  purpose: (
+                    <TextField
+                      label="For"
+                      labelHidden
+                      spacing="compact"
+                      maxLength={NOTE_MAX}
+                      value={edit.note}
+                      placeholder={project.egress_purposes[editTo] ?? ""}
+                      onChange={(event) => setEdit({ ...edit, note: event.target.value })}
+                      onKeyDown={editKeys}
+                      errorMessage={editNoteError}
+                    />
+                  ),
+                  source,
+                  remove: (
+                    <span className="inline-flex gap-1">
+                      <Button spacing="compact" isDisabled={permits.isPending} onClick={saveEdit}>
+                        Save
+                      </Button>
+                      <Button appearance="ghost" spacing="compact" onClick={() => closeEdit()}>
+                        Cancel
+                      </Button>
+                    </span>
+                  ),
+                };
+              }
+              return {
+                host: <span className="font-mono">{name}</span>,
+                purpose: purpose ?? project.egress_purposes[name] ?? NO_VALUE,
+                source,
+                remove: editable && (
+                  <span className="inline-flex gap-1">
+                    <IconButton
+                      icon="edit"
+                      label={`Edit ${name}`}
+                      spacing="compact"
+                      onClick={() => setEdit({ from: name, host: name, note: notes[name] ?? "" })}
+                    />
+                    <IconButton
+                      icon="trash"
+                      label={`Remove ${name}`}
+                      spacing="compact"
+                      onClick={() => removeHost(name)}
+                    />
+                  </span>
+                ),
+              };
+            }}
+            emptyView={null}
+          />
         )}
-        {canManage && (
+        {canManage && typing && (
           <form
             className="flex items-start gap-2"
             onSubmit={(event) => {
@@ -306,14 +595,41 @@ export function PermitsBody({ project }: { project: ProjectDetail }) {
               <TextField
                 label="Add a host"
                 labelHidden
+                autoFocus
                 value={host}
                 onChange={(event) => setHost(event.target.value)}
-                placeholder="Add a host, such as registry.npmjs.org"
+                placeholder="Add a host, such as api.example.com"
                 errorMessage={hostError}
               />
             </div>
-            <Button type="submit" isDisabled={typed === "" || !!hostError || permits.isPending}>
+            <div className="min-w-0 max-w-xs flex-1">
+              <TextField
+                label="Note for the new host"
+                labelHidden
+                maxLength={NOTE_MAX}
+                value={addNote}
+                onChange={(event) => setAddNote(event.target.value)}
+                placeholder={`For (optional)${
+                  project.egress_purposes[typed] ? `: ${project.egress_purposes[typed]}` : ""
+                }`}
+                errorMessage={addNoteError}
+              />
+            </div>
+            <Button
+              type="submit"
+              isDisabled={typed === "" || !!hostError || !!addNoteError || permits.isPending}
+            >
               Add
+            </Button>
+            <Button
+              appearance="ghost"
+              onClick={() => {
+                setTyping(false);
+                setHost("");
+                setAddNote("");
+              }}
+            >
+              Cancel
             </Button>
           </form>
         )}

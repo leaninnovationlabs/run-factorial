@@ -54,7 +54,7 @@ from pydantic import SecretStr
 from runtime.adapters._cli import escaped, tmux
 from runtime.adapters._cli import host_session as session
 from runtime.adapters._cli.environment import ENV_CONFIG_SHA, ENV_GH_TOKEN
-from runtime.adapters._cli.launch import ENV_FILE, ENV_SIGNALS
+from runtime.adapters._cli.launch import BIN_DIRNAME, ENV_FILE, ENV_SIGNALS
 from runtime.adapters._cli.mirror import TRANSLATOR_CHANGED
 from runtime.adapters._cli.paths import delete_credentials
 from runtime.adapters._cli.probes import ENV_BOT_LOGIN
@@ -66,6 +66,7 @@ from runtime.adapters._cli.session_state import (
     read_state,
     write_state,
 )
+from runtime.adapters._cli.ticket import TICKET_SCRIPT
 from runtime.adapters._cli.tmux import TmuxServer
 from runtime.adapters.claude_cli import session as claude_session
 from runtime.adapters.claude_cli.adapter import ClaudeCliAdapter
@@ -610,6 +611,33 @@ async def test_an_interactive_spawn_launches_the_tui_in_its_own_tmux_server_unde
         }
         assert files_holding(root, DOCS_TOKEN) == {f"runs/{run_id}/config/{MCP_CONFIG_FILE}"}
         assert files_holding(root, TOKEN) == set()
+    finally:
+        await ended(adapter, root, run_id)
+
+
+@needs_tmux
+async def test_a_host_session_finds_factorial_ticket_first_on_its_path(
+    root: Path, claude: Path, origin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = tmp_path / "dump.json"
+    monkeypatch.setenv("FAKE_TUI_DUMP", str(dump))
+    adapter = session_adapter(root, claude, origin)
+    secrets = {
+        ENV_API_KEY: SecretStr(API_KEY),
+        ENV_GH_TOKEN: SecretStr(TOKEN),
+        "FACTORIAL_TICKET_PATH": SecretStr("gateway"),
+        "FACTORIAL_TICKET_KEY": SecretStr("REF-12"),
+    }
+
+    run_id = (await adapter.spawn(session_spec(secrets=secrets))).run_id
+    try:
+        await reaches(adapter, run_id, RunStatus.IDLE)
+        env = json.loads(dump.read_text())["env"]
+        assert env["PATH"].split(":")[0] == str(root / BIN_DIRNAME)
+        assert (env["FACTORIAL_TICKET_PATH"], env["FACTORIAL_TICKET_KEY"]) == ("gateway", "REF-12")
+        script = root / BIN_DIRNAME / TICKET_SCRIPT
+        assert script.stat().st_mode & 0o777 == 0o700
+        assert script.read_text().partition("\n")[0] == f"#!{sys.executable} -I"
     finally:
         await ended(adapter, root, run_id)
 
@@ -2217,12 +2245,19 @@ async def test_a_sessions_prompt_and_skills_land_outside_the_worktree(
 ) -> None:
     """A SKILL.md inside the checkout is something the agent can commit into the target repo."""
     adapter = session_adapter(root, claude, origin)
-    skill = AgentSkill(name="spec-format", content="# Spec format\n", scope=SkillScope.SHARED)
+    skill = AgentSkill(
+        name="spec-format",
+        content="# Spec format\n",
+        scope=SkillScope.SHARED,
+        references={"deep/table.md": b"| a |\n"},
+    )
     run_id = (await adapter.spawn(session_spec(skills=(skill,)))).run_id
     try:
         here = run_dir(root, run_id)
         assert (here / "system-prompt.md").read_text() == "You plan."
         assert (here / "config" / "skills" / "spec-format" / "SKILL.md").exists()
+        folder = here / "config" / "skills" / "spec-format"
+        assert (folder / "references" / "deep" / "table.md").read_text() == "| a |\n"
         assert not list((here / "worktree").rglob("SKILL.md"))
     finally:
         await ended(adapter, root, run_id)

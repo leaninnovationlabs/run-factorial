@@ -1,23 +1,29 @@
 import type { TimelineEntry } from "../../api/types";
+import { type ForgeHost, inForgeTerms } from "../../forge";
 import { formatElapsed, shortSha } from "../../format";
 import type { ConditionTone } from "../../status";
-import { dueFrom, issueNumber, newest, str } from "./details";
+import { ticketLabel } from "../../ticketKey";
+import { dueFrom, issueNumber, newest, str, ticketKey } from "./details";
 import type { EventLink } from "./links";
 import {
   COMPLETION_REFUSALS,
   CONFLICT_FIX_REFUSALS,
   changesRefused,
+  computeRefused,
+  computeWait,
+  creditWords,
   EXIT_CAUSES,
   FRESH_SESSION_REASONS,
   HUMANISED,
+  NO_PLAN,
   OUTPUT_LABELS,
   PAGE_LABELS,
   POSITIONAL,
   previewStop,
   REDO_REFUSALS,
   REFUSAL_REASONS,
-  RESUME_REFUSALS,
   RETRY_REFUSALS,
+  resumeRefused,
   SURFACES,
   snippet,
   steering,
@@ -73,6 +79,8 @@ function ignoredWhy(d: Record<string, unknown>): string | null {
       return "a bot not named in approvers";
     case "not_named":
       return "not named in approvers";
+    case "merge_gate":
+      return "this gate waits for the merge";
     case "below_permission": {
       const held = str(d.permission);
       return `${held && held !== "none" ? held : "no"} access, needs ${str(d.required) ?? "more"}`;
@@ -130,9 +138,14 @@ export function isRoutine(facts: Pick<EventFacts, "significant" | "tone">): bool
  * true of the ticket may tell the reader to go and do something: the same `gate_waiting` read as
  * history is a record that someone was asked, not a second asking.
  */
-export function factsFor(entry: TimelineEntry, current = false): EventFacts {
+type Say = (text: string) => string;
+
+export function factsFor(entry: TimelineEntry, current = false, forge?: ForgeHost): EventFacts {
   const d = entry.details;
-  const label = HUMANISED[entry.type] ?? entry.type.replace(/_/g, " ");
+  // Only ever over Factorial's own words, never beside a branch name or an agent's text.
+  const say: Say = (text) => inForgeTerms(text, forge);
+  const known = (text: string | undefined) => (text === undefined ? undefined : say(text));
+  const label = say(HUMANISED[entry.type] ?? entry.type.replace(/_/g, " "));
 
   switch (entry.type) {
     case "ticket_admitted":
@@ -192,10 +205,10 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
     }
 
     case "issue_created": {
-      const number = issueNumber(d.number);
+      const key = ticketKey(d.external_key) ?? ticketKey(d.number);
       return {
         label,
-        primary: number && `#${number}`,
+        primary: key && ticketLabel(key),
         long: null,
         tone: "neutral",
         significant: true,
@@ -262,23 +275,30 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       return {
         label,
         // Never the PR number: the row's own link already names it, on every gate row alike.
-        primary: current ? "Review the pull request, then approve it or request changes" : null,
+        primary: current
+          ? say("Review the pull request, then approve it or request changes")
+          : null,
         long: null,
         tone: "attention",
         significant: true,
       };
 
-    case "gate_approved":
+    case "gate_approved": {
+      const by = str(d.decided_by);
+      const basis = str(d.qualified_as);
+      const decided =
+        basis === "merged" || basis === "forced"
+          ? by && `${basis} by ${by}`
+          : by && `by ${by}${roleOf(d)}`;
       return {
         label,
-        primary:
-          [str(d.decided_by) && `by ${str(d.decided_by)}${roleOf(d)}`, d.merged ? "merged" : null]
-            .filter(Boolean)
-            .join(" · ") || null,
+        primary: [decided, d.merged_sha ? "merged" : null].filter(Boolean).join(" · ") || null,
         long: null,
-        tone: "success",
+        // A forced gate moved on without a review, so it does not read as an approval.
+        tone: basis === "forced" ? "attention" : "success",
         significant: true,
       };
+    }
 
     // The approval stood and GitHub declined the merge, in its own words. Attention, not error:
     // the gate still waits, and the merge is tried again on every poll.
@@ -313,6 +333,16 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       return {
         label,
         primary: "closed without merging; the gate holds",
+        long: null,
+        tone: "attention",
+        significant: true,
+      };
+
+    // Attention: the merge decided nothing, so the gate waits for an approval.
+    case "gate_merger_unknown":
+      return {
+        label,
+        primary: "merged, but the merger was not reported; the gate waits",
         long: null,
         tone: "attention",
         significant: true,
@@ -353,18 +383,39 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       };
     }
 
-    // A start held by the Factorial-managed key's limit: written once per entry of the step, and
-    // again when the scope, the limit or the held attempt changes.
+    // A start held by the Factorial Managed Key's limit: written once per entry of the step, and
+    // again when the scope, the limit, the reset or the held attempt changes.
     case "sandbox_limit_waiting": {
       const limit = typeof d.limit === "number" ? d.limit : null;
+      const isCompute = d.scope === "compute";
+      if (d.scope === "credit") {
+        return {
+          label: "Waiting for model credit",
+          primary: creditWords(d),
+          long: null,
+          tone: "attention",
+          significant: true,
+        };
+      }
+      if (d.scope === "billing") {
+        return {
+          label: "Waiting for a subscription",
+          primary: NO_PLAN,
+          long: null,
+          tone: "attention",
+          significant: true,
+        };
+      }
       return {
-        label,
+        label: isCompute ? "Waiting for compute time" : label,
         primary:
           limit === 0
             ? "not available to this organization"
-            : d.scope === "pool"
-              ? "the shared pool is full"
-              : `limit of ${limit ?? "?"} for this organization`,
+            : isCompute
+              ? computeWait(d)
+              : d.scope === "pool"
+                ? "the shared pool is full"
+                : `limit of ${limit ?? "?"} for this organization`,
         long: null,
         tone: "attention",
         significant: true,
@@ -468,7 +519,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
         return {
           label,
           primary: current
-            ? "To resume, press Resume or remove the factorial:waiting label from the issue"
+            ? "To resume, press Open session or remove the factorial:waiting label from the issue"
             : null,
           long: null,
           tone: "attention",
@@ -479,7 +530,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
         return {
           label,
           primary: current
-            ? "Ended from its terminal. To resume, press Resume or remove the factorial:interrupted label from the issue"
+            ? "Ended from its terminal. To resume, press Open session or remove the factorial:interrupted label from the issue"
             : "Ended from its terminal",
           long: null,
           tone: current ? "attention" : "neutral",
@@ -495,7 +546,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
             : "Paused at the session time limit";
         return {
           label,
-          primary: current ? `${ran}. Press Resume to continue` : ran,
+          primary: current ? `${ran}. Press Open session to continue` : ran,
           long: null,
           tone: current ? "attention" : "neutral",
           significant: true,
@@ -505,7 +556,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
         ? {
             label,
             primary:
-              "To resume, press Resume or remove the factorial:interrupted label from the issue",
+              "To resume, press Open session or remove the factorial:interrupted label from the issue",
             long: null,
             tone: "attention",
             significant: true,
@@ -545,7 +596,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       const reason = str(d.reason);
       return {
         label,
-        primary: reason && (RESUME_REFUSALS[reason] ?? reason),
+        primary: reason && resumeRefused(reason, d),
         long: null,
         tone: "attention",
         significant: true,
@@ -709,7 +760,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
             .filter(Boolean)
             .join(" ")
         : null;
-      const removed = restartRemoved(d);
+      const removed = restartRemoved(d, say);
       return {
         label,
         primary:
@@ -750,7 +801,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
     case "step_redone": {
       const target = str(d.target_step);
       const by = str(d.requested_by);
-      const removed = redoRemoved(d);
+      const removed = redoRemoved(d, say);
       return {
         label,
         primary: [target && `from ${target}`, by && `by ${by}`].filter(Boolean).join(" ") || null,
@@ -765,7 +816,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       const detail = str(d.detail);
       return {
         label,
-        primary: REDO_REFUSALS[reason] ?? (reason || null),
+        primary: known(REDO_REFUSALS[reason]) ?? (reason || null),
         long: detail ? { title: "Why the redo was refused", body: detail } : null,
         tone: "attention",
         significant: true,
@@ -833,11 +884,12 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
 
     // Not significant, like the page: the Files button is the way to them. Without this case
     // the default would print the files array.
-    case "run_outputs_observed": {
+    case "run_outputs_observed":
+    case "run_outputs_progress": {
       const status = str(d.status);
       const files = Array.isArray(d.files) ? d.files.length : 0;
       return {
-        label: OUTPUT_LABELS[status ?? ""] ?? label,
+        label: status === "observed" ? label : (OUTPUT_LABELS[status ?? ""] ?? label),
         primary:
           status === "observed"
             ? `${files} ${files === 1 ? "file" : "files"}`
@@ -962,7 +1014,14 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       const reason = str(d.reason) ?? "";
       const needs = strings(d.needs);
       const unmet = needs.length ? needs : strings(d.unmet);
-      const why = RETRY_REFUSALS[reason] ?? (reason || null);
+      const why =
+        reason === "sandbox_limit" && d.scope === "compute"
+          ? computeRefused(d)
+          : reason === "sandbox_limit" && d.scope === "credit"
+            ? creditWords(d)
+            : reason === "sandbox_limit" && d.scope === "billing"
+              ? NO_PLAN
+              : (known(RETRY_REFUSALS[reason]) ?? (reason || null));
       const detail = str(d.detail);
       return {
         label,
@@ -992,7 +1051,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       const reason = str(d.reason);
       return {
         label,
-        primary: reason && changesRefused(reason, str(d.step), str(d.reviewed_step)),
+        primary: reason && changesRefused(reason, str(d.step), str(d.reviewed_step), forge),
         long: null,
         tone: "attention",
         significant: true,
@@ -1005,11 +1064,11 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       return {
         label:
           state === "conflicting"
-            ? `Pull request conflicts with ${base}`
+            ? `${say("Pull request conflicts with")} ${base}`
             : state === "behind"
-              ? `Pull request is behind ${base}`
+              ? `${say("Pull request is behind")} ${base}`
               : state === "clean"
-                ? "Pull request can merge again"
+                ? say("Pull request can merge again")
                 : label,
         primary: null,
         long: null,
@@ -1033,7 +1092,7 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       const reason = str(d.reason);
       return {
         label,
-        primary: reason && (CONFLICT_FIX_REFUSALS[reason] ?? reason),
+        primary: reason && (known(CONFLICT_FIX_REFUSALS[reason]) ?? reason),
         long: null,
         tone: "attention",
         significant: true,
@@ -1116,8 +1175,8 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
 
     case "webhook_received":
       return {
-        label,
-        primary: webhookSummary(d),
+        label: str(d.gitlab_event) ? "GitLab update" : (trackerUpdate(d) ?? label),
+        primary: webhookSummary(d) ?? gitlabSummary(d),
         long: null,
         tone: "neutral",
         significant: false,
@@ -1138,6 +1197,17 @@ export function factsFor(entry: TimelineEntry, current = false): EventFacts {
       };
     }
   }
+}
+
+/** A delivery to a tracker's own webhook records the tracker's kind (`api/routes/webhooks.py`);
+ *  GitHub's and GitLab's deliveries do not, and a kind this build has no name for says so
+ *  neutrally. */
+function trackerUpdate(d: Record<string, unknown>): string | null {
+  const kind = str(d.tracker);
+  if (!kind) return null;
+  return /^[A-Za-z][\w-]{0,31}$/.test(kind)
+    ? `${kind.charAt(0).toUpperCase()}${kind.slice(1)} update`
+    : "Tracker update";
 }
 
 const WEBHOOK_SUBJECTS: Record<string, string> = {
@@ -1179,14 +1249,64 @@ function webhookSummary(d: Record<string, unknown>): string | null {
     .join(" · ");
 }
 
+/** GitLab's `X-Gitlab-Event` where dropping its " Hook" does not already say it. */
+const GITLAB_SUBJECTS: Record<string, string> = {
+  "Note Hook": "Comment",
+  "Merge Request Hook": "Merge request",
+};
+
+/** GitLab names an action in the imperative, and one person's approval apart from the merge
+ *  request becoming approved. */
+const GITLAB_ACTIONS: Record<string, string> = {
+  open: "opened",
+  close: "closed",
+  reopen: "reopened",
+  update: "updated",
+  merge: "merged",
+  create: "created",
+  approval: "approval added",
+  unapproval: "approval removed",
+};
+
+/** `webhookSummary` for a GitLab delivery (`api/routes/webhooks.py::_gitlab_facts`): "Merge
+ *  request merged · !5 · by jane". A pipeline has no action, so its status stands as one. */
+function gitlabSummary(d: Record<string, unknown>): string | null {
+  const event = str(d.gitlab_event);
+  if (!event) return null;
+  const words = (value: unknown) => str(value)?.replaceAll("_", " ");
+  const raw = str(d.action);
+  const action = raw ? (GITLAB_ACTIONS[raw] ?? words(raw)) : words(d.conclusion);
+  const onRequest = d.on_pull_request === true;
+  const number = typeof d.number === "number" ? d.number : null;
+  const on =
+    event === "Note Hook" && number !== null ? ` on ${onRequest ? "merge request" : "issue"}` : "";
+  const head =
+    [GITLAB_SUBJECTS[event] ?? event.replace(/ Hook$/, ""), action].filter(Boolean).join(" ") + on;
+  const added = listOf(d.labels_added, str);
+  const removed = listOf(d.labels_removed, str);
+  const labels = [added && `labeled ${added}`, removed && `unlabeled ${removed}`].filter(
+    (part): part is string => Boolean(part),
+  );
+  const sender = str(d.sender);
+  return [
+    [head, ...labels].join(", "),
+    number !== null
+      ? `${onRequest || event === "Merge Request Hook" ? "!" : "#"}${number}`
+      : str(d.branch),
+    sender && `by ${sender}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 /** The cancelled, closed-pull-request and deleted-branch lines a restart and a redo share. */
-function removedLines(d: Record<string, unknown>) {
+function removedLines(d: Record<string, unknown>, say: Say) {
   const cancelled = runAt(d.cancelled);
   const closed = listOf(d.closed_prs, prNumber);
   const deleted = listOf(d.deleted_branches, str);
   return {
     cancelled: cancelled && `Canceled ${cancelled}`,
-    closed: closed && `Closed pull requests ${closed}`,
+    closed: closed && `${say("Closed pull requests")} ${closed}`,
     deleted: deleted && `Deleted branches ${deleted}`,
   };
 }
@@ -1197,8 +1317,8 @@ function prNumber(value: unknown): string | null {
 }
 
 /** What a restart took down (`ticket_restarted`), a line each, or null when it took nothing. */
-function restartRemoved(d: Record<string, unknown>): string | null {
-  const { cancelled, closed, deleted } = removedLines(d);
+function restartRemoved(d: Record<string, unknown>, say: Say): string | null {
+  const { cancelled, closed, deleted } = removedLines(d, say);
   const abandoned = runAt(d.abandoned);
   return (
     [cancelled, abandoned && `Closed the paused session of ${abandoned}`, closed, deleted]
@@ -1208,8 +1328,8 @@ function restartRemoved(d: Record<string, unknown>): string | null {
 }
 
 /** What a redo did (`step_redone`), a line each, or null when it did nothing beyond the move. */
-function redoRemoved(d: Record<string, unknown>): string | null {
-  const { cancelled, closed, deleted } = removedLines(d);
+function redoRemoved(d: Record<string, unknown>, say: Say): string | null {
+  const { cancelled, closed, deleted } = removedLines(d, say);
   const parked = runAt(d.ended_parked);
   const kept = listOf(d.kept_branches, str);
   const merged = listOf(d.merged_prs_left, prNumber);
@@ -1221,7 +1341,7 @@ function redoRemoved(d: Record<string, unknown>): string | null {
       deleted,
       kept && `Kept branches ${kept}, which an earlier step uses`,
       merged &&
-        `Left pull requests ${merged} merged, because a merge can't be undone and a later check can still see it`,
+        `${say("Left pull requests")} ${merged} merged, because a merge can't be undone and a later check can still see it`,
     ]
       .filter(Boolean)
       .join("\n") || null

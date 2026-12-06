@@ -1,4 +1,4 @@
-"""Read tools over delivery: velocity and cost per project, and the closed config vocabulary."""
+"""Read tools: delivery velocity and cost per project, and the closed config vocabulary."""
 
 from __future__ import annotations
 
@@ -140,14 +140,17 @@ async def factorial_metrics_get(
 
 @tool(READ_SCOPE, title="Config vocabulary", output=VocabularyOut, open_world=False)
 async def factorial_vocabulary_get() -> ToolResult:
-    """The closed library process config may reference: predicates with their argument counts,
-    actions, placeholders, input sources and the all/any/not compositions. Config can only name
-    these; a new one is a code change."""
+    """The closed library config may reference: predicates with their argument names, actions,
+    placeholders (`roles.<name>` included), input sources, the all/any/not compositions, step
+    kinds, issue labels and the ones released by removing them, and the JSON schema of process,
+    agent and MCP server files. Config can only name these; a new one is a code change."""
     out = config_vocabulary()
     return respond(
         out,
         f"{len(out.predicates)} predicates, {len(out.actions)} actions, "
-        f"{len(out.placeholders)} placeholders.",
+        f"{len(out.placeholders)} placeholders, {len(out.input_sources)} input sources, "
+        f"{len(out.step_kinds)} step kinds, {len(out.labels)} labels, "
+        f"{len(out.schemas)} file schemas.",
     )
 
 

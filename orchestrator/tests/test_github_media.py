@@ -195,7 +195,7 @@ def test_a_signed_url_prints_without_its_signature() -> None:
 
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"a-real-enough-png"
-ISSUE = ItemRef("issue", 145)
+ISSUE = ItemRef("issue", "145")
 SIGNED_RAW = SIGNED.replace("&amp;", "&")
 (REF,) = media_refs(f'<img src="{ASSET}">')
 

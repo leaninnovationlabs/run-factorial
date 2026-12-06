@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { TimelineEntry } from "../../api/types";
+import type { TimelineEntry, TrackerDisplay } from "../../api/types";
 import { type ForgeHost, forgeName } from "../../forge";
 import { formatAbsolute, formatElapsed, formatRelative } from "../../format";
 import {
@@ -27,6 +27,7 @@ export function EventRow({
   entry,
   repo,
   forge,
+  tracker = null,
   held,
   current = false,
   cancelled,
@@ -34,7 +35,8 @@ export function EventRow({
 }: {
   entry: TimelineEntry;
   repo: string | null | undefined;
-  forge?: ForgeHost;
+  forge: ForgeHost;
+  tracker?: TrackerDisplay | null;
   /** Non-null only on the block the ticket is stopped at, for the link's pulse. */
   held: Held | null;
   /** This row is still true of the ticket, so it may tell the reader what to do (`factsFor`). */
@@ -43,11 +45,11 @@ export function EventRow({
   cancelled?: string;
   onOpenText: (content: LongContent) => void;
 }) {
-  const booked = factsFor(entry, current);
+  const booked = factsFor(entry, current, forge);
   const facts: EventFacts = cancelled
     ? { ...booked, primary: `Canceled: ${cancelled}`, dueAt: undefined, tone: "neutral" }
     : booked;
-  const link = linkFor(entry, repo, forge);
+  const link = linkFor(entry, repo, forge, tracker);
 
   return (
     <li className="flex items-center gap-3 px-4 py-1.5 text-body">

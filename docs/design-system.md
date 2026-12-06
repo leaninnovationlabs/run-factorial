@@ -86,6 +86,10 @@ The role classes, by property:
 - **Borders and rings:** `border-default | bold | input | focused | selected | disabled |
   {status}`; `ring-*` likewise; `outline-focused`.
 - **Charts:** `bg-chart-{neutral|information|warning|danger|success|discovery}`.
+- **Diffs:** `bg-diff-added`, `bg-diff-removed`, `bg-diff-hunk`. These are GitHub's row tints,
+  not ADS tokens, so a change looks the same as on its pull request. `bg-diff-attention` is the
+  same family's amber (Primer's attention-subtle). The config editor tints the selected problem's
+  lines with `bg-diff-removed` for an error and `bg-diff-attention` for a warning.
 
 The full list is the `@theme inline` block in `ui/src/index.css`. To use a token that has no class
 yet, copy it into `tokens.css` under its ADS name (all theme blocks) and add the mapping there.
@@ -118,7 +122,9 @@ The reasons are in decision 50.
   fill, and a row of subtle buttons looked like text. Here `default` is the one everyday button,
   on a light wash of its own (`--button-fill`, lighter than ADS's neutral in light mode). `ghost` has no fill: an icon button is `ghost` unless you set another
   appearance, and you use `ghost` for an item in a row or a place, such as a pager's page. Do not
-  use it for an action with a label.
+  use it for an action with a label. `link` looks like a link in text. Use it for the second
+  way beside a main choice, for example your own key below the managed sandbox. Do not put it in
+  a row of buttons.
 - **Hover, pressed and selected come from the finesse set together.**
 - **Dark mode changes colour and nothing else.** The one exception is the nav mark's blend in
   `theme/dark.css`.
@@ -230,8 +236,10 @@ The reasons are in decision 50.
   button. Irreversible action → `ConfirmDialog` (modal). Discarding a local draft → do it at once
   and offer Undo in a flag.
 - **Reading surfaces and edit forms open in a `Drawer`**: modal, slides in from the right, dims
-  the page, never shifts the layout.
-- **The assistant's conversation is the one exception.** It has two more frames, and neither is
+  the page, never shifts the layout. An assistant proposal card is the exception: you edit the
+  proposal in place, inside the card. An egress host row is edited in place too, because the
+  edit is one host and its note.
+- **The assistant's conversation is also an exception.** It has two more frames, and neither is
   modal: a column docked at the right edge of the page, which makes the page narrower, and a
   small window that floats over the bottom right corner of the page (decision 63). Do not use
   either for a different surface.
@@ -261,8 +269,43 @@ The reasons are in decision 50.
   hold a link, and a press moves the focus into it so that a keyboard gets to the link. The
   assistant's chips use it. `HoverCard` is not an ADS name: ADS has no card
   that opens on hover. It uses the layer stack and a popup's surface.
+- **A list of things with figures can be a grid of cards.** The Projects page draws a card for
+  each project, and a project's Tickets page a card for each ticket. The head says which thing
+  it is, with its state at the right. The name is the card's heading, in `text-heading-sm`, one
+  step above a panel's title. A link out to the host is an icon beside the name, as a ticket's
+  issue link is: a project's repository is its host's mark (`RepoLink` with `size="sm"`), with
+  the repository in the tooltip. GitHub's and GitLab's marks are the one exception to the icon
+  set's strokes. The figures are under their own labels (`StatTile` with
+  `spacing="compact"`). A project's card ends with a picture of its tickets. A click on the card
+  opens the thing. The cards stand on the page, not in a panel, because the page's title names
+  them. A list page with no figures, such as Runtimes, stays a table.
+- **A page of cards also offers a list.** `LayoutToggle` is a segmented control with Cards and
+  List. It is the first control in the bar under the page's title, before the page's filter and
+  sort, so the controls that come and go with a layout never move it. The list is a panel with
+  no title. Cards is the default. The browser keeps the
+  reader's choice, and the address does not. The cards sort from a select, because they have no
+  column heads. The list sorts by its column heads, so the select goes with the cards. A phone
+  draws the list and does not show the toggle (Phone width).
 - **Action feedback** goes through `useActionFeedback` / `showFlag`. A slow action says so after
   `SLOW_AFTER_MS`.
+- **A check never moves what is being edited.** The config editor's problems are in a panel at its
+  foot, named Validation issues: a bar of one height that counts them, and a list of one height
+  that scrolls inside. Only the person opens, closes and sizes it: its top border is a
+  `PaneResizer`, as the explorer's right border is, dragged or moved with the arrow keys. The
+  counts are toggles (`Button` with `isSelected`, in a `fieldset`): one shows only that kind,
+  pressed again it shows all, and the counts stay the whole draft's. The toolbar's verdict, when it
+  has issues to show, is a `Pressable` that opens the list at its first problem.
+- **Every entry in the list is one row, of one size.** A notice (a deletion, a missing agent, a
+  failed request) is drawn as a problem is: its icon, a first line, small text, and its actions as
+  compact buttons, never a `SectionMessage` of its own, which would make one kind larger than the
+  other. A problem is a `Pressable` row. The selected one carries a bar the whole height of its
+  row in its own role's colour, as a message's edge is, and the editor tints its lines. Every row
+  keeps the bar's width, so selecting moves nothing.
+- **The explorer marks where the problems are.** A file with problems carries an `InlineMessage`
+  mark with their count (`count`, for a row too narrow for words), and each folder above it
+  carries the mark alone. A name keeps the commit's ink, so a problem never reads as a deletion.
+  What floats at the window's foot rises above the bar (`--foot-bar-clearance` in `index.css`), as
+  it does above the phone's tab bar (decision 101).
 - **Data loading** wraps a query in `QueryBoundary`, with a skeleton shaped like the content, not
   a page-wide spinner.
 
@@ -284,6 +327,9 @@ decision 50.
   layout changes, use a `max-md:` or `md:` class.
 - **Overview** shows the issue list without the board, the instruments and Board settings. A row
   is 44px high (`ROW_PX_TOUCH`), so a thumb can press it.
+- **Projects** shows a list in place of the cards, with the same figures
+  (`components/project/ProjectList.tsx`). A card with its tickets is too tall for a phone.
+  A project's **Tickets** page shows its table as stacked items in place of the cards.
 - **A table** that gives `DataTable` a `stack` shows each row as a stacked item: the title, one
   fact at its right, and the named facts under it. A select above the items replaces the sort in
   the column heads. A table without `stack` scrolls in its own region.
@@ -332,6 +378,14 @@ decision 50.
 - **Dashboard figures** (`components/dashboard/`): CSS bars and stacked bars. A mark paints
   `var(--look)`, and a look is a `--dash-*` property in `dashboard.css`, a tint of a chart token.
   No colour value leaves `tokens.css`, and no `.tsx` names one.
+- **A meter** (`components/ui/Meter.tsx`) shows how much of a limit is used, for example the
+  week's hours on the Usage page. Its appearance is default, warning or danger. The page writes
+  the same figure as text beside it. `Meter` is not an ADS name: ADS has a progress bar, which is
+  for work that will complete.
+- **The mini band** (`components/factory-board/MiniBand.tsx`) is one project's band of the
+  factory board at the size of a card. It uses the lanes, the squares and the looks of the
+  board. A square is not a control. A lane that holds tickets is one link, and its name and its
+  tooltip give the count.
 - No chart library (recharts, d3, visx) until a figure needs a continuous axis or more than one
   time scale (decision 62).
 - Every chart shows its numbers as text too: a tooltip, a legend and a table twin.

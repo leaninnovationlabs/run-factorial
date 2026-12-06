@@ -17,7 +17,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from orchestrator.config import AgentManifest, AgentStep, ConfigError, ProcessConfig, parse_agent
+from orchestrator.config import (
+    AgentManifest,
+    AgentStep,
+    ConfigError,
+    McpRefs,
+    ProcessConfig,
+    parse_agent,
+)
 from orchestrator.config.loader import AGENT_FILE, AGENTS_DIR
 from orchestrator.config.scaffold import CONFIG_DIR
 from orchestrator.config.scaffold.propose import propose
@@ -37,6 +44,10 @@ __all__ = [
 #: These lines land in a readiness `detail` and in a sync response, next to other prose. A
 #: manifest's `ValidationError` runs to thousands of characters, which would bury them.
 _MAX_REASON = 200
+_LEGACY_MCP = (
+    "`mcp:` uses the old {local, shared} form. List server names from .factorial/.mcp.json "
+    "instead, for example `mcp: [docs]`."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,12 +107,20 @@ async def agent_gaps(source: _Source, repo: str, sha: str, config: ProcessConfig
         return_exceptions=True,
     )
     _raise_cancellation(loaded)
-    # Absent, unparseable or unreadable — all the same verdict.
+    # Absent, unparseable or unreadable — all the same verdict. The old `mcp:` form still
+    # resolves, for pinned snapshots, but a head that carries it is told to move.
     return [
         AgentGap(name=name, reason=_brief(result))
-        for name, result in zip(names, loaded, strict=True)
         if isinstance(result, BaseException)
+        else AgentGap(name=name, reason=_LEGACY_MCP)
+        for name, result in zip(names, loaded, strict=True)
+        if isinstance(result, BaseException) or _legacy_mcp(result)
     ]
+
+
+def _legacy_mcp(resolved: object) -> bool:
+    manifest = getattr(resolved, "manifest", None)
+    return isinstance(manifest, AgentManifest) and isinstance(manifest.mcp, McpRefs)
 
 
 async def resolve_agents(

@@ -29,9 +29,9 @@ import {
   Panel,
   QueryBoundary,
   RadioGroup,
+  type RadioOption,
   RelativeTime,
   SectionMessage,
-  Select,
   TextField,
   useDismissible,
 } from "../ui";
@@ -43,6 +43,10 @@ const AUTH_LABELS: Record<string, string> = {
   subscription: "Subscription",
   bedrock: "AWS Bedrock (host role)",
 };
+
+const MANAGED = "managed";
+/** The cards always show, offered or not; any other backend the server names adds its own. */
+const CARD_NAMES: Record<string, string> = { claude_sdk: "Claude", codex_cli: "Codex" };
 
 /** What the credential field asks for, keyed `backend:auth_mode`. */
 const CREDENTIAL_LABELS: Record<string, string> = {
@@ -116,7 +120,6 @@ function SettingsPanels({ data, save }: { data: AssistantSettingsOut; save: Save
   const errors = fieldErrors(save.error?.message);
   const unplaced = save.error && Object.keys(errors).length === 0 ? save.error : null;
   const backend = data.backends.find((candidate) => candidate.kind === draft.backend);
-  const modes = backend?.auth_modes ?? [draft.auth_mode];
   const defaultModel = (kind: string, mode: string) =>
     data.backends.find((candidate) => candidate.kind === kind)?.default_models[mode];
 
@@ -155,6 +158,46 @@ function SettingsPanels({ data, save }: { data: AssistantSettingsOut; save: Save
     !data.offered.includes(`${draft.backend}:${draft.auth_mode}`);
   const status = data.status;
 
+  const ownModes = (kind: string) =>
+    (data.backends.find((candidate) => candidate.kind === kind)?.auth_modes ?? []).filter(
+      (mode) => mode !== MANAGED,
+    );
+  const managedOffered =
+    data.offered?.includes(`claude_sdk:${MANAGED}`) ??
+    data.backends.some((b) => b.kind === "claude_sdk" && b.auth_modes.includes(MANAGED));
+  const provider = draft.auth_mode === MANAGED ? MANAGED : draft.backend;
+  const kinds = [
+    ...new Set(["claude_sdk", "codex_cli", ...data.backends.map((candidate) => candidate.kind)]),
+  ];
+  const cards: RadioOption[] = [
+    {
+      value: MANAGED,
+      label: "Factorial Managed",
+      description: "This install's Claude key, within the organization's monthly model credit.",
+      isDisabled: !managedOffered,
+      disabledReason: managedOffered
+        ? undefined
+        : "Factorial Managed isn't set up on this install.",
+    },
+    ...kinds.map((kind) => {
+      const modes = ownModes(kind);
+      return {
+        value: kind,
+        label: CARD_NAMES[kind] ?? data.backends.find((b) => b.kind === kind)?.label ?? kind,
+        description: modes.length
+          ? `Your own sign-in: ${modes.map((mode) => AUTH_LABELS[mode] ?? mode).join(", ")}.`
+          : undefined,
+        isDisabled: modes.length === 0,
+        disabledReason: modes.length === 0 ? "Not offered on this install." : undefined,
+      };
+    }),
+  ];
+  function pick(value: string) {
+    if (value === MANAGED) return switchTo("claude_sdk", MANAGED);
+    const keepSaved = value === data.settings.backend && data.settings.auth_mode !== MANAGED;
+    switchTo(value, keepSaved ? data.settings.auth_mode : (ownModes(value)[0] ?? MANAGED));
+  }
+
   function submit(event: FormEvent) {
     event.preventDefault();
     save.mutate(toSettings(draft));
@@ -185,24 +228,28 @@ function SettingsPanels({ data, save }: { data: AssistantSettingsOut; save: Save
               title="Connection"
               description="The model provider, and the credential it signs in with."
             >
-              <Select
-                label="Backend"
-                options={data.backends.map((candidate) => ({
-                  value: candidate.kind,
-                  label: candidate.label,
-                }))}
-                value={draft.backend}
-                onChange={(event) => switchTo(event.target.value, draft.auth_mode)}
-                errorMessage={errors.backend}
-              />
               <RadioGroup
-                label="Auth"
-                name="assistant-auth"
-                isInline
-                options={modes.map((mode) => ({ value: mode, label: AUTH_LABELS[mode] ?? mode }))}
-                value={draft.auth_mode}
-                onChange={(mode) => switchTo(draft.backend, mode)}
+                appearance="tile"
+                label="Provider"
+                name="assistant-provider"
+                options={cards}
+                value={provider}
+                onChange={pick}
               />
+              {errors.backend && <ActionError error={new Error(errors.backend)} />}
+              {provider !== MANAGED && (
+                <RadioGroup
+                  label="Auth"
+                  name="assistant-auth"
+                  isInline
+                  options={ownModes(draft.backend).map((mode) => ({
+                    value: mode,
+                    label: AUTH_LABELS[mode] ?? mode,
+                  }))}
+                  value={draft.auth_mode}
+                  onChange={(mode) => switchTo(draft.backend, mode)}
+                />
+              )}
               {errors.auth_mode && <ActionError error={new Error(errors.auth_mode)} />}
               {noLongerOffered && (
                 <p className="flex flex-wrap items-center gap-2 text-body-sm text-subtle">
@@ -210,7 +257,12 @@ function SettingsPanels({ data, save }: { data: AssistantSettingsOut; save: Save
                   If you switch to another sign-in, you can&apos;t switch back to this one.
                 </p>
               )}
-              {draft.auth_mode === "bedrock" ? (
+              {provider === MANAGED ? (
+                <SectionMessage appearance="information">
+                  Each reply runs on this Factorial install&apos;s Claude key and counts against the
+                  organization&apos;s monthly model credit. Nothing to store.
+                </SectionMessage>
+              ) : draft.auth_mode === "bedrock" ? (
                 <SectionMessage appearance="information">
                   Each reply uses a short-lived Bedrock token made from this host&apos;s AWS role.
                   Export credentials before starting the assistant process, as for agent runs on a

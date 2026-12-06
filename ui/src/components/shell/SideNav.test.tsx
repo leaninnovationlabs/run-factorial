@@ -4,11 +4,17 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { holding, MEMBER_PERMISSIONS } from "../../api/organization.fixture";
 import { keys } from "../../api/queries";
-import type { Organization, ProjectListItem, TicketDetail } from "../../api/types";
+import type {
+  Organization,
+  OrganizationDetail,
+  ProjectListItem,
+  TicketDetail,
+} from "../../api/types";
 import { PROJECT_ID, project, readyRows } from "../../pages/project.fixture";
 import { byText, click, type Mounted, mount, press } from "../../testDom";
 import { ThemeProvider } from "../../theme";
 import { AssistantProvider } from "../assistant/AssistantProvider";
+import { routeFor } from "./routes";
 import { itemActive, SideNav } from "./SideNav";
 
 let view: Mounted | null = null;
@@ -59,7 +65,6 @@ const OTHER: ProjectListItem = {
   id: 2,
   name: "Anchor ledgers",
   github_repo: "northwind/anchor-ledgers",
-  runtime: null,
 };
 
 const menuItems = () => [
@@ -277,10 +282,29 @@ describe("SideNav in the organization", () => {
     expect(labels(root)).toEqual(["Overview", "Projects", "Assistant", "MCP access"]);
   });
 
-  it("draws no Settings group for a reader whose role reaches none of its pages", async () => {
-    const root = await nav("/overview", "full", undefined, undefined, (qc) =>
+  it("gives every reader its Usage and Billing pages only while the deployment bills", async () => {
+    const off = await nav("/overview", "full", undefined, undefined, (qc) =>
       holding(qc, ["org:read"]),
     );
+    expect(labels(off)).toEqual(["Overview", "Projects"]);
+    const root = await nav("/overview", "full", undefined, undefined, (qc) => {
+      holding(qc, ["org:read"]);
+      qc.setQueryData(keys.organization, (each: OrganizationDetail | undefined) =>
+        each ? { ...each, billing_access: "trial" } : each,
+      );
+    });
+    // Without the billing package there is no Usage page to link to.
+    if (routeFor("/usage") === null) {
+      expect(labels(root)).toEqual(["Overview", "Projects"]);
+      return;
+    }
+    expect(labels(root)).toEqual(["Overview", "Projects", "Usage", "Billing"]);
+    expect(byText(root, "a", "Usage")?.getAttribute("href")).toBe("/usage");
+    expect(byText(root, "button", "Settings")).toBeTruthy();
+  });
+
+  it("draws no Settings group for a reader whose role reaches none of its pages", async () => {
+    const root = await nav("/overview", "full", undefined, undefined, (qc) => holding(qc, []));
     expect(labels(root)).toEqual(["Overview", "Projects"]);
     expect(byText(root, "button", "Settings")).toBeFalsy();
   });

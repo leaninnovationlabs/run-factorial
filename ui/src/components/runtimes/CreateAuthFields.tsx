@@ -12,7 +12,7 @@ import type { RuntimeCheckOut } from "../../api/types";
 import { ErrorMessage, RadioGroup } from "../ui";
 import { KeyRow } from "./KeyRow";
 import { Outcome } from "./RuntimeCredentials";
-import { type Choice, type CodexSignIn, typeFor } from "./runtimeChoice";
+import { type Choice, type CodexSignIn, type ModelKey, typeFor } from "./runtimeChoice";
 import { credentialFormFor, credentialNameFor, SUBSCRIPTION_CREDENTIAL } from "./runtimes";
 
 export interface CredentialCheckState {
@@ -26,6 +26,7 @@ export function CreateAuthFields({
   choice,
   codexSignIn,
   onCodexSignIn,
+  modelKey,
   onEdit,
   missing,
   test,
@@ -33,6 +34,8 @@ export function CreateAuthFields({
   choice: Choice;
   codexSignIn: CodexSignIn;
   onCodexSignIn: (value: CodexSignIn) => void;
+  /** Null where the deployment lends no Claude key or the choice is not a Claude API runtime. */
+  modelKey: ModelKey | null;
   onEdit: () => void;
   /** Credential names a refused Create found empty. */
   missing: ReadonlySet<string>;
@@ -42,13 +45,14 @@ export function CreateAuthFields({
   const type = typeFor(choice.cli, choice.auth);
   const form = type === null ? null : credentialFormFor(type);
   const name = type && credentialNameFor(type);
+  const lent = modelKey === "managed";
   const pasting = type === "codex_subscription" && codexSignIn === "paste";
-  const testable = Boolean((form && name) || pasting);
+  const testable = Boolean((form && name && !lent) || pasting);
   const row = { onTest: test.onTest, isPending: test.isPending };
 
   return (
     <div className="space-y-4">
-      {form && name && (
+      {form && name && !lent && (
         <KeyRow
           key={type}
           name={name}
@@ -59,11 +63,7 @@ export function CreateAuthFields({
           test={row}
         />
       )}
-      {type === "codex_bedrock" && (
-        <p className="text-body-sm text-subtle">
-          No key to store. Each run gets a short-lived token from the host's AWS role.
-        </p>
-      )}
+      {type === "codex_bedrock" && <p className="text-body-sm text-subtle">No key to store.</p>}
       {type === "codex_subscription" && (
         <>
           <RadioGroup

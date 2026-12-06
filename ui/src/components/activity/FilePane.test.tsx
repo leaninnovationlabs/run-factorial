@@ -51,7 +51,7 @@ const pane = (
   file: OutputEntry,
   shown: StepRun = plan,
   changed: ChangedFile[] = [],
-  forge?: ForgeHost,
+  forge: ForgeHost = forgeHost(null, {}),
 ) => (
   <AuthProvider>
     <FilePane file={file} run={shown} step="plan" changed={changed} forge={forge} />

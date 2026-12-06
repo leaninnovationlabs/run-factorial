@@ -15,7 +15,7 @@ import { keys } from "../api/queries";
 import type { PendingIssue } from "../api/types";
 import { APP_PREFIX } from "../prefix";
 import { byText, choose, type Mounted, mount, settle } from "../testDom";
-import { ProjectTicketsPage } from "./ProjectTicketsPage";
+import { ProjectTicketsPage, TICKETS_LAYOUT_KEY } from "./ProjectTicketsPage";
 import { PROJECT_ID, project } from "./project.fixture";
 
 const PROJECT = project({ ticket_count: 4, open_ticket_count: 2 });
@@ -44,6 +44,8 @@ let view: Mounted | null = null;
 beforeEach(() => {
   fetchMock.mockImplementation(() => Promise.reject(new TypeError("offline")));
   vi.stubGlobal("fetch", fetchMock);
+  // The columns below are the table's: the tickets as a list, as a reader may choose them.
+  window.localStorage.setItem(TICKETS_LAYOUT_KEY, "list");
 });
 
 afterEach(async () => {
@@ -51,6 +53,7 @@ afterEach(async () => {
   view = null;
   fetchMock.mockReset();
   vi.unstubAllGlobals();
+  window.localStorage.clear();
 });
 
 async function page(pending: PendingIssue[] | null, shown = PROJECT): Promise<HTMLElement> {
@@ -120,9 +123,11 @@ describe("the Admission filter", () => {
     );
     expect(labels).toEqual([
       "All",
+      "Admitted",
       "Running",
       "Waiting at gate",
       "Stopped",
+      "Retrying",
       "Done",
       "Exited",
       "Admission",

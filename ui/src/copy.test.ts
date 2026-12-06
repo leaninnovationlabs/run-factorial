@@ -31,7 +31,6 @@ const ALLOWED: { file: string; needle: string; why: string }[] = [
   { file: "components/assistant/items/ToolGroup.tsx", needle: "{x}{x}…", why: "progress label" },
   { file: "components/tickets/refreshNote.ts", needle: "refreshing…", why: "progress label" },
   { file: "components/ui/DataTable.tsx", needle: "…", why: "pagination gap, aria-hidden" },
-  { file: "components/activity/Transcript.tsx", needle: "›", why: "log gutter mark, not prose" },
 ];
 
 function sources(dir: string): string[] {

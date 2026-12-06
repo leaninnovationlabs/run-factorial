@@ -124,7 +124,7 @@ export function ShowMeSpotlight({
     <>
       {target && note && <Callout anchor={target} text={note} />}
       {onBack && (
-        <div className="fixed right-4 bottom-[calc(1rem+var(--tab-bar-clearance,0px))] z-layer flex max-w-sm items-center gap-2 rounded-lg bg-surface-overlay p-2 shadow-overlay">
+        <div className="fixed right-4 bottom-[calc(1rem+var(--tab-bar-clearance,0px)+var(--foot-bar-clearance,0px))] z-layer flex max-w-sm items-center gap-2 rounded-lg bg-surface-overlay p-2 shadow-overlay">
           {!target && waited && note && (
             <p role="note" className="min-w-0 px-1 text-body text-default">
               {note}

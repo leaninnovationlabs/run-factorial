@@ -31,13 +31,24 @@ import type {
   Runtime,
   SelectedFile,
 } from "../../api/types";
-import { byText, choose, click, mount, pointerDown, settle, type, typeAt } from "../../testDom";
+import {
+  byText,
+  choose,
+  click,
+  mount,
+  pointerDown,
+  press,
+  settle,
+  type,
+  typeAt,
+} from "../../testDom";
 import { clearFlags, FlagGroup } from "../ui/Flag";
-import { EditorMessages } from "./EditorMessages";
+import { commitFlag, editorNotices } from "./EditorMessages";
 import { readBundleDraft, writeBundleDraft } from "./explorer/bundleDraft";
 import { readCreatedFiles } from "./explorer/createdFiles";
 import { readDeletedFiles, writeDeletedFiles } from "./explorer/deletedFiles";
 import { readRepoEdits, writeRepoEdits } from "./explorer/repoEdits";
+import { NoticeRow } from "./ProblemsPanel";
 import { ProcessEditorBody } from "./ProcessEditorBody";
 import { ProcessSection } from "./ProcessSection";
 import { writeDraft } from "./processDraft";
@@ -709,10 +720,13 @@ function stubEditorApi({
   preview,
   commit,
   check,
+  validate,
   parsed = CONFIG,
 }: {
   /** What the server reads the text as, when a test needs a name other than the fixture's. */
   parsed?: Record<string, unknown>;
+  /** Answers the live check of the process text, given the text; valid by default. */
+  validate?: (content: string) => Response | Promise<Response>;
   preview?: () => Promise<Response>;
   commit?: () => Response | Promise<Response>;
   /** Answers config-checks, given the draft it was sent. */
@@ -723,7 +737,9 @@ function stubEditorApi({
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       if (url.endsWith("/process-versions/validate"))
-        return jsonResponse({ valid: true, errors: [], warnings: [], content: parsed });
+        return validate
+          ? await validate(JSON.parse(String(init?.body)).content)
+          : jsonResponse({ valid: true, errors: [], warnings: [], content: parsed });
       if (url.endsWith("/config-preview") && preview) return preview();
       if (url.endsWith("/config-checks") && check) return check(JSON.parse(String(init?.body)));
       if (url.endsWith("/config-commits") && commit) {
@@ -761,6 +777,24 @@ async function openTemplateItem(): Promise<Element | undefined> {
   return [...document.querySelectorAll('[role="menuitem"]')].find((element) =>
     element.textContent?.startsWith("Simple lane"),
   );
+}
+
+/** The problems panel's row whose message holds `text`. */
+function problemRow(text: string): HTMLElement | null {
+  const rows = document.querySelectorAll<HTMLElement>(
+    'section[aria-label="Validation issues"] li > button',
+  );
+  return [...rows].find((row) => row.textContent?.includes(text)) ?? null;
+}
+
+/** The text of the bar at the editor's foot: the counts, and whether a check is running. */
+function problemsBar(): string {
+  return document.querySelector("[data-foot-bar]")?.textContent ?? "";
+}
+
+/** The lines the process editor tints, as "from-to", or null with none. */
+function markedLines(): string | null {
+  return document.querySelector("[data-marked-lines]")?.getAttribute("data-marked-lines") ?? null;
 }
 
 /** The open-file tab whose file name starts with `name`. */
@@ -1216,12 +1250,15 @@ describe("ProcessEditorBody, editing files the repo already has", () => {
 
   async function mountWith(options: Partial<Parameters<typeof sectionTree>[0]>) {
     const view = await mount(
-      sectionTree({
-        stale: [],
-        repoFiles: [inRepo()],
-        fileBodies: { [PROMPT]: "my prompt\n" },
-        ...options,
-      }),
+      <>
+        {sectionTree({
+          stale: [],
+          repoFiles: [inRepo()],
+          fileBodies: { [PROMPT]: "my prompt\n" },
+          ...options,
+        })}
+        <FlagGroup />
+      </>,
     );
     await settle(700);
     await settle();
@@ -1477,7 +1514,7 @@ describe("ProcessEditorBody, editing files the repo already has", () => {
     await view.unmount();
   });
 
-  it("names each problem's file with a button that opens it", async () => {
+  it("lists Validate's problems in the panel, and a press on one opens its file", async () => {
     stubEditorApi({
       check: () =>
         jsonResponse({
@@ -1496,25 +1533,37 @@ describe("ProcessEditorBody, editing files the repo already has", () => {
     });
     await click(byText(document.body, "button", "Validate"));
     await settle();
-    expect(document.body.textContent).toContain("The config has 2 problems");
-    expect(document.body.textContent).toContain("The file is empty or holds only comments.");
-    expect(document.body.textContent).toContain("Sync config first.");
-    await click(byText(document.body, "button", OTHER));
+    expect(problemsBar()).toContain("2 errors");
+    expect(problemRow("The factorial branch moved.")?.textContent).toContain("Sync config first.");
+    await click(problemRow("The file is empty or holds only comments."));
     expect(fileTab("other-notes.md")?.getAttribute("aria-selected")).toBe("true");
     await view.unmount();
   });
 
-  it("drops the verdict when the draft changes after it", async () => {
-    stubEditorApi({ check: () => jsonResponse(VALID_CHECK) });
-    const view = await mountWith({ proposals: [] });
+  it("drops Validate's problems when the draft changes after it", async () => {
+    stubEditorApi({
+      check: () =>
+        jsonResponse({
+          ...VALID_CHECK,
+          valid: false,
+          problems: [
+            { path: OTHER, message: "The file is empty or holds only comments.", hint: null },
+          ],
+        }),
+    });
+    const view = await mountWith({
+      proposals: [],
+      repoFiles: [inRepo(), inRepo({ path: OTHER })],
+      fileBodies: { [PROMPT]: "my prompt\n", [OTHER]: "" },
+    });
     await click(byText(document.body, "button", "Validate"));
     await settle();
-    expect(document.body.textContent).toContain("The whole config is valid");
+    expect(problemRow("The file is empty or holds only comments.")).not.toBeNull();
     await expandTree();
     await click(document.querySelector('[aria-label="Delete prompt-notes.md"]'));
     // The mutation tells its observers on the next tick.
     await settle();
-    expect(document.body.textContent).not.toContain("The whole config is valid");
+    expect(problemRow("The file is empty or holds only comments.")).toBeNull();
     await view.unmount();
   });
 
@@ -1592,7 +1641,7 @@ describe("ProcessEditorBody, editing files the repo already has", () => {
     const view = await mountWith({ proposals: [] });
     await expandTree();
     await click(document.querySelector('[aria-label="Actions for plan-agent"]'));
-    expect(menuLabels()).toEqual(["MCP server", "Skill", "File", "Folder", "Delete folder"]);
+    expect(menuLabels()).toEqual(["Skill", "File", "Folder", "Delete folder"]);
     expect(
       [...document.querySelectorAll('[role="menu"] [role="group"]')].map((group) =>
         group.getAttribute("aria-label"),
@@ -1767,6 +1816,39 @@ describe("ProcessEditorBody, editing files the repo already has", () => {
       ".factorial/agents/plan-agent/instructions.md": "Instructions for `plan-agent`.\n",
       ".factorial/agents/plan-agent/system-prompt.md": "You are `plan-agent`.\n",
     });
+    await view.unmount();
+  });
+
+  it("offers the shell for an edited agent manifest, and replaces it only once confirmed", async () => {
+    stubEditorApi();
+    const view = await mountWith({
+      proposals: [],
+      fileBodies: { [PROMPT]: "my prompt\n", [MANIFEST]: "kind: Agent\nname: plan-agent\nx: 1\n" },
+    });
+    await click(await treeFile("agent.yaml"));
+    await click(byText(document.body, "button", "Fill in from the shell"));
+    await click(byText(document.body, "button", "Cancel"));
+    expect(readRepoEdits(PROJECT_ID, PROCESS_KEY)).toEqual({});
+    await click(byText(document.body, "button", "Fill in from the shell"));
+    await click(byText(document.body, "button", "Replace the file"));
+    expect(readRepoEdits(PROJECT_ID, PROCESS_KEY)[MANIFEST]?.body).toBe(
+      "kind: Agent\nname: plan-agent\n",
+    );
+    await view.unmount();
+  });
+
+  it("fills a skill on the branch from its shell", async () => {
+    stubEditorApi();
+    const SKILL = ".factorial/skills/review/SKILL.md";
+    const view = await mountWith({
+      proposals: [],
+      repoFiles: [inRepo({ path: SKILL, kind: "skill" })],
+      fileBodies: { [SKILL]: "old notes\n" },
+    });
+    await click(await treeFile("SKILL.md"));
+    await click(byText(document.body, "button", "Fill in from the shell"));
+    await click(byText(document.body, "button", "Replace the file"));
+    expect(readRepoEdits(PROJECT_ID, PROCESS_KEY)[SKILL]?.body).toBe("---\nname: review\n---\n");
     await view.unmount();
   });
 
@@ -2113,25 +2195,31 @@ describe("ProcessEditorBody, editing files the repo already has", () => {
   });
 });
 
-describe("EditorMessages", () => {
-  it("names a sent path the commit did not write", () => {
-    const html = renderToString(
-      <EditorMessages
-        committed={{
-          sha: "e".repeat(40),
-          url: "u",
-          branch: "factorial",
-          committed: true,
-          components: [],
-          written: [".factorial/processes/process-standard.yaml"],
-          sync: null,
-          sync_error: null,
-        }}
-        sent={[{ path: ".factorial/agents/plan-agent/prompt-notes.md", body: "x" }]}
-        requestError={null}
-        verdict={undefined}
-      />,
+describe("editorNotices and commitFlag", () => {
+  const notices = (props: Parameters<typeof editorNotices>[0]) =>
+    renderToString(
+      <div>
+        {editorNotices(props).map((notice) => (
+          <NoticeRow key={notice.key} notice={notice} />
+        ))}
+      </div>,
     );
+
+  it("names a sent path the commit did not write", () => {
+    const html = notices({
+      committed: {
+        sha: "e".repeat(40),
+        url: "u",
+        branch: "factorial",
+        committed: true,
+        components: [],
+        written: [".factorial/processes/process-standard.yaml"],
+        sync: null,
+        sync_error: null,
+      },
+      sent: [{ path: ".factorial/agents/plan-agent/prompt-notes.md", body: "x" }],
+      requestError: null,
+    });
     expect(html).toContain("Some edits are missing from the commit");
     expect(html).toContain("prompt-notes.md");
   });
@@ -2149,39 +2237,372 @@ describe("EditorMessages", () => {
     const note =
       "New tickets run it. Tickets already running keep the version they were admitted on.";
     for (const made of [true, false]) {
-      const html = renderToString(
-        <EditorMessages
-          committed={{ ...committed, committed: made }}
-          sent={[]}
-          requestError={null}
-          verdict={undefined}
-        />,
-      );
-      expect(html).toContain(note);
+      const flag = commitFlag({ ...committed, committed: made });
+      expect(renderToString(<div>{flag?.description}</div>)).toContain(note);
     }
   });
 
   it("calls a commit the branch already held nothing to commit, and names no gap", () => {
-    const html = renderToString(
-      <EditorMessages
-        committed={{
-          sha: "e".repeat(40),
-          url: "u",
-          branch: "factorial",
-          committed: false,
-          components: [],
-          written: [],
-          sync: null,
-          sync_error: null,
-        }}
-        sent={[{ path: ".factorial/agents/plan-agent/prompt-notes.md", body: "x" }]}
-        requestError={null}
-        verdict={undefined}
-      />,
+    const committed = {
+      sha: "e".repeat(40),
+      url: "u",
+      branch: "factorial",
+      committed: false,
+      components: [],
+      written: [],
+      sync: null,
+      sync_error: null,
+    };
+    const flag = commitFlag(committed);
+    expect(flag?.title).toBe("Synced eeeeeee");
+    expect(renderToString(<div>{flag?.description}</div>)).toContain(
+      "Nothing to commit. The factorial branch already holds this",
     );
-    expect(html).toContain("Nothing to commit. The factorial branch already holds this");
+    const html = notices({
+      committed,
+      sent: [{ path: ".factorial/agents/plan-agent/prompt-notes.md", body: "x" }],
+      requestError: null,
+    });
     expect(html).not.toContain("Some edits are missing from the commit");
-    expect(html).not.toContain("Committed");
+  });
+
+  it("draws a notice in a problem's row: small text, and its action a button", () => {
+    const html = notices({
+      committed: undefined,
+      sent: [],
+      requestError: null,
+      missingAgents: ["my-agent"],
+      onCreateAgent: () => {},
+    });
+    expect(html).toContain("my-agent has no files yet");
+    expect(html).toMatch(/<div class="[^"]*border-l-3[^"]*border-l-transparent[^"]*">/);
+    expect(html).toContain("text-body-sm");
+    expect(html).toMatch(/<button[^>]*>(?:<[^>]+>)*Create my-agent/);
+    // Not a message box of its own, which drew a warning larger than an error.
+    expect(html).not.toContain("<section");
+  });
+
+  it("leaves a commit whose sync failed in the panel, not in a flag", () => {
+    const committed = {
+      sha: "e".repeat(40),
+      url: "u",
+      branch: "factorial",
+      committed: true,
+      components: [],
+      written: [],
+      sync: null,
+      sync_error: "the branch moved",
+    };
+    expect(commitFlag(committed)).toBeNull();
+    expect(notices({ committed, sent: [], requestError: null })).toContain("but the sync failed");
+  });
+});
+
+describe("ProcessEditorBody's problems panel", () => {
+  const PREDICATE = {
+    message: "Unknown predicate 'branch_exist'.",
+    where: "steps.0.postconditions",
+    line: 2,
+    end_line: 2,
+  };
+  const MISSING = { message: "Field required.", where: "steps.0.workspace", line: 1, end_line: 3 };
+  const invalid = (...issues: (typeof PREDICATE)[]) =>
+    jsonResponse({
+      valid: false,
+      errors: ["The process config is invalid."],
+      issues,
+      warnings: [],
+    });
+  const processArea = () =>
+    document.querySelector<HTMLTextAreaElement>('textarea[aria-label="process.yaml"]');
+
+  async function openEditor(
+    validate: (content: string) => Response | Promise<Response>,
+    more: Omit<Parameters<typeof stubEditorApi>[0], "validate"> = {},
+  ) {
+    stubEditorApi({ validate, ...more });
+    const view = await mount(
+      <>
+        {sectionTree({ stale: [] })}
+        <FlagGroup />
+      </>,
+    );
+    await settle(700);
+    await settle();
+    return view;
+  }
+
+  it("keeps the last check's problems on screen while the next check runs", async () => {
+    // The panel is what moved the code when it emptied and filled again on every pause.
+    let answer: (response: Response) => void = () => {};
+    let calls = 0;
+    const view = await openEditor(() => {
+      calls += 1;
+      if (calls === 1) return invalid(PREDICATE);
+      return new Promise<Response>((resolve) => {
+        answer = resolve;
+      });
+    });
+    expect(problemRow("Unknown predicate")).not.toBeNull();
+    await type(processArea(), `${RAW_TEXT}# more\n`);
+    await settle(700);
+    expect(calls).toBe(2);
+    expect(problemRow("Unknown predicate")).not.toBeNull();
+    expect(problemsBar()).toContain("Checking…");
+    answer(jsonResponse({ valid: true, errors: [], warnings: [], content: CONFIG }));
+    await settle();
+    expect(problemRow("Unknown predicate")).toBeNull();
+    expect(problemsBar()).not.toContain("Checking…");
+    await view.unmount();
+  });
+
+  it("marks the first problem's lines, and a press on another marks its lines", async () => {
+    const view = await openEditor(() => invalid(PREDICATE, MISSING));
+    // By line: the missing key on lines 1 to 3 comes first, and is selected.
+    expect(markedLines()).toBe("1-3");
+    expect(problemRow("Field required.")?.getAttribute("aria-current")).toBe("true");
+    await click(problemRow("Unknown predicate"));
+    expect(markedLines()).toBe("2-2");
+    expect(problemRow("Unknown predicate")?.getAttribute("aria-current")).toBe("true");
+    expect(problemRow("Field required.")?.getAttribute("aria-current")).toBeNull();
+    await view.unmount();
+  });
+
+  it("marks the explorer's folder that holds a file with problems", async () => {
+    const view = await openEditor(() => invalid(PREDICATE, MISSING));
+    expect(
+      document.querySelector('[aria-label="Validation issues in processes: 2 errors"]'),
+    ).not.toBeNull();
+    await view.unmount();
+  });
+
+  it("keeps a pressed problem selected when the next check still finds it", async () => {
+    const view = await openEditor(() => invalid(PREDICATE, MISSING));
+    await click(problemRow("Unknown predicate"));
+    await type(processArea(), `${RAW_TEXT}# more\n`);
+    await settle(700);
+    await settle();
+    expect(problemRow("Unknown predicate")?.getAttribute("aria-current")).toBe("true");
+    await view.unmount();
+  });
+
+  it("marks a warning's lines in the warning tint", async () => {
+    const view = await openEditor(() =>
+      jsonResponse({
+        valid: true,
+        errors: [],
+        warnings: [
+          {
+            code: "unknown-role",
+            loc: "steps[plan].onSuccess.assign",
+            msg: "No such role.",
+            line: 2,
+            end_line: 2,
+          },
+        ],
+        content: CONFIG,
+      }),
+    );
+    expect(markedLines()).toBe("2-2");
+    expect(document.querySelector("[data-marked-lines] .bg-diff-attention")).not.toBeNull();
+    expect(problemsBar()).toContain("1 warning");
+    await view.unmount();
+  });
+
+  it("takes the mark away while the text is not the text the check read", async () => {
+    let answer: (response: Response) => void = () => {};
+    let calls = 0;
+    const view = await openEditor(() => {
+      calls += 1;
+      if (calls === 1) return invalid(PREDICATE);
+      return new Promise<Response>((resolve) => {
+        answer = resolve;
+      });
+    });
+    expect(markedLines()).toBe("2-2");
+    await type(processArea(), `# a line above\n${RAW_TEXT}`);
+    // The problem is still listed, but its line 2 is no longer the line it was about.
+    expect(problemRow("Unknown predicate")).not.toBeNull();
+    expect(markedLines()).toBeNull();
+    await settle(700);
+    answer(invalid({ ...PREDICATE, line: 3, end_line: 3 }));
+    await settle();
+    expect(markedLines()).toBe("3-3");
+    await view.unmount();
+  });
+
+  /** One of the bar's counts, by its whole text. */
+  const countButton = (text: string) =>
+    byText(document.querySelector("[data-foot-bar]") ?? document.body, "button", text);
+
+  /** A warning from the live check, and an error with no line from Validate. */
+  async function openMixed() {
+    const view = await openEditor(
+      () =>
+        jsonResponse({
+          valid: true,
+          errors: [],
+          warnings: [
+            {
+              code: "unknown-role",
+              loc: "steps[plan].onSuccess.assign",
+              msg: "No such role.",
+              line: 2,
+              end_line: 2,
+            },
+          ],
+          content: CONFIG,
+        }),
+      {
+        check: () =>
+          jsonResponse({
+            valid: false,
+            problems: [{ path: null, message: "The factorial branch moved.", hint: null }],
+            warnings: [],
+            would_write: [],
+            would_delete: [],
+          }),
+      },
+    );
+    await click(byText(document.body, "button", "Validate"));
+    await settle();
+    return view;
+  }
+
+  it("shows one kind when its count is pressed, and every kind when it is pressed again", async () => {
+    const view = await openMixed();
+    expect(problemRow("No such role.")).not.toBeNull();
+    expect(problemRow("The factorial branch moved.")).not.toBeNull();
+
+    await click(countButton("1 error"));
+    expect(countButton("1 error")?.getAttribute("aria-pressed")).toBe("true");
+    expect(problemRow("No such role.")).toBeNull();
+    expect(problemRow("The factorial branch moved.")).not.toBeNull();
+    // The counts stay the whole draft's, and the error has no line to tint.
+    expect(problemsBar()).toContain("1 warning");
+    expect(markedLines()).toBeNull();
+
+    await click(countButton("1 warning"));
+    expect(countButton("1 warning")?.getAttribute("aria-pressed")).toBe("true");
+    expect(countButton("1 error")?.getAttribute("aria-pressed")).toBe("false");
+    expect(problemRow("The factorial branch moved.")).toBeNull();
+    expect(markedLines()).toBe("2-2");
+
+    await click(countButton("1 warning"));
+    expect(countButton("1 warning")?.getAttribute("aria-pressed")).toBe("false");
+    expect(problemRow("No such role.")).not.toBeNull();
+    expect(problemRow("The factorial branch moved.")).not.toBeNull();
+    await view.unmount();
+  });
+
+  it("marks the selected row with a bar in its own kind's colour, and the others with none", async () => {
+    const view = await openMixed();
+    const warningRow = () => problemRow("No such role.");
+    const errorRow = () => problemRow("The factorial branch moved.");
+    expect(warningRow()?.className).toContain("border-l-warning");
+    expect(errorRow()?.className).toContain("border-l-transparent");
+    await click(errorRow());
+    expect(errorRow()?.className).toContain("border-l-danger");
+    expect(warningRow()?.className).toContain("border-l-transparent");
+    await view.unmount();
+  });
+
+  it("opens the list when a count is pressed while it is hidden", async () => {
+    const view = await openMixed();
+    await click(byText(document.body, "button", "Hide validation issues"));
+    expect(problemRow("No such role.")).toBeNull();
+    await click(countButton("1 warning"));
+    expect(problemRow("No such role.")).not.toBeNull();
+    expect(problemRow("The factorial branch moved.")).toBeNull();
+    await view.unmount();
+  });
+
+  it("says when a kind has nothing to show", async () => {
+    const view = await openEditor(() => invalid(PREDICATE));
+    await click(countButton("0 warnings"));
+    expect(document.querySelector('section[aria-label="Validation issues"]')?.textContent).toBe(
+      "No warnings in the config.",
+    );
+    await view.unmount();
+  });
+
+  it("opens the validation issues at the first one when Invalid config is pressed", async () => {
+    const view = await openEditor(() => invalid(PREDICATE, MISSING));
+    await click(problemRow("Unknown predicate"));
+    await click(byText(document.body, "button", "Hide validation issues"));
+    expect(markedLines()).toBeNull();
+    await click(byText(document.body, "button", "Invalid config"));
+    // By line, the missing key on lines 1 to 3 is the first.
+    expect(problemRow("Field required.")?.getAttribute("aria-current")).toBe("true");
+    expect(markedLines()).toBe("1-3");
+    await view.unmount();
+  });
+
+  it("shows every kind again when the verdict is pressed under a filter", async () => {
+    const view = await openMixed();
+    await click(countButton("1 error"));
+    expect(problemRow("No such role.")).toBeNull();
+    await click(byText(document.body, "button", "Valid, 1 warning"));
+    expect(countButton("1 error")?.getAttribute("aria-pressed")).toBe("false");
+    expect(problemRow("The factorial branch moved.")).not.toBeNull();
+    // The warning on line 2 comes before the error with no line.
+    expect(problemRow("No such role.")?.getAttribute("aria-current")).toBe("true");
+    expect(markedLines()).toBe("2-2");
+    await view.unmount();
+  });
+
+  it("leaves Valid config as words, with nothing to show", async () => {
+    const view = await openEditor(() =>
+      jsonResponse({ valid: true, errors: [], warnings: [], content: CONFIG }),
+    );
+    expect(byText(document.body, "button", "Valid config")).toBeNull();
+    expect(byText(document.body, "span", "Valid config")).not.toBeNull();
+    await view.unmount();
+  });
+
+  it("lets the list be made taller or shorter within limits, and keeps its height", async () => {
+    const view = await openEditor(() => invalid(PREDICATE));
+    const handle = () =>
+      document.querySelector<HTMLElement>(
+        '[role="separator"][aria-label="Resize the validation issues"]',
+      );
+    const listHeight = () =>
+      document.querySelector<HTMLElement>('section[aria-label="Validation issues"]')?.style.height;
+    expect(handle()?.getAttribute("aria-valuenow")).toBe("176");
+    expect(listHeight()).toBe("176px");
+    await press("ArrowUp", handle() ?? document);
+    expect(listHeight()).toBe("192px");
+    expect(localStorage.getItem("sf.problemsHeight")).toBe("192");
+    await press("Home", handle() ?? document);
+    expect(listHeight()).toBe("96px");
+    await press("ArrowDown", handle() ?? document);
+    // Never under the least that still reads as a list.
+    expect(listHeight()).toBe("96px");
+    await press("End", handle() ?? document);
+    expect(listHeight()).toBe(`${Math.floor(window.innerHeight * 0.6)}px`);
+    await press("Home", handle() ?? document);
+    await view.unmount();
+
+    const again = await openEditor(() => invalid(PREDICATE));
+    expect(listHeight()).toBe("96px");
+    await click(byText(document.body, "button", "Hide validation issues"));
+    expect(handle()).toBeNull();
+    await again.unmount();
+  });
+
+  it("hides the list and the mark on Hide validation issues, and opens again next time", async () => {
+    const view = await openEditor(() => invalid(PREDICATE));
+    await click(byText(document.body, "button", "Hide validation issues"));
+    expect(document.querySelector('section[aria-label="Validation issues"]')).toBeNull();
+    expect(markedLines()).toBeNull();
+    // The bar stays, with the count.
+    expect(problemsBar()).toContain("1 error");
+    await view.unmount();
+
+    const again = await openEditor(() => invalid(PREDICATE));
+    expect(problemRow("Unknown predicate")).not.toBeNull();
+    expect(markedLines()).toBe("2-2");
+    await again.unmount();
   });
 });
 
@@ -2301,14 +2722,6 @@ describe("ProcessSection's gallery", () => {
 
   const LANES = { ...PROJECT, settings: { runtime_allowlist: [] } } as unknown as ProjectDetail;
 
-  const FROM_MAIN = {
-    branch: "main",
-    sha: "9".repeat(40),
-    config_dir: ".factorial",
-    lanes: [{ key: PROCESS_KEY, content: CONFIG, agents: [] }],
-    error: null,
-  };
-
   async function importSimpleLane(label = "Import process template") {
     await click(document.querySelector("[data-gallery-card]"));
     await click(byText(document.body, "button", label));
@@ -2316,35 +2729,16 @@ describe("ProcessSection's gallery", () => {
   }
   const PERMIT_AND_IMPORT = "Permit claude-on-e2b and import";
 
-  it("copies main's folder, syncs it, and leaves the gallery at once rather than offering Import again", async () => {
-    const sent = stubSectionApi();
-    const qc = sectionClient();
-    qc.setQueryData(keys.defaultBranchConfig(PROJECT_ID), FROM_MAIN);
-    const view = await mountSectionWith(qc);
-    await click(document.querySelector("[data-gallery-card]"));
-    await click(byText(document.body, "button", "Import main's config"));
-    await settle();
-
-    expect(sent.find((call) => call.path === "/config-branch")?.body).toEqual({
-      from: "default_branch",
-    });
-    expect(sent.find((call) => call.path === "/process-versions/sync")?.body).toEqual({
-      ref: null,
-    });
-    expect(sent.some((call) => call.path === "/config-commits")).toBe(false);
-    expect(document.querySelectorAll("[data-gallery-card]")).toHaveLength(0);
-    await view.unmount();
-  });
-
-  it("keeps the lanes already synced when a template creates the branch", async () => {
+  it("warns that synced lanes retire when a template creates the empty branch", async () => {
     const sent = stubSectionApi();
     const view = await mountSectionWith(sectionClient(), LANES);
     await click(byText(document.body, "button", "Create the branch"));
+    expect(document.body.textContent).toContain(
+      "The new branch starts empty, so they retire at the next sync.",
+    );
     await importSimpleLane();
 
-    expect(sent.find((call) => call.path === "/config-branch")?.body).toEqual({
-      from: "default_branch",
-    });
+    expect(sent.find((call) => call.path === "/config-branch")?.body).toBeUndefined();
     await view.unmount();
   });
 
@@ -2377,7 +2771,7 @@ describe("ProcessSection's gallery", () => {
       "/config-preview",
       "/config-commits",
     ]);
-    expect(sent.find((call) => call.path === "/config-branch")?.body).toEqual({ from: "empty" });
+    expect(sent.find((call) => call.path === "/config-branch")?.body).toBeUndefined();
     await view.unmount();
   });
 
@@ -2719,8 +3113,7 @@ describe("Opening a skill's or MCP server's file", () => {
         max_turns: 40,
         skills_local: [],
         skills_shared: ["project-constitution"],
-        mcp_local: [],
-        mcp_shared: [],
+        mcp: [],
         secrets: [],
         permissions: null,
       },
@@ -2921,7 +3314,7 @@ describe("ProcessSection, when the branch cannot take a commit", () => {
         detail:
           "Sync refused: lane 'standard' names runtime 'claude-api-on-e2b', which does not exist.",
         code: "runtime_missing",
-        missing_runtimes: ["claude-api-on-e2b", "codex-api-on-e2b"],
+        missing_runtimes: { "claude-api-on-e2b": ["standard"], "codex-api-on-e2b": ["hotfix"] },
       },
       branchItem("ok", "factorial · no force-push or deletion"),
     );
@@ -2930,6 +3323,103 @@ describe("ProcessSection, when the branch cannot take a commit", () => {
       (a) => a.textContent === "Add the runtime",
     );
     expect(link?.getAttribute("href")).toContain("/runtimes/new?slug=claude-api-on-e2b");
+    await view.unmount();
+  });
+
+  /** A sync refused for `ghost` in `standard` and `hotfix`, with each process file at the head
+   *  given by `files`. Every request is recorded. */
+  async function missingRuntimeRefusal(files: Record<string, string>) {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const refusal = {
+      detail: "The processes name runtimes this organization doesn't have: 'ghost'.",
+      code: "runtime_missing",
+      missing_runtimes: { ghost: ["hotfix", "standard"] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : null });
+        const file = Object.keys(files).find((path) =>
+          url.endsWith(`/config-branch/files/${path}`),
+        );
+        if (file) return jsonResponse({ path: file, content: files[file] });
+        if (url.endsWith("/config-commits")) {
+          return jsonResponse({ sha: "f".repeat(40), url: "", branch: "factorial" }, 201);
+        }
+        return jsonResponse(refusal, 422);
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    holding(qc, ADMIN_PERMISSIONS);
+    qc.setQueryData(keys.runtimes, [
+      { id: 1, slug: "claude-vm", name: "claude-vm", type: "claude_cli" },
+    ]);
+    const view = await mount(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <ProcessSection
+            project={NO_LANES}
+            branch={branchItem("ok", "factorial · no force-push or deletion")}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await click(byText(document.body, "button", "Sync config"));
+    await settle(50);
+    return { view, calls };
+  }
+
+  const HOTFIX = ".factorial/processes/process-hotfix.yaml";
+  const STANDARD = ".factorial/processes/process-standard.yaml";
+
+  it("offers each process naming a missing runtime its own switch, committing only its file", async () => {
+    const { view, calls } = await missingRuntimeRefusal({
+      [HOTFIX]: "name: hotfix\nversion: 1\nruntime: ghost\n",
+      [STANDARD]: "name: standard\nversion: 1\nruntime: ghost\n",
+    });
+    const pickers = document.querySelectorAll("select[aria-label^='Runtime for']");
+    expect([...pickers].map((p) => p.getAttribute("aria-label"))).toEqual([
+      "Runtime for hotfix",
+      "Runtime for standard",
+    ]);
+    expect(
+      [...document.querySelectorAll("a")].some((a) => a.textContent === "Add the runtime"),
+    ).toBe(true);
+    await choose(pickers[1], "claude-vm");
+    const switches = [...document.querySelectorAll("button")].filter(
+      (b) => b.textContent === "Switch runtime",
+    );
+    await click(switches[1]);
+    await settle(50);
+    const commits = calls.filter((c) => c.url.endsWith("/config-commits"));
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.body).toMatchObject({
+      content: "name: standard\nversion: 1\nruntime: claude-vm\n",
+      files: [],
+      edits: [],
+    });
+    expect(calls.some((c) => c.url.includes(HOTFIX))).toBe(false);
+    const syncs = calls.filter((c) => c.url.endsWith("/process-versions/sync"));
+    expect(syncs).toHaveLength(2);
+    expect(calls.indexOf(syncs[1] as (typeof calls)[number])).toBeGreaterThan(
+      calls.indexOf(commits[0] as (typeof calls)[number]),
+    );
+    await view.unmount();
+  });
+
+  it("commits nothing when the runtime line is not one it can rewrite", async () => {
+    const { view, calls } = await missingRuntimeRefusal({
+      [HOTFIX]: "name: hotfix\nversion: 1\n# runtime: ghost\n{runtime: ghost}\n",
+      [STANDARD]: "name: standard\nversion: 1\nruntime: ghost\n",
+    });
+    await choose(document.querySelector("select[aria-label='Runtime for hotfix']"), "claude-vm");
+    await click(byText(document.body, "button", "Switch runtime"));
+    await settle(50);
+    expect(document.body.textContent).toContain(
+      "The runtime line could not be changed here. Edit it in the config editor.",
+    );
+    expect(calls.some((c) => c.url.endsWith("/config-commits"))).toBe(false);
     await view.unmount();
   });
 
@@ -2960,8 +3450,7 @@ describe("ProcessSection, when the branch cannot take a commit", () => {
         max_turns: 40,
         skills_local: [],
         skills_shared: ["project-constitution"],
-        mcp_local: [],
-        mcp_shared: [],
+        mcp: [],
         secrets: [],
         permissions: null,
       },
@@ -3064,6 +3553,8 @@ describe("ProcessSection, for a reader who may not change the config", () => {
     expect(document.querySelector('[aria-label="New folder"]')).toBeNull();
     expect(document.querySelector('input[type="checkbox"]')).toBeNull();
     expect(document.querySelector('input[type="file"]')).toBeNull();
+    // Nothing is checked for a reader, so there is no problems bar to say "no problems".
+    expect(document.querySelector("[data-foot-bar]")).toBeNull();
 
     await new Promise((resolve) => setTimeout(resolve, 700));
     expect(calls.filter((call) => call.method !== "GET")).toEqual([]);
@@ -3081,6 +3572,7 @@ describe("ProcessSection, for a reader who may not change the config", () => {
     expect(textareaFor("process.yaml")?.readOnly).toBe(false);
     expect(byText(document.body, "button", "Import")).not.toBeNull();
     expect(document.querySelector('[aria-label="New file"]')).not.toBeNull();
+    expect(document.querySelector("[data-foot-bar]")).not.toBeNull();
     await view.unmount();
     localStorage.clear();
   });

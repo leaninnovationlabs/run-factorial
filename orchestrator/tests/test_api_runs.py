@@ -932,6 +932,33 @@ async def test_a_kept_run_offers_start_and_records_one_request(
     assert len(requests) == 1, "a second Start while one is pending records nothing"
 
 
+@pytest.mark.parametrize("code", ["no_hours", "no_plan", None])
+async def test_a_preview_refused_for_hours_is_told_from_any_other_failure(
+    async_session: AsyncSession, auth: dict[str, str], code: str | None
+) -> None:
+    plan, _ = await _kept_for_review(async_session)
+    ticket = await async_session.get_one(Ticket, plan.ticket_id)
+    for kind, details in [
+        (EventType.PREVIEW_REQUESTED, {}),
+        (EventType.PREVIEW_FAILED, {"reason": "why", **({"code": code} if code else {})}),
+    ]:
+        await append(
+            async_session,
+            type=kind,
+            project_id=ticket.project_id,
+            ticket_id=ticket.id,
+            step_run_id=plan.id,
+            step=plan.step_name,
+            attempt=plan.attempt,
+            **details,
+        )
+
+    async with client_for(build_app(_preview_settings(), async_session)) as client:
+        read = (await client.get(f"/api/step-runs/{plan.id}/preview", headers=auth)).json()
+
+    assert (read["status"], read["reason"], read["code"]) == ("failed", "why", code)
+
+
 async def test_a_run_that_was_not_kept_says_why_and_refuses_start(
     async_session: AsyncSession, auth: dict[str, str]
 ) -> None:
@@ -1511,7 +1538,7 @@ def _observing(*branches: BranchState) -> RunObserver:
         return SnapshotState(
             repo="acme/widgets",
             issue_state=IssueState(
-                number=12,
+                key="12",
                 title="Add a widget",
                 body="",
                 state="open",
@@ -1728,7 +1755,7 @@ async def test_the_review_of_a_running_run_says_why_it_cannot_be_approved_and_re
         "head_sha": None,
         "approval": None,
         "offered": False,
-        "refusal": "The agent is still working. Approve when it stops.",
+        "refusal": "The agent is still working. Approve Output when it stops.",
         "pushed": False,
     }
 

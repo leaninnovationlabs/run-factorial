@@ -37,6 +37,11 @@ FACTORIAL_MASTER_KEY={master_key}
 # Lets the dashboard open a terminal into a running agent session.
 FACTORIAL_TERMINAL__ENABLED=true
 
+# Approved egress hosts for every project's cloud sandbox runs, beyond GitHub, the model API and
+# MCP servers. Empty by default: each project holds its own list, seeded with the npm, Yarn and
+# PyPI registries, on its Runtime page.
+FACTORIAL_RUNTIME__ALLOWED_EGRESS=[]
+
 # The database the compose `database` service runs, published on 127.0.0.1:5432.
 FACTORIAL_DATABASE_URL=postgresql+asyncpg://factorial-db-user:{database_password}@database:5432/factorial-db
 """

@@ -8,14 +8,17 @@
 import { useProject, useTicket } from "../../api/queries";
 import { placeOf } from "../project/place";
 
-/** The name of the project `page` is in: its own for a project's page, the ticket's for a
- *  ticket's. Undefined for any other page, and until the reads land. */
-export function useProjectName(page: string | null): string | undefined {
+/** The project `page` is in: its own for a project's page, the ticket's for a ticket's. Null
+ *  for any other page, and until the ticket's read lands. */
+export function useProjectIdOf(page: string | null): number | null {
   const place = page ? placeOf(page) : null;
   const ticket = useTicket(place?.kind === "ticket" ? place.ticketId : 0);
-  const projectId =
-    place?.kind === "project" ? place.place.projectId : (ticket.data?.project_id ?? 0);
-  return useProject(projectId).data?.name;
+  return place?.kind === "project" ? place.place.projectId : (ticket.data?.project_id ?? null);
+}
+
+/** The name of the project `page` is in. Undefined for a page in none, and until the reads land. */
+export function useProjectName(page: string | null): string | undefined {
+  return useProject(useProjectIdOf(page) ?? 0).data?.name;
 }
 
 export function AskingAbout({ page }: { page: string | null }) {

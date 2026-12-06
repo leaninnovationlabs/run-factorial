@@ -54,22 +54,7 @@ def derive_lane_facts(config: ProcessConfig) -> Mapping[str, str]:
     if base is not None:
         facts["__BASE_BRANCH__"] = base
 
-    # The stacked call is the one whose BASE is itself a branch glob: `pr_open("impl/…",
-    # "spec/…")`. The plan step's `pr_open("spec/…", "main")` has a bare base and identifies the
-    # spec prefix on its own, which is what a non-stacked lane leaves us.
     postconditions = [call for step in steps for call in iter_calls(step.postconditions)]
-    calls = pr_opens(config)
-    stacked = [call for call in calls if "/" in call.args[1]]
-    against_base = [call for call in calls if "/" not in call.args[1]]
-
-    spec = _only([_prefix(call.args[1]) for call in stacked]) or _only(
-        [_prefix(call.args[0]) for call in against_base]
-    )
-    if spec is not None:
-        facts["__SPEC_PREFIX__"] = spec
-    impl = _only([_prefix(call.args[0]) for call in stacked])
-    if impl is not None:
-        facts["__IMPL_PREFIX__"] = impl
 
     # `specs/{ticket}-*/spec.md` — from the file inputs a step is handed, and from any
     # `file_exists` postcondition proving one was written.
@@ -82,27 +67,8 @@ def derive_lane_facts(config: ProcessConfig) -> Mapping[str, str]:
     return facts
 
 
-#: Facts that only a lane's own branch topology can settle.
-_LANE_PREFIXES = frozenset({"__SPEC_PREFIX__", "__IMPL_PREFIX__"})
-
-
-def stub_reason(missing: Collection[str], config: ProcessConfig) -> str:
-    """Why a template was withheld, in terms of the operator's own config.
-
-    The unstacked lane is named outright rather than reported as missing facts. "does not supply
-    spec_prefix" reads as nonsense against a config whose branches are literally `spec/…`: both
-    prefixes are right there, and what is actually absent is any way to tell which is which once
-    every pull request targets the base branch — the shape the catalog's prompts do not describe.
-    """
-    calls = pr_opens(config)
-    if calls and not any("/" in call.args[1] for call in calls) and _LANE_PREFIXES & set(missing):
-        return (
-            "Every pull request in this process targets the base branch, but the template's "
-            "prompts describe a stacked process. In a stacked process the implementation pull "
-            "request targets the spec branch, and the spec branch reaches the base branch only at "
-            "the last gate. Those prompts would point the agent at the wrong base, so no "
-            "postcondition would hold even with CI green."
-        )
+def stub_reason(missing: Collection[str]) -> str:
+    """Why a template was withheld, in terms of the operator's own config."""
     return (
         "This process does not supply "
         + ", ".join(marker.strip("_").lower() for marker in sorted(missing))
@@ -119,10 +85,7 @@ def stub_reason(missing: Collection[str], config: ProcessConfig) -> str:
 #: Facts a template may ask for. A template using one the config cannot supply is not copied.
 MARKERS = (
     "__AGENT_NAME__",
-    "__BRANCH_PREFIX__",
     "__BASE_BRANCH__",
-    "__SPEC_PREFIX__",
-    "__IMPL_PREFIX__",
     "__SPECS_DIR__",
 )
 
@@ -146,18 +109,12 @@ def _agent_step(config: ProcessConfig, name: str) -> AgentStep | None:
 
 
 def derive_agent_facts(config: ProcessConfig, name: str) -> Mapping[str, str]:
-    """Lane facts plus the ones only this agent's own step can settle.
-
-    A step names its own branch unambiguously, where the lane-scoped read cannot: on a lane
-    whose pull requests all target the base branch, `_only()` over the `pr_open` heads sees two
-    distinct prefixes and yields nothing. `workspace.branch` has no such ambiguity.
-    """
+    """Lane facts plus the ones only this agent's own step can settle. Branch names are not
+    among them: the runtime's workspace header names each run's branches."""
     facts = {**derive_lane_facts(config), "__AGENT_NAME__": name}
     step = _agent_step(config, name)
     if step is None:
         return facts
-    if step.workspace.branch:
-        facts["__BRANCH_PREFIX__"] = _prefix(step.workspace.branch)
     if step.workspace.base:
         # Overrides the lane-wide value `derive_lane_facts` may have set: an agent file always
         # has one concrete step to read, where a shared component does not.

@@ -14,7 +14,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.db.models import Project
-from orchestrator.gitlab.ca_file import extra_ca_pem
+from orchestrator.forge.ca_file import extra_ca_pem
 from orchestrator.gitlab.project_client import (
     TOKEN_SECRET,
     _GitLabPool,  # pyright: ignore[reportPrivateUsage]

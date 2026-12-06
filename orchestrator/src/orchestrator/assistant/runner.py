@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Final, Literal, cast
+from typing import Any, Final, Literal, cast
 
 from pydantic import SecretStr
 from sqlalchemy import func, or_, select, update
@@ -62,7 +62,7 @@ from orchestrator.assistant.prompt import (
 from orchestrator.assistant.state_store import PostgresStateStore
 from orchestrator.assistant.toolbox import TurnToolbox
 from orchestrator.assistant.turns import NOT_SET_UP, RESTART_NOTICE, finish_turn, renew_lease
-from orchestrator.assistant.vocabulary import BACKENDS, HOST_ROLE_MODE, takes_images
+from orchestrator.assistant.vocabulary import BACKENDS, HOST_ROLE_MODE, MANAGED_MODE, takes_images
 from orchestrator.db.base import JsonDict
 from orchestrator.db.models import (
     ChatAttachment,
@@ -275,7 +275,9 @@ async def _prepare(turn_id: int, deps: RunnerDeps, owner: str) -> _Prepared | No
                 notice=None,
             )
             return None
-        assistant = await load_assistant_settings(session, organization_id)
+        # This process never holds the lent key (design.md §7.18), so it reads the managed
+        # default as if lent and lets the credential route refuse when the API lends none.
+        assistant = await load_assistant_settings(session, organization_id, managed_key=True)
         organization = await session.get_one(Organization, organization_id)
         try:
             credential = (
@@ -305,6 +307,8 @@ async def _prepare(turn_id: int, deps: RunnerDeps, owner: str) -> _Prepared | No
         process = deps.settings()
         wall_clock = timedelta(seconds=process.assistant.turn_wall_clock_seconds)
         turn.model = assistant.model
+        managed = assistant.auth_mode == MANAGED_MODE
+        turn.model_key = "managed" if managed else "own"
         message, images = await _asked(
             session,
             turn,
@@ -317,8 +321,13 @@ async def _prepare(turn_id: int, deps: RunnerDeps, owner: str) -> _Prepared | No
             conversation_id=str(conversation.id),
             model=assistant.model,
             effort=assistant.effort if backend.supports_effort else None,
-            # AssistantSettings has refused any mode its backend does not offer.
-            auth_mode=cast(Literal["api_key", "subscription", "bedrock"], assistant.auth_mode),
+            # The lent key is an API key to the backend. AssistantSettings has refused any mode
+            # its backend does not offer.
+            auth_mode=(
+                "api_key"
+                if managed
+                else cast(Literal["api_key", "subscription", "bedrock"], assistant.auth_mode)
+            ),
             credential=credential,
             system_prompt=system_prompt(),
             message=message,
@@ -489,10 +498,34 @@ async def _decisions(session: AsyncSession, turn: ChatTurn) -> list[str]:
 
 
 def _decision(proposal: ChatProposal) -> str:
+    """The result goes ahead of the person's edit, so an edited process file the cap cuts short
+    never takes the result with it."""
     line = f"The person decided proposal P{proposal.id}: {proposal.status}."
-    if proposal.result is None:
-        return line
-    return f"{line} Result: {json.dumps(proposal.result)[:SUMMARY_CAP]}."
+    if proposal.result is not None:
+        line += f" Result: {json.dumps(proposal.result)}."
+    edited = proposal.preview.get("edited")
+    # One that expired after an edit was decided by no one, so no version of it was decided.
+    if edited and proposal.decided_by is not None:
+        fields: list[str] = edited.get("fields", [])
+        theirs = {key: _arg(proposal.args, key) for key in fields}
+        line += (
+            f" The person edited {', '.join(fields)} before deciding; what was decided is their "
+            f"version: {json.dumps(theirs)}"
+        )
+    return line[:SUMMARY_CAP]
+
+
+def _arg(args: Any, key: str) -> Any:
+    """`edits.0.body` is `args["edits"][0]["body"]`."""
+    value = args
+    for part in key.split("."):
+        if isinstance(value, list) and part.isdigit() and int(part) < len(value):
+            value = value[int(part)]
+        elif isinstance(value, dict):
+            value = value.get(part)
+        else:
+            return None
+    return value
 
 
 async def _history(session: AsyncSession, turn: ChatTurn) -> tuple[HistoryItem, ...]:

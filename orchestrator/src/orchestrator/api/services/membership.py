@@ -16,7 +16,7 @@ import hashlib
 import re
 import secrets
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from sqlalchemy import delete, exists, literal, or_, select, update
@@ -44,6 +44,9 @@ from orchestrator.db.models import (
     Runtime,
     Secret,
 )
+from orchestrator.factorial.managed_runtime import seed_managed_runtime
+from orchestrator.plans import Plans
+from orchestrator.settings import Settings
 
 __all__ = [
     "INVITE_LIFETIME",
@@ -305,7 +308,14 @@ async def grant_owner(session: AsyncSession, email: str, *, now: datetime) -> st
 
 
 async def create_organization(
-    session: AsyncSession, caller: Caller, *, name: str, slug: str, setup_token: bool
+    session: AsyncSession,
+    caller: Caller,
+    *,
+    name: str,
+    slug: str,
+    setup_token: bool,
+    plans: Plans,
+    settings: Settings,
 ) -> Organization:
     """`setup_token`: while one is set and `default` has no owner, nobody creates an organization,
     so the install waits for the person who runs it."""
@@ -324,9 +334,21 @@ async def create_organization(
         )
     if slug in RESERVED_SLUGS:
         raise Invalid(f"{slug!r} is reserved.")
+    # Locking the account serializes its creates, so exactly one sees no organization of its own.
+    await session.execute(select(AppUser.id).where(AppUser.id == user.id).with_for_update())
+    first = not await session.scalar(
+        select(exists().where(Organization.created_by_user_id == user.id))
+    )
     organization_id = await session.scalar(
         insert(Organization)
-        .values(slug=slug, name=name, updated_by=user.email)
+        .values(
+            slug=slug,
+            name=name,
+            updated_by=user.email,
+            created_by_user_id=user.id,
+            free_compute=first,
+            trial_ends_at=plans.trial_ends_at(first=first, now=datetime.now(UTC)),
+        )
         .on_conflict_do_nothing()
         .returning(Organization.id)
     )
@@ -344,6 +366,7 @@ async def create_organization(
     await session.flush()
     organization = await session.get(Organization, organization_id)
     assert organization is not None
+    await seed_managed_runtime(session, organization, settings, actor=user.email)
     return organization
 
 

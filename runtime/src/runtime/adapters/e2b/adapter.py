@@ -68,7 +68,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Final
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from runtime.adapters._cli import mirror
 from runtime.adapters._cli.environment import (
@@ -82,6 +82,14 @@ from runtime.adapters._cli.environment import (
     refuse_attachments,
     refuse_blind,
     view_git_env,
+)
+from runtime.adapters._cli.forge import (
+    ENV_GIT_API,
+    ENV_GIT_FORGE,
+    ENV_GIT_HOST,
+    RunForge,
+    forge_env,
+    run_forge,
 )
 from runtime.adapters._cli.mirror import MAX_LINE, READ_LIMIT, TRANSLATOR_CHANGED
 from runtime.adapters._cli.paths import path_slug, utc_now
@@ -97,6 +105,7 @@ from runtime.adapters._cli.session_reader import (
 )
 from runtime.adapters._cli.session_signals import CostState, SessionSignals
 from runtime.adapters._cli.session_state import drop_retired
+from runtime.adapters._cli.ticket import ticket_env, ticket_script
 from runtime.adapters.claude_cli.stream import add, merge_warnings
 from runtime.adapters.e2b.client import (
     CommandOutput,
@@ -151,6 +160,7 @@ from runtime.adapters.e2b.layout import (
     SETUP_CONFIG_FETCH_FAILED,
     STDERR,
     STOP,
+    TICKET_COMMAND,
     TMUX_CONF,
     TMUX_SESSION,
     TMUX_SOCKET,
@@ -203,18 +213,31 @@ from runtime.contract import (
     TerminalTarget,
     UnknownRunError,
 )
+from runtime.hostgit import remote_url
 from runtime.terminal import TMUX_LOCKDOWN
+from runtime.ticket_command import TICKET_ENV
 
 log = logging.getLogger(__name__)
 
 ENV_GH_TOKEN: Final = "GH_TOKEN"
-ENV_GIT_HOST: Final = "GIT_HTTP_HOST"
+#: What travels with the secrets without being one.
+_NOT_CREDENTIALS: Final = (
+    frozenset({ENV_BOT_LOGIN, ENV_GIT_FORGE, ENV_GIT_HOST, ENV_GIT_API}) | TICKET_ENV
+)
+#: The ticket command's `#!` interpreter: the template's own `python3`, so no template rebuild
+#: ships the command.
+_TICKET_INTERPRETER: Final = "/usr/bin/env python3"
 #: Handed to `gh` so it believes it is logged in; the proxy sets the real header.
 PLACEHOLDER_GH_TOKEN: Final = "ghs_injected_at_egress"
 #: The same for `glab` on a GitLab host.
 PLACEHOLDER_GITLAB_TOKEN: Final = "glpat-injected-at-egress"
-#: What a routed project secret's variable holds; the proxy sets the real header.
+#: What a routed secret's variable holds when its route names no placeholder; the proxy sets
+#: the real header.
 PLACEHOLDER_ROUTED: Final = "factorial-injected-at-egress"
+#: The run gateway's token route and URL, removed by tech-stack decision 112. A session parked
+#: before the removal still lists them, and its resume is handed neither.
+_RETIRED_ROUTED: Final = "FACTORIAL_GATEWAY_TOKEN"
+_RETIRED_EXPOSED: Final = "FACTORIAL_GATEWAY_URL"
 GITHUB_HOSTS: Final = (
     "github.com",
     "api.github.com",
@@ -295,11 +318,13 @@ _REPO: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+")
 _BAD_REF: Final = re.compile(r"^-|[\s\x00-\x1f\x7f]")
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 #: Environment the sandbox's own processes need that `env -i` in the runner would otherwise drop:
-#: the path and E2B's proxy and CA settings. Read from the template at setup, before the agent
-#: exists, so the agent cannot have shaped it.
+#: the path, the agent's Docker socket and Chromium, and E2B's proxy and CA settings. Read from
+#: the template at setup, before the agent exists, so the agent cannot have shaped it.
 _SANDBOX_ENV: Final = frozenset(
     {
         "PATH",
+        "DOCKER_HOST",
+        "PLAYWRIGHT_BROWSERS_PATH",
         "NODE_EXTRA_CA_CERTS",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
@@ -464,8 +489,8 @@ class _RunState(BaseModel):
     stream_warnings: tuple[str, ...] = ()
     expected: tuple[ExpectedArtifact, ...] = ()
     #: What a resume repeats: the session's flags (no secret is ever an argument), the declared
-    #: MCP servers (header templates, never values), the egress hosts, and which project
-    #: secrets ride the proxy or the env file (names, never values).
+    #: MCP servers (header templates, never values), the egress hosts, and which secrets ride
+    #: the proxy or the env file (names, never values).
     spawn_argv: tuple[str, ...] = ()
     mcp: tuple[McpServerSpec, ...] = ()
     allow: tuple[str, ...] = ()
@@ -557,6 +582,18 @@ class _RunState(BaseModel):
     def _drop_retired(cls, data: Any) -> Any:
         return drop_retired(data, _RETIRED_KEYS)
 
+    @field_validator("secret_routes")
+    @classmethod
+    def _without_the_gateway_route(
+        cls, routes: tuple[SecretRoute, ...]
+    ) -> tuple[SecretRoute, ...]:
+        return tuple(route for route in routes if route.name != _RETIRED_ROUTED)
+
+    @field_validator("secret_env")
+    @classmethod
+    def _without_the_gateway_url(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(name for name in names if name != _RETIRED_EXPOSED)
+
 
 def _write_state(run_dir: Path, state: _RunState) -> None:
     target = run_dir / STATE_FILE
@@ -572,18 +609,46 @@ def _read_state(run_dir: Path, run_id: str) -> _RunState:
         raise UnknownRunError(f"no E2B run {run_id} under {run_dir}") from exc
 
 
-def _github_inject(token: str) -> dict[str, dict[str, str]]:
+def _github_inject(token: str, host: str = "github.com") -> dict[str, dict[str, str]]:
     """The run's GitHub token as the headers the proxy sets: git over HTTPS takes Basic auth,
-    the REST API a token. Neither reaches the sandbox."""
+    the REST API a token. Neither reaches the sandbox. An Enterprise Server answers git and
+    its API (`/api/v3`) on one host, and its API takes the same Basic auth."""
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    if host != "github.com":
+        return {host: {"Authorization": f"Basic {basic}"}}
     return {
         "github.com": {"Authorization": f"Basic {basic}"},
         "api.github.com": {"Authorization": f"token {token}"},
     }
 
 
-def _on_gitlab(git_host: str) -> bool:
-    return git_host not in ("", "github.com")
+def _refuse_private_ca(spec: RunSpec) -> None:
+    # A sandbox reaches the forge through E2B's egress, which trusts public CAs alone.
+    if spec.forge.ca_pem.strip():
+        raise SpawnError(
+            "This project's Git server uses a private CA, so it is on a private network an E2B "
+            "sandbox cannot reach. Run this project on a host runtime.",
+            reason=SpawnReason.CONFIG,
+        )
+
+
+def _forge_hosts(forge: RunForge) -> tuple[str, ...]:
+    """The forge hosts a sandbox reaches: an Enterprise Server's own host alone, never
+    github.com's."""
+    kind, host = forge
+    if kind == "github":
+        return GITHUB_HOSTS if host == "github.com" else (host,)
+    return (*GITHUB_HOSTS, host)
+
+
+def always_egress(harness: Harness, forge: RunForge) -> tuple[tuple[str, str], ...]:
+    """The hosts a sandbox run reaches whatever its project's egress list holds, each with what
+    it is for: the forge's and the CLI's."""
+    label = "GitLab" if forge[0] == "gitlab" else "GitHub"
+    return (
+        *((host, "GitHub" if host in GITHUB_HOSTS else label) for host in _forge_hosts(forge)),
+        *harness.egress,
+    )
 
 
 def _gitlab_inject(host: str, token: str) -> dict[str, dict[str, str]]:
@@ -635,7 +700,7 @@ def _with_routes(
                 f"on {route.host}",
                 reason=SpawnReason.CONFIG,
             )
-        headers[route.header] = value
+        headers[route.header] = f"{route.prefix}{value}"
     return dict(merged)
 
 
@@ -766,6 +831,7 @@ class E2bAdapter:
     # -- contract ------------------------------------------------------------------------
 
     async def spawn(self, run_spec: RunSpec) -> RunHandle:
+        _refuse_private_ca(run_spec)
         root = self._require_root()
         if self._client is None:
             raise SpawnError(
@@ -788,18 +854,19 @@ class E2bAdapter:
         _validate_workspace(run_spec)
         if run_spec.resume_from is not None:
             return await self._adopt(run_spec, run_spec.resume_from)
-        secrets = run_spec.resolved_secrets()  # the one sanctioned unwrap (contract.py)
+        # the one sanctioned unwrap (contract.py)
+        secrets = {**run_spec.resolved_secrets(), **forge_env(run_spec.forge)}
         session_id = str(uuid.uuid4())
         launch = harness.session_spawn(run_spec, secrets, self._auth_mode, session_id)
         token = secrets.get(ENV_GH_TOKEN, "") if run_spec.workspace.credential == "minted" else ""
-        git_host = secrets.get(ENV_GIT_HOST, "")
-        allow = self._allow(run_spec, git_host=git_host)
+        forge = run_forge(secrets)
+        allow = self._allow(run_spec, forge=forge)
         _check_routes(run_spec.secret_routes, allow)
         exposed = _exposed(run_spec.secret_env, secrets)
         policy = NetworkPolicy(
             allow=allow,
             inject=self._inject(
-                launch, token, git_host=git_host, routes=run_spec.secret_routes, values=secrets
+                launch, token, forge=forge, routes=run_spec.secret_routes, values=secrets
             ),
             public=run_spec.public,
         )
@@ -840,7 +907,8 @@ class E2bAdapter:
                 token,
                 run_spec.secret_routes,
                 bot_login=bot_login,
-                git_host=git_host,
+                forge=forge,
+                ticket=ticket_env(secrets),
             )
             agent_env |= config_env(pinned_config_sha(run_spec.workspace))
             await self._write_launch(sandbox, launch, agent_env, secrets, exposed=exposed)
@@ -889,7 +957,8 @@ class E2bAdapter:
                 raise SubstrateUnavailable(detail) from exc
             raise
 
-        self._supervise(run_dir, state, sandbox, git_env(secrets) if token else None)
+        probe_env = git_env(secrets) | ticket_env(secrets) if token else None
+        self._supervise(run_dir, state, sandbox, probe_env)
         return RunHandle(run_id=run_id, status=RunStatus.RUNNING)
 
     async def status(self, run_id: str) -> RunStatus:
@@ -1053,7 +1122,14 @@ class E2bAdapter:
         # The spawn's rule: a run that was never handed a GitHub token is not handed one now.
         token = values.get(ENV_GH_TOKEN, "") if ENV_GH_TOKEN in state.agent_env else ""
         bot_login = values.get(ENV_BOT_LOGIN) or state.bot_login
-        agent_env = state.agent_env | (agent_git_identity(bot_login) if bot_login else {})
+        # The ticket values are the fresh ones alone: a run spawned before them gets them, and
+        # one the fresh values leave out is not kept from an earlier segment.
+        kept = {key: value for key, value in state.agent_env.items() if key not in TICKET_ENV}
+        agent_env = (
+            kept
+            | ticket_env(values)
+            | (agent_git_identity(bot_login, run_forge(values)[1]) if bot_login else {})
+        )
         info = await self._renew_for(run_dir, state, info, RENEW_FLOOR)
         sandbox = await self._wake(state, self._max_session, info)
         # E2B counts its cap from the last wake, which a preview keeping the sandbox awake made.
@@ -1067,7 +1143,7 @@ class E2bAdapter:
                 inject=self._inject(
                     launch,
                     token,
-                    git_host=values.get(ENV_GIT_HOST, ""),
+                    forge=run_forge(values),
                     routes=state.secret_routes,
                     values=values,
                 ),
@@ -1098,7 +1174,8 @@ class E2bAdapter:
             # The launch's consent saw it reach its prompt, the only word that it waits there.
             state.signals.note_at_prompt(self._now())
         _write_state(run_dir, state)
-        self._supervise(run_dir, state, sandbox, git_env(values) if token else None)
+        probe_env = git_env(values) | ticket_env(values) if token else None
+        self._supervise(run_dir, state, sandbox, probe_env)
         return RunHandle(run_id=run_id, status=RunStatus.RUNNING)
 
     async def _adopt(self, spec: RunSpec, resume_from: ResumeFrom) -> RunHandle:
@@ -1125,11 +1202,12 @@ class E2bAdapter:
             raise SessionUnavailable(str(exc)) from exc
         run_id = _new_run_id(spec)
         session_id = resume_from.session_id
-        secrets = spec.resolved_secrets()  # the one sanctioned unwrap (contract.py)
+        # the one sanctioned unwrap (contract.py)
+        secrets = {**spec.resolved_secrets(), **forge_env(spec.forge)}
         launch = harness.session_adopt(spec, secrets, self._auth_mode, session_id, prev.segments)
         token = secrets.get(ENV_GH_TOKEN, "") if spec.workspace.credential == "minted" else ""
-        git_host = secrets.get(ENV_GIT_HOST, "")
-        allow = self._allow(spec, git_host=git_host)
+        forge = run_forge(secrets)
+        allow = self._allow(spec, forge=forge)
         _check_routes(spec.secret_routes, allow)
         # Before the wake: a resume or a preview of the earlier run is refused from here on.
         prev.continued_by = run_id
@@ -1171,7 +1249,7 @@ class E2bAdapter:
                 # agent's stop would cut is.
                 await _renew_preview(sandbox, prev)
             inject = self._inject(
-                launch, token, git_host=git_host, routes=spec.secret_routes, values=secrets
+                launch, token, forge=forge, routes=spec.secret_routes, values=secrets
             )
             policy = NetworkPolicy(allow=allow, inject=inject)
             await self._arm(sandbox, public_ports, policy)
@@ -1203,7 +1281,8 @@ class E2bAdapter:
                 token,
                 spec.secret_routes,
                 bot_login=bot_login,
-                git_host=git_host,
+                forge=forge,
+                ticket=ticket_env(secrets),
             )
             agent_env |= config_env(pinned_config_sha(spec.workspace))
             await self._write_launch(
@@ -1256,7 +1335,8 @@ class E2bAdapter:
             if refused is None:
                 raise
             raise refused from exc
-        self._supervise(run_dir, state, sandbox, git_env(secrets) if token else None)
+        probe_env = git_env(secrets) | ticket_env(secrets) if token else None
+        self._supervise(run_dir, state, sandbox, probe_env)
         prev.kept = False
         if carried is not None:
             # Only once the new run holds it: an adoption undone before this parks the preview,
@@ -1381,7 +1461,7 @@ class E2bAdapter:
                 f"build {pin} has not passed the session smoke, so its CLI's session log is "
                 "unproven: run `uv run python -m orchestrator.e2b_template --interactive-smoke "
                 f"{pin}` with the team's E2B_API_KEY and the model key the smoke bills, or "
-                "choose a build the Runtime page marks verified"
+                "choose a build under Ready in the Runtime page's template picker"
             )
         self._verified_builds.add(pin)
         return None
@@ -2218,12 +2298,10 @@ class E2bAdapter:
 
     # -- sandbox work ----------------------------------------------------------------------
 
-    def _allow(self, spec: RunSpec, *, git_host: str) -> tuple[str, ...]:
+    def _allow(self, spec: RunSpec, *, forge: RunForge) -> tuple[str, ...]:
         mcp_hosts = [urlsplit(server.url or "").hostname or "" for server in spec.mcp]
         hosts = [
-            *GITHUB_HOSTS,
-            git_host,
-            *self.harness.egress_hosts,
+            *(host for host, _ in always_egress(self.harness, forge)),
             *mcp_hosts,
             *spec.egress,
             *self._egress,
@@ -2235,12 +2313,13 @@ class E2bAdapter:
         launch: Launch,
         token: str,
         *,
-        git_host: str,
+        forge: RunForge,
         routes: Sequence[SecretRoute] = (),
         values: Mapping[str, str] | None = None,
     ) -> dict[str, Mapping[str, str]]:
+        kind, host = forge
         credential = (
-            _gitlab_inject(git_host, token) if _on_gitlab(git_host) else _github_inject(token)
+            _gitlab_inject(host, token) if kind == "gitlab" else _github_inject(token, host)
         )
         inject = {**launch.inject, **(credential if token else {})}
         return _with_routes(inject, routes, values or {})
@@ -2356,13 +2435,14 @@ class E2bAdapter:
         return SpawnError(why, reason=SpawnReason.INFRASTRUCTURE)
 
     async def _install_scripts(self, sandbox: Sandbox) -> None:
-        """This adapter's constant scripts, written again on every use of a sandbox, so a
-        sandbox made by an older adapter still runs today's."""
+        """This adapter's constant scripts and the ticket command, written again on every use of
+        a sandbox, so a sandbox made by an older adapter still runs today's."""
         scripts = {path: text.encode() for path, text in SCRIPTS.items()}
+        scripts[TICKET_COMMAND] = ticket_script(_TICKET_INTERPRETER).encode()
         await sandbox.write_many({**scripts, TMUX_CONF: TMUX_LOCKDOWN.encode()})
         await _checked(
             sandbox,
-            f"chmod 755 {' '.join(SCRIPTS)} && chmod 644 {TMUX_CONF}",
+            f"chmod 755 {' '.join(scripts)} && chmod 644 {TMUX_CONF}",
             "installing the scripts",
         )
 
@@ -2373,7 +2453,7 @@ class E2bAdapter:
         setup = await sandbox.run(
             SETUP,
             envs={
-                "REPO": spec.workspace.repo,
+                "REMOTE": remote_url(spec.workspace.repo, run_forge(forge_env(spec.forge))[1]),
                 "BASE": spec.workspace.base,
                 **({"CONFIG_SHA": sha} if (sha := pinned_config_sha(spec.workspace)) else {}),
             },
@@ -2425,25 +2505,30 @@ class E2bAdapter:
         routes: Sequence[SecretRoute] = (),
         *,
         bot_login: str,
-        git_host: str,
+        forge: RunForge,
+        ticket: Mapping[str, str],
     ) -> dict[str, str]:
+        kind, host = forge
         env = {
             **sandbox_env,
             "HOME": AGENT_HOME,
             "USER": AGENT_USER,
             "LANG": "C.UTF-8",
             "GIT_TERMINAL_PROMPT": "0",
-            **agent_git_identity(bot_login),
+            **agent_git_identity(bot_login, host),
             **launch.env,
+            **ticket,
         }
-        if _on_gitlab(git_host):
+        if kind == "gitlab":
             env |= GLAB_QUIET_ENV
         if token:
             env[ENV_GH_TOKEN] = PLACEHOLDER_GH_TOKEN
-            if _on_gitlab(git_host):
-                env |= {"GITLAB_TOKEN": PLACEHOLDER_GITLAB_TOKEN, "GITLAB_HOST": git_host}
+            if kind == "gitlab":
+                env |= {"GITLAB_TOKEN": PLACEHOLDER_GITLAB_TOKEN, "GITLAB_HOST": host}
+            elif host != "github.com":
+                env |= {"GH_HOST": host, "GH_ENTERPRISE_TOKEN": PLACEHOLDER_GH_TOKEN}
         _refuse_shadowing((route.name for route in routes), env)
-        env |= dict.fromkeys((route.name for route in routes), PLACEHOLDER_ROUTED)
+        env |= {route.name: route.placeholder or PLACEHOLDER_ROUTED for route in routes}
         return env
 
     async def _write_files(
@@ -2473,11 +2558,12 @@ class E2bAdapter:
         # The environment is the one place a harness could leak a value into the sandbox's
         # process table and the run state; credentials go by proxy or file, never here.
         # `exposed` is the operator's exception: secrets the agent may read, written to the env
-        # file alone, never into `env`, which the run state keeps. The bot login and the git host
-        # travel with the secrets but are no credentials: the commit identity and glab's
-        # `GITLAB_HOST` are made of them.
+        # file alone, never into `env`, which the run state keeps. The bot login, the git host
+        # and the ticket values travel with the secrets but are no credentials: the commit
+        # identity, glab's `GITLAB_HOST` and gh's `GH_HOST` are made of the first two, and the
+        # agent's ticket command reads the last.
         credentials = [
-            value for key, value in secrets.items() if key not in (ENV_BOT_LOGIN, ENV_GIT_HOST)
+            value for key, value in secrets.items() if key not in _NOT_CREDENTIALS
         ]
         leaked = sorted(
             key

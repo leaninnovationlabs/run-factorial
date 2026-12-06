@@ -2,7 +2,9 @@
  * Every MCP token ever minted, the revoked and expired ones too: rows are never deleted, and a
  * revoked row is the record of who turned it off. Any signed-in person may revoke any token —
  * there are no roles (decision 12). Labels and client strings were typed by someone else, so
- * each is drawn as text, never as a link.
+ * each is drawn as text, never as a link. Inactive rows (revoked, expired, rotated) are hidden
+ * unless the person turns on Show inactive; a row revoked during this visit stays, with a note,
+ * until the page is left.
  */
 
 import { type RefObject, useEffect, useState } from "react";
@@ -19,6 +21,17 @@ import {
   Tooltip,
   VisuallyHidden,
 } from "../ui";
+
+/** The rows to draw, and how many inactive ones are hidden. */
+export function visibleTokens(
+  tokens: McpTokenRow[],
+  showInactive: boolean,
+  revokedThisVisit: ReadonlySet<number>,
+): { rows: McpTokenRow[]; hidden: number } {
+  if (showInactive) return { rows: tokens, hidden: 0 };
+  const rows = tokens.filter((t) => t.state === "active" || revokedThisVisit.has(t.id));
+  return { rows, hidden: tokens.length - rows.length };
+}
 
 export const ACCESS_LABELS: Record<McpTokenRow["access"], string> = {
   read: "Read",
@@ -76,8 +89,14 @@ const HEAD = [
 export function TokenTable({
   tokens,
   headingRef,
+  showInactive,
+  revokedThisVisit,
+  onRevoked,
 }: {
   tokens: McpTokenRow[];
+  showInactive: boolean;
+  revokedThisVisit: ReadonlySet<number>;
+  onRevoked: (id: number) => void;
   /** Where the focus goes after a revoke, since the button that had it is gone. */
   headingRef: RefObject<HTMLElement | null>;
 }) {
@@ -98,14 +117,22 @@ export function TokenTable({
       <DataTable
         label="MCP tokens"
         head={[...HEAD]}
-        rows={tokens}
+        rows={visibleTokens(tokens, showInactive, revokedThisVisit).rows}
         rowKey={(row) => row.id}
         emptyView={
-          <EmptyState
-            headingLevel={3}
-            header="No tokens yet"
-            description="Select New token to create one."
-          />
+          tokens.length > 0 ? (
+            <EmptyState
+              headingLevel={3}
+              header="No active tokens"
+              description="Turn on Show inactive to see revoked, expired and no longer valid tokens."
+            />
+          ) : (
+            <EmptyState
+              headingLevel={3}
+              header="No tokens yet"
+              description="Select New token to create one."
+            />
+          )
         }
         cells={(row) => ({
           token: (
@@ -135,7 +162,17 @@ export function TokenTable({
           ) : (
             <span className="text-subtle">Never</span>
           ),
-          state: <TokenState state={row.state} />,
+          state:
+            !showInactive && row.state !== "active" ? (
+              <span className="block">
+                <TokenState state={row.state} />
+                <span className="block text-body-sm text-subtle">
+                  Revoked, hidden when you leave
+                </span>
+              </span>
+            ) : (
+              <TokenState state={row.state} />
+            ),
           actions: row.state === "active" && (
             <Button
               spacing="compact"
@@ -161,6 +198,7 @@ export function TokenTable({
           onConfirm={() =>
             revoke.mutate(revoking.id, {
               onSuccess: () => {
+                onRevoked(revoking.id);
                 setRevoking(null);
                 setRevoked(true);
               },

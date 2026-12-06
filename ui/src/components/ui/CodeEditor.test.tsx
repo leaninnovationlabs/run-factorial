@@ -19,3 +19,31 @@ describe("CodeEditor", () => {
     expect(html).not.toContain("data-code-file");
   });
 });
+
+describe("CodeEditor's marked lines", () => {
+  const text = "a: 1\nb: 2\nc: 3\nd: 4\n";
+
+  it("tints the marked lines' numbers and draws their rows behind the text", () => {
+    const html = renderToString(
+      <CodeEditor label="f" value={text} marked={{ from: 2, to: 3, tone: "warning" }} />,
+    );
+    expect(html).toContain('data-marked-lines="2-3"');
+    // The numbers 2 and 3 carry the tint; 1 and 4 stay as they are.
+    expect(html.match(/<div class="[^"]*bg-diff-attention[^"]*">(\d+)<\/div>/g)).toHaveLength(2);
+    expect(html).toMatch(/<div>1<\/div>/);
+    expect(html).toMatch(/<div>4<\/div>/);
+  });
+
+  it("draws nothing behind the text with no lines marked", () => {
+    const html = renderToString(<CodeEditor label="f" value={text} />);
+    expect(html).not.toContain("data-marked-lines");
+    expect(html).not.toContain("bg-diff-");
+  });
+
+  it("marks an error in the diff's removed-line tint", () => {
+    const html = renderToString(
+      <CodeEditor label="f" value={text} marked={{ from: 1, to: 1, tone: "error" }} />,
+    );
+    expect(html).toContain("bg-diff-removed");
+  });
+});

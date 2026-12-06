@@ -21,7 +21,8 @@
  * and between them every row of buttons had two looks to choose from, the bare one reading as
  * plain text. Here `default` is the one everyday button, on a light wash of its own
  * (`--button-fill`). `ghost` stays bare, for a button that is an icon, a row or a place rather
- * than an action: a pager's page, a close.
+ * than an action: a pager's page, a close. `link` reads as a link in a sentence: it is for the
+ * lesser way beside a main choice, such as a form's other option, and is never in a row of buttons.
  */
 
 import { type ButtonHTMLAttributes, type MouseEvent, type ReactNode, type Ref, useId } from "react";
@@ -31,7 +32,7 @@ import { type Glyph, Icon } from "./icons";
 import { SpinnerGlyph } from "./SpinnerGlyph";
 import { Tooltip } from "./Tooltip";
 
-export type ButtonAppearance = "default" | "primary" | "ghost" | "warning" | "danger";
+export type ButtonAppearance = "default" | "primary" | "ghost" | "warning" | "danger" | "link";
 export type ButtonSpacing = "default" | "compact" | "small";
 
 const BASE =
@@ -52,7 +53,16 @@ const SQUARE: Record<ButtonSpacing, string> = {
   small: "size-6 text-body-sm",
 };
 
-const APPEARANCE: Record<ButtonAppearance, string> = {
+const LINK =
+  "relative inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-sm text-left font-medium underline underline-offset-2 transition-colors select-none";
+
+const LINK_TEXT: Record<ButtonSpacing, string> = {
+  default: "text-body",
+  compact: "text-body",
+  small: "text-body-sm",
+};
+
+const APPEARANCE: Record<Exclude<ButtonAppearance, "link">, string> = {
   default:
     "border-transparent bg-button text-default hover:bg-button-hovered active:bg-button-pressed",
   primary:
@@ -96,6 +106,16 @@ export function buttonLook({
   shouldFitContainer = false,
   square = false,
 }: Look & { square?: boolean }): string {
+  if (appearance === "link") {
+    return cx(
+      LINK,
+      LINK_TEXT[spacing],
+      isDisabled
+        ? "cursor-not-allowed text-disabled"
+        : "cursor-pointer text-default hover:text-subtle",
+      shouldFitContainer && "w-full",
+    );
+  }
   return cx(
     BASE,
     square ? SQUARE[spacing] : SPACING[spacing],

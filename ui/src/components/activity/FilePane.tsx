@@ -45,7 +45,7 @@ export function FilePane({
   step: string;
   /** The paths the step left on its branch (`RunOutputs.changed_files`). */
   changed: ChangedFile[];
-  forge?: ForgeHost;
+  forge: ForgeHost;
 }) {
   const host = forgeName(forge);
   const [framed, setFramed] = useState(() => (file.url ? apiUrl(file.url) : null));

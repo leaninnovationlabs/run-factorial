@@ -7,6 +7,8 @@ when the conversation's owner approves it (`assistant/proposals.py`). Exit and i
 judged by their service at Approve, because `next_actions` never names them. A config commit
 also stores the branch head its diff was drawn against, so Approve refuses it once the branch
 has moved. A restart stores the lane head its preview was drawn against, for the same reason.
+An edit to a pending proposal (`edits.py`) re-runs the same check on the edited values and
+redraws the card from it.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from orchestrator.mcp_server.tokens import CHAT_SCOPE, WRITE_SCOPE
 from orchestrator.mcp_server.tools import ALL_TOOLS
 from orchestrator.mcp_server.tools.config import config_draft, forge_config_source
 from orchestrator.mcp_server.tools.controls import require_run, ticket_ref
+from orchestrator.mcp_server.tools.projects import project_repos
 from orchestrator.mcp_server.tools.tickets import next_actions
 
 __all__ = ["PRECHECKS", "TWINS", "Checked", "ProposalOut", "twin_of"]
@@ -118,6 +121,7 @@ async def _restart(tc: ToolContext, args: Mapping[str, Any]) -> Checked:
         allow_current_pin=args["allow_current_pin"],
     )
     project = await tc.session.get_one(Project, ticket.project_id)
+    where = (await project_repos(tc.session, [ticket.project_id]))[ticket.project_id]
     found = await restart_preview(tc.session, ticket, await tc.repo_reader(project))
     if found.blockers:
         raise Invalid(
@@ -141,6 +145,7 @@ async def _restart(tc: ToolContext, args: Mapping[str, Any]) -> Checked:
             "close_prs": [_pr_card(pr) for pr in found.close_prs],
             "delete_branches": [untrusted(branch) for branch in found.delete_branches],
             "merged_outside": merged,
+            "pull_name": where.host.pull_name,
         },
         pinned={"process_version_id": target.id},
     )
@@ -149,7 +154,8 @@ async def _restart(tc: ToolContext, args: Mapping[str, Any]) -> Checked:
 def _next_action(tool: str) -> Precheck:
     async def check(tc: ToolContext, args: Mapping[str, Any]) -> Checked:
         ticket, row, preview = await _ticket(tc, args)
-        possible = next_actions(row, await current_run(tc.session, ticket))
+        where = (await project_repos(tc.session, [ticket.project_id]))[ticket.project_id]
+        possible = next_actions(row, await current_run(tc.session, ticket), where.host)
         if tool not in possible:
             raise Invalid(
                 f"{preview['ticket']} is {row.status}, so {tool} is not possible now.",
@@ -186,11 +192,14 @@ async def _diff(
     draft: ConfigDraft,
     would_write: list[PlannedWrite],
 ) -> str:
-    """The process file and every edited file against the base. A catalog file the draft adds
-    is new, and `would_write` already names it."""
+    """The process file, every edited file, and every file the draft carries a body for, against
+    the base. A catalog file taken without a body is left out: its body is not known here, and
+    `would_write` already names it."""
     listed = {entry.path for entry in await source.list_files(repo, base_sha)}
     after = {w.path: draft.content for w in would_write if w.origin == "process"}
+    after |= {f.path: f.body for f in draft.files if f.body is not None}
     after |= {edit.path: edit.body for edit in draft.edits}
+    after |= draft.created
     lines: list[str] = []
     for path in sorted(after):
         before = await source.read_file(repo, path, base_sha) if path in listed else ""
@@ -206,7 +215,7 @@ async def _diff(
 async def _config_commit(tc: ToolContext, args: Mapping[str, Any]) -> Checked:
     target = await resolve_project(tc.session, tc.organization_id, args["project"])
     source = await forge_config_source(tc, target)
-    draft = config_draft(args["content"], args["files"], args["edits"])
+    draft = config_draft(args["content"], args["files"], args["edits"], args.get("create"))
     check = await check_config(tc.session, source, target, draft, surface="chat")
     if check.errors:
         raise Invalid(
@@ -226,7 +235,8 @@ async def _config_commit(tc: ToolContext, args: Mapping[str, Any]) -> Checked:
             "diff": await _diff(
                 source, target.github_repo, check.base_sha, draft, check.would_write
             ),
-        },
+        }
+        | ({"message": args["message"]} if args.get("message") else {}),
         pinned={"expected_head": check.base_sha},
     )
 

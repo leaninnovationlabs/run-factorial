@@ -19,6 +19,8 @@ from githubkit.exception import RequestFailed
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.keys import KeyGrammar
+from orchestrator.adapters.registry import key_grammar, project_people, tracker_kind_for
 from orchestrator.api.deps import RepoReader
 from orchestrator.api.schemas import (
     PinOut,
@@ -28,7 +30,12 @@ from orchestrator.api.schemas import (
     RestartRunOut,
 )
 from orchestrator.api.services.actor import Actor
-from orchestrator.api.services.errors import Conflict, Invalid, NotFound, UpstreamFailed
+from orchestrator.api.services.errors import (
+    Conflict,
+    NotFound,
+    ServiceError,
+    UpstreamFailed,
+)
 from orchestrator.api.services.refs import current_run
 from orchestrator.api.services.results import RequestResult
 from orchestrator.api.services.tickets import (
@@ -49,8 +56,10 @@ from orchestrator.db.models import (
 from orchestrator.events import EventType, append
 from orchestrator.factorial.registry import lane_head
 from orchestrator.github import IssueState, PullRequestState
+from orchestrator.gitlab.client import GitLabError
 from orchestrator.worker.footprint import footprint
 from orchestrator.worker.restarts import pending_restart_request
+from orchestrator.worker.templates import ticket_values
 
 __all__ = ["pin_of", "request_restart", "restart_preview", "restart_target"]
 
@@ -173,25 +182,20 @@ async def restart_preview(
     """
     pinned = await _pinned(session, ticket)
     head = await lane_head(session, ticket.project_id, pinned.process_key)
-    repo = (
-        await session.execute(select(Project.github_repo).where(Project.id == ticket.project_id))
-    ).scalar_one()
-    if not ticket.external_key.isdigit():
-        raise Invalid(f"Ticket key {ticket.external_key!r} is not a GitHub issue number.")
-    observed = reader(repo, int(ticket.external_key))
+    project = await session.get_one(Project, ticket.project_id)
+    repo = project.github_repo
+    observed = reader(ticket.external_key)
     try:
         issue = await observed.issue()
         branches = await observed.branches()
         pulls = await observed.pull_requests()
     except RequestFailed as exc:
-        code = exc.response.status_code
-        message = f"Factorial couldn't read {repo}#{ticket.external_key} from GitHub (HTTP {code})."
-        if code == 404:
-            raise NotFound(message) from exc
-        raise UpstreamFailed(message) from exc
+        raise _unread(repo, ticket, "GitHub", exc.response.status_code) from exc
+    except GitLabError as exc:
+        raise _unread(repo, ticket, "GitLab", exc.status_code) from exc
     found = footprint(
         ProcessConfig.model_validate(pinned.content),
-        {"ticket": ticket.external_key, "ticket_owner": ticket.owner_at_admission, "repo": repo},
+        ticket_values(ticket, repo=repo, people=await project_people(session, project)),
         branches,
         pulls,
     )
@@ -207,8 +211,19 @@ async def restart_preview(
         close_prs=[_pr_out(pr) for pr in found.close],
         delete_branches=list(found.branches),
         merged_outside=[_pr_out(pr) for pr in found.merged_outside],
-        blockers=_blockers(ticket, pinned, head, issue),
+        # The reader read the issue, so the project's tracker is installed.
+        blockers=_blockers(
+            ticket, pinned, head, issue, key_grammar(await tracker_kind_for(session, project))
+        ),
     )
+
+
+def _unread(repo: str, ticket: Ticket, host: str, code: int | None) -> ServiceError:
+    message = (
+        f"Factorial couldn't read {repo}#{ticket.external_key} from {host} "
+        f"(HTTP {code or 'unknown'})."
+    )
+    return NotFound(message) if code == 404 else UpstreamFailed(message)
 
 
 def _run_out(run: StepRun) -> RestartRunOut:
@@ -224,6 +239,7 @@ def _blockers(
     pinned: ProcessVersion,
     head: ProcessVersion | None,
     issue: IssueState,
+    keys: KeyGrammar,
 ) -> list[RestartBlockerOut]:
     blockers: list[RestartBlockerOut] = []
     if ticket.status == TicketStatus.DONE:
@@ -244,7 +260,8 @@ def _blockers(
     if issue.state == "closed":
         blockers.append(
             RestartBlockerOut(
-                reason="issue_closed", detail=f"Issue #{issue.number} is closed. Reopen it first."
+                reason="issue_closed",
+                detail=f"Issue {keys.display(issue.key)} is closed. Reopen it first.",
             )
         )
     return blockers

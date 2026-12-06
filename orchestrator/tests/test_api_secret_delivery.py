@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.db.models import Project
 from orchestrator.secrets import store
+from orchestrator.settings import Settings
 from tests.api_harness import build_app, client_for, make_settings, seed_project
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
@@ -32,9 +33,13 @@ async def _project(session: AsyncSession, egress: Sequence[str]) -> Project:
 
 
 async def _put(
-    session: AsyncSession, auth: dict[str, str], project: Project, body: dict[str, str]
+    session: AsyncSession,
+    auth: dict[str, str],
+    project: Project,
+    body: dict[str, str],
+    settings: Settings | None = None,
 ) -> tuple[int, str]:
-    async with client_for(build_app(make_settings(), session)) as client:
+    async with client_for(build_app(settings or make_settings(), session)) as client:
         response = await client.put(
             f"/api/projects/{project.id}/secrets/{NAME}", headers=auth, json=body
         )
@@ -71,6 +76,18 @@ async def test_a_header_delivery_needs_one_of_the_projects_egress_hosts(
     assert "sentry.io" in text and "egress hosts" in text
     assert json.loads(text)["code"] == "egress_host", "so the page shows it on the host field"
     assert await store.list_names(async_session, project.id) == []
+
+
+async def test_a_header_delivery_may_name_one_of_the_deployment_s_egress_hosts(
+    auth: dict[str, str], async_session: AsyncSession, master_key: None
+) -> None:
+    """Every sandbox run reaches the deployment's hosts, so the project need not list one again."""
+    project = await _project(async_session, [])
+    settings = make_settings(allowed_egress=["registry.npmjs.org"])
+    body = HEADER | {"egress_host": "registry.npmjs.org"}
+    status, text = await _put(async_session, auth, project, body, settings)
+    assert status == 200, text
+    assert (await store.deliveries(async_session, project.id))[NAME].host == "registry.npmjs.org"
 
 
 async def test_a_wildcard_egress_host_covers_its_subdomains(
@@ -178,3 +195,20 @@ async def test_a_delivery_change_needs_a_stored_secret(
     project = await _project(async_session, ["backboard.railway.com"])
     status, _ = await _patch(async_session, auth, project, {"sandbox_delivery": "env"})
     assert status == 404
+
+
+async def test_a_header_never_rides_the_project_s_github_server_on_a_gitlab_forge(
+    auth: dict[str, str], async_session: AsyncSession, master_key: None
+) -> None:
+    project = await seed_project(async_session)
+    project.settings = {
+        "forge": "gitlab",
+        "gitlab": {"base_url": "https://gitlab.corp.example"},
+        "github": {"base_url": "https://ghe.corp.example"},
+        "egress_allowlist": ["ghe.corp.example", "gitlab.corp.example"],
+    }
+    await async_session.flush()
+    for host in ("ghe.corp.example", "gitlab.corp.example"):
+        status, text = await _put(async_session, auth, project, HEADER | {"egress_host": host})
+        assert status == 422, (host, text)
+        assert "own forge credential" in text

@@ -11,7 +11,13 @@ same thing:
 * an agent run's repo-scoped token, minted fresh per run with that agent's own permission request
   and never cached (design.md §7.1 items 3 and 5). GitHub caps installation tokens at one hour,
   and the worker renews a live session's token before then (rollover, decision 56), so a run
-  must never inherit a token that is already half spent.
+  must never inherit a token that is already half spent. The client holds each run's current
+  token and revokes it when the run ends or a renewal replaces it (decision 106).
+
+Mode `factorial` mints both with the deployment's own App key, which reaches every installation
+of that App. So each mint names the repository IDs the project proved, the reply must name
+exactly those repositories, an installation is never looked up, and any other repository is
+refused before GitHub is called.
 
 A token connection has neither: every call, and every run, uses the stored token, which never
 expires on GitHub's clock (`RunToken.expires_at` is None).
@@ -30,6 +36,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import ssl
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -39,15 +46,17 @@ from urllib.parse import urlsplit
 
 import httpx
 from githubkit import AppAuthStrategy, GitHub, TokenAuthStrategy
+from githubkit.cache import MemCacheStrategy
 from githubkit.exception import GitHubException, RateLimitExceeded, RequestError, RequestFailed
 from githubkit.retry import RetryOption, RetryServerError
 from githubkit_schemas.latest.types import AppPermissionsType
 from pydantic import BaseModel, SecretStr
 
 from orchestrator.backoff import ConnectionBackoff
-from orchestrator.github.connection import GitHubConnection
+from orchestrator.forge.host import GITHUB_ORIGIN, github_host, tls_verify
+from orchestrator.github.connection import GitHubConnection, copied_deployment_app
 
-#: GHES is out of scope; `api_url` exists so a test can point a client at a local server.
+#: github.com's API. A project on GitHub Enterprise Server reads its own from `connection.host`.
 GITHUB_API_URL: Final = "https://api.github.com"
 
 #: The per-run token's environment name: minted by the orchestrator, never stored, so never
@@ -64,10 +73,13 @@ __all__ = [
     "AppCredentialError",
     "AppNotInstalled",
     "ConnectionBackoff",
+    "ConnectionRefused",
     "GitHubClient",
     "InstallationAccess",
+    "NotTheAppOwners",
     "RateLimited",
     "ReadToken",
+    "RepositoryNotProven",
     "RunToken",
     "TokenScopeNotGranted",
     "check_granted",
@@ -155,12 +167,18 @@ class AppCredentialError(RuntimeError):
 
     Deliberately NOT classified, because escalating it would misdirect the fix: 403 on that route
     (a suspended installation or an org policy — an operator fixes it in GitHub's UI, not in the
-    connection), 5xx and timeouts (ordinary transient failure), and any failure on a route that
+    connection; the deployment's own App says when it is suspended, and that is held), 5xx and
+    timeouts (ordinary transient failure), and any failure on a route that
     is not the installation access-tokens endpoint.
 
     A `RuntimeError` subclass because `_PERMANENT_CONFIG_ERRORS` already carries bare
     `RuntimeError` for this family, so no failure boundary needs changing.
     """
+
+
+class ConnectionRefused(AppCredentialError):
+    """GitHub refuses the project's connection, not the ticket: the worker holds the ticket
+    instead of counting it toward quarantine, and it resumes once the connection works again."""
 
 
 class AppNotInstalled(AppCredentialError):
@@ -169,6 +187,27 @@ class AppNotInstalled(AppCredentialError):
     def __init__(self, app_id: str, owner: str) -> None:
         super().__init__(f"the GitHub App {app_id} is not installed on {owner}")
         self.owner = owner
+
+
+class NotTheAppOwners(AppNotInstalled, ConnectionRefused):
+    """A project's own connection holds the deployment's App, whose key reaches every customer,
+    and `repo` is not on the account that owns the App."""
+
+    def __init__(self, repo: str, owner: str) -> None:
+        RuntimeError.__init__(
+            self,
+            f"{repo} is not on {owner}, which owns this deployment's GitHub App. A project that "
+            "holds the App's own key reaches that account alone. Choose the Factorial GitHub App "
+            "on Git source",
+        )
+        self.owner = split_repo(repo)[0]
+
+
+class RepositoryNotProven(ConnectionRefused):
+    """The deployment's App may not act on this repository for this project."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__(f"{why}. Choose the repository again on Git source.")
 
 
 #: The module path every PyJWT exception lives under. Matched by module rather than by importing
@@ -180,10 +219,13 @@ _PYJWT_MODULE_ROOT: Final = "jwt."
 
 #: The routes whose 401 means the key is wrong: the mint, and the installation lookup that can
 #: precede it. Checked rather than assumed: a status-only rule would misread a 401 the moment
-#: another App-authenticated call was added inside the context manager.
+#: another App-authenticated call was added inside the context manager. A GitHub Enterprise
+#: Server serves the same routes under `/api/v3`.
 _APP_JWT_ROUTES: Final = re.compile(
-    r"/app/installations/\d+/access_tokens/?$|/repos/[^/]+/[^/]+/installation/?$"
+    r"^(?:/api/v3)?(?:/app/installations/\d+/access_tokens|/repos/[^/]+/[^/]+/installation)/?$"
 )
+
+_SHARED_APP_ROUTES: Final = re.compile(rf"{_APP_JWT_ROUTES.pattern}|^/app/installations/\d+/?$")
 
 #: Statuses on those routes that a retry cannot change. 401: the JWT signed but GitHub will not
 #: accept it — the key belongs to another App, or the App ID is wrong. 404: there is no such
@@ -193,12 +235,18 @@ _APP_CREDENTIAL_STATUSES: Final = {
     401: "GitHub refused the App JWT (401). The private key does not belong to the App ID of "
     "the project's GitHub connection, or that ID is wrong",
     404: "GitHub has no such installation (404). Save the project's GitHub connection again on "
-    "Ticket source, so Factorial reads the App's installations",
+    "Git source, so Factorial reads the App's installations",
+}
+
+_SHARED_APP_STATUSES: Final = {
+    401: "GitHub refused the deployment's GitHub App key (401). Its operator must replace it",
+    404: "The Factorial GitHub App is no longer installed on this repository's owner",
+    422: "GitHub refused the Factorial GitHub App's token request",
 }
 
 
 @contextmanager
-def _app_credential_faults_named() -> Iterator[None]:
+def _app_credential_faults_named(*, shared: bool = False) -> Iterator[None]:
     """Turn a deterministic App-credential fault into `AppCredentialError`.
 
     Wraps only the two `/app/...` calls that sign with the private key; everything else keeps the
@@ -207,14 +255,41 @@ def _app_credential_faults_named() -> Iterator[None]:
     `RequestFailed` is handled FIRST because it is a `RequestError` subclass: ordered the other
     way, a rejected-JWT 401 would fall into the cause-based arm, find `__cause__` None, and be
     re-raised as retryable.
+
+    `shared` is the deployment's own App, whose key no project can paste again. Its mint names
+    repository IDs, so a 422 is either one the installation does not hold, which a person chooses
+    again, or a permission it does not grant, which says nothing of the proof.
     """
     try:
         yield
     except RequestFailed as exc:
-        detail = _APP_CREDENTIAL_STATUSES.get(exc.response.status_code)
-        if detail is None or not _APP_JWT_ROUTES.search(urlsplit(str(exc.request.url)).path):
+        if (
+            shared
+            and exc.response.status_code == 403
+            and _APP_JWT_ROUTES.search(urlsplit(str(exc.request.url)).path)
+            # A 403 is also a rate limit: only GitHub's own words tell a suspension apart.
+            and "suspended" in (why := refusal_reason(exc)).lower()
+        ):
+            raise RepositoryNotProven(
+                f"The Factorial GitHub App is suspended on this repository's owner ({why}). An "
+                "owner of the account must unsuspend it on GitHub"
+            ) from exc
+        statuses = _SHARED_APP_STATUSES if shared else _APP_CREDENTIAL_STATUSES
+        detail = statuses.get(exc.response.status_code)
+        routes = _SHARED_APP_ROUTES if shared else _APP_JWT_ROUTES
+        if detail is None or not routes.search(urlsplit(str(exc.request.url)).path):
             raise
-        raise AppCredentialError(
+        if shared and exc.response.status_code != 401:
+            why = refusal_reason(exc)
+            if exc.response.status_code == 422 and "permission" in why.lower():
+                raise ConnectionRefused(
+                    f"{detail} ({why}). The App must hold the permission, and an owner of the "
+                    "account must accept it on GitHub"
+                ) from exc
+            if exc.response.status_code == 404 or "repositor" in why.lower():
+                raise RepositoryNotProven(f"{detail} ({why})") from exc
+            raise ConnectionRefused(f"{detail} ({why})") from exc
+        raise (ConnectionRefused if shared else AppCredentialError)(
             f"{detail}. Retrying won't help, because GitHub refuses the same key and installation "
             "again"
         ) from exc
@@ -223,10 +298,15 @@ def _app_credential_faults_named() -> Iterator[None]:
         if module != "jwt" and not module.startswith(_PYJWT_MODULE_ROOT):
             raise
         cause = exc.__cause__
+        if shared:
+            raise ConnectionRefused(
+                "the deployment's GitHub App private key could not sign the App JWT "
+                f"({type(cause).__name__}). Its operator must replace it. Retrying won't help"
+            ) from exc
         raise AppCredentialError(
             "the GitHub App private key is present but unusable: it could not sign the App JWT "
             f"({type(cause).__name__}: {cause}). Paste the App's private key again in the "
-            "project's GitHub connection on Ticket source. Retrying won't help, because the same "
+            "project's GitHub connection on Git source. Retrying won't help, because the same "
             "key fails the same way"
         ) from exc
 
@@ -365,6 +445,7 @@ class InstallationAccess:
     selection: str
     permissions: Mapping[str, str]
     repo_reachable: bool
+    web_origin: str = GITHUB_ORIGIN
 
     @property
     def settings_url(self) -> str:
@@ -377,10 +458,10 @@ class InstallationAccess:
         """
         if self.account_is_org:
             return (
-                f"https://github.com/organizations/{self.account}"
+                f"{self.web_origin}/organizations/{self.account}"
                 f"/settings/installations/{self.installation_id}"
             )
-        return f"https://github.com/settings/installations/{self.installation_id}"
+        return f"{self.web_origin}/settings/installations/{self.installation_id}"
 
 
 #: githubkit's default waits on a stalled connection for ever.
@@ -394,6 +475,8 @@ _RETRY_SERVER_ERROR: Final = RetryServerError(max_retry=2)
 
 _APP_LIMIT: Final = ("app",)
 _TOKEN_LIMIT: Final = ("token",)
+#: A revoke runs inside a tick's transaction, so a slow GitHub gets this long, once.
+REVOKE_TIMEOUT: Final = httpx.Timeout(5.0)
 
 
 class RateLimited(ConnectionBackoff):
@@ -418,12 +501,12 @@ class _PooledTransport(httpx.AsyncHTTPTransport):
 _PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
 
 
-def _pooled_transport() -> _PooledTransport | None:
+def _pooled_transport(verify: ssl.SSLContext | bool) -> _PooledTransport | None:
     """The shared transport, unless the environment configures a proxy: a client handed a
     transport skips httpx's own proxy rules, and only httpx applies them exactly."""
     if any(os.environ.get(name) or os.environ.get(name.upper()) for name in _PROXY_VARS):
         return None
-    return _PooledTransport()
+    return _PooledTransport(verify=verify)
 
 
 class GitHubClient:
@@ -434,20 +517,43 @@ class GitHubClient:
     (`assistant/github_token.py`): every call that needs one refuses.
     """
 
-    def __init__(
-        self, connection: GitHubConnection | None, *, api_url: str = GITHUB_API_URL
-    ) -> None:
+    def __init__(self, connection: GitHubConnection | None) -> None:
         self.connection = connection
-        self._api_url = api_url
+        host = connection.host if connection is not None else github_host(None)
+        self._api_url = host.api_url
+        self._web_origin = host.web_origin
+        self._verify = tls_verify(host)
         saved = connection.installations if connection else {}
         self._installations = {owner.lower(): n for owner, n in saved.items()}
+        #: The ones GitHub answered to this client, never a stored one.
+        self._looked_up: dict[str, int] = {}
         self._tokens: dict[int, tuple[str, datetime]] = {}
         #: Owner → (token, client): rebuilt when that owner's token changes.
         self._apis: dict[str, tuple[str, GitHub[TokenAuthStrategy]]] = {}
-        self._transport = _pooled_transport()
+        self._transport = _pooled_transport(self._verify)
+        #: Never githubkit's default, which is one per process and keys an App's signed JWT by App
+        #: ID alone: a project naming another's App ID with any key would act as that App.
+        self._githubkit_cache = MemCacheStrategy()
+        #: This App's ID and its owner's login, from GitHub: `app_identity`.
+        self._identity: tuple[str, str | None] | None = None
         #: Process memory, per credential (`_backoff_key`): GitHub limits each installation, the
         #: App's own JWT and each stored token apart, so one spent limit never holds another.
         self._backoff: dict[Hashable, datetime] = {}
+        #: Run id → (repo, the run's current minted token), revoked when the run ends or the token
+        #: is replaced. Process memory: a restart forgets them, and they die within the hour.
+        self._run_tokens: dict[int, tuple[str, SecretStr]] = {}
+
+    @property
+    def api_url(self) -> str:
+        return self._api_url
+
+    @property
+    def web_origin(self) -> str:
+        return self._web_origin
+
+    @property
+    def verify(self) -> ssl.SSLContext | bool:
+        return self._verify
 
     # --- rate limits --------------------------------------------------------------------------
 
@@ -496,8 +602,10 @@ class GitHubClient:
             auth,
             base_url=base_url or self._api_url,
             async_transport=self._transport,
+            ssl_verify=self._verify,
             timeout=GITHUB_TIMEOUT,
             auto_retry=self._retry(backoff),
+            cache_strategy=self._githubkit_cache,
             **extra,
         )
 
@@ -505,14 +613,12 @@ class GitHubClient:
 
     def _require_connection(self) -> GitHubConnection:
         if self.connection is None:
-            raise RuntimeError(
-                "this project has no GitHub connection: connect it on Ticket source"
-            )
+            raise RuntimeError("this project has no GitHub connection: connect it on Git source")
         return self.connection
 
     def _require_app(self) -> tuple[GitHubConnection, SecretStr]:
         connection = self._require_connection()
-        if connection.mode != "app" or connection.private_key is None:
+        if connection.mode == "token" or connection.private_key is None:
             raise RuntimeError("this GitHub connection is a token, not an App")
         return connection, connection.private_key
 
@@ -534,13 +640,100 @@ class GitHubClient:
             backoff=_APP_LIMIT,
         )
 
+    @property
+    def _shared(self) -> bool:
+        return self.connection is not None and self.connection.mode == "factorial"
+
+    def _proven(self, repos: Sequence[str]) -> dict[str, int]:
+        """`repos` with the repository IDs the project proved, or `RepositoryNotProven`."""
+        stored = self._require_connection().repositories
+        proven: dict[str, int] = {}
+        for repo in repos:
+            found = stored.get(repo.lower())
+            if found is None:
+                raise RepositoryNotProven(f"{repo} is not a repository this project chose")
+            proven[repo.lower()] = found
+        return proven
+
+    def _proven_on(self, installation: int) -> dict[str, int]:
+        """Every repository the project proved on one installation. Never empty: GitHub reads an
+        empty list as every repository the installation holds."""
+        found = {
+            repo: n
+            for repo, n in self._require_connection().repositories.items()
+            if self._installations.get(split_repo(repo)[0].lower()) == installation
+        }
+        if not found:
+            raise RepositoryNotProven("This project chose no repository on this installation")
+        return found
+
+    async def app_identity(self) -> tuple[str, str | None]:
+        """The App's ID and the login of the account that owns it, as the App itself reads them;
+        read once. No login for an App an enterprise owns. A key GitHub refuses is
+        `AppCredentialError`; any other failed read is raised as it came, for the caller to try
+        again, a dropped connection after one more try here."""
+        if self._identity is not None:
+            return self._identity
+        with _app_credential_faults_named(shared=self._shared):
+            try:
+                try:
+                    found = await self._authenticated_app()
+                except RequestFailed:
+                    raise
+                except RequestError as exc:
+                    if not isinstance(exc.__cause__, httpx.HTTPError):
+                        raise
+                    found = await self._authenticated_app()
+            except RequestFailed as exc:
+                # The mint would have said so, and is now never reached.
+                if exc.response.status_code not in (401, 404):
+                    raise
+                raise (ConnectionRefused if self._shared else AppCredentialError)(
+                    f"GitHub refused the App's own key ({exc.response.status_code}). The private "
+                    "key does not belong to the App ID of the project's GitHub connection, or "
+                    "that ID is wrong"
+                ) from exc
+        owner = found.get("owner") or {}
+        app_id, login = found.get("id"), owner.get("login")
+        if type(app_id) is not int:
+            raise AppCredentialError("GitHub answered GET /app with no ID")
+        self._identity = (str(app_id), login.lower() if isinstance(login, str) else None)
+        return self._identity
+
+    async def _authenticated_app(self) -> Any:
+        async with self._app_api() as app:
+            return (await app.rest.apps.async_get_authenticated()).json() or {}
+
+    async def _app_owner_for(self, repo: str) -> str | None:
+        """None for every connection but a project's own copy of the deployment's App; for that
+        one the App's owner, or `NotTheAppOwners` when `repo` is another account's."""
+        connection = self._require_connection()
+        deployment = copied_deployment_app(connection)
+        if deployment is None:
+            return None
+        app_id, owner = await self.app_identity()
+        if app_id != deployment:
+            return None
+        if not owner:
+            raise AppCredentialError("GitHub does not name the account that owns this App")
+        if split_repo(repo)[0].lower() != owner:
+            raise NotTheAppOwners(repo, owner)
+        return owner
+
     async def installation_for(self, repo: str) -> int:
-        """The App's installation on `repo`'s owner."""
+        """The App's installation on `repo`'s owner. The deployment's App is never looked up: an
+        installation made after the proof is another person's to grant."""
         connection, _key = self._require_app()
+        if self._shared:
+            self._proven([repo])
+        only_owner = await self._app_owner_for(repo)
         owner, name = split_repo(repo)
-        known = self._installations.get(owner.lower())
+        # One saved earlier through a moved repository's redirect could be a customer's.
+        known = (self._installations if only_owner is None else self._looked_up).get(owner.lower())
         if known is not None:
             return known
+        if self._shared:
+            raise RepositoryNotProven(f"This project holds no installation on {owner}")
         with _app_credential_faults_named():
             async with self._app_api() as app:
                 try:
@@ -549,8 +742,14 @@ class GitHubClient:
                     if exc.response.status_code != 404:
                         raise
                     raise AppNotInstalled(connection.app_id, owner) from exc
+        if only_owner is not None:
+            # GitHub redirects a moved repository's old name, so the answer may be another's.
+            answer: Any = resp.json()
+            account = (answer.get("account") or {}).get("login")
+            if str(account or "").lower() != only_owner:
+                raise NotTheAppOwners(repo, only_owner)
         found = resp.parsed_data.id
-        self._installations[owner.lower()] = found
+        self._looked_up[owner.lower()] = self._installations[owner.lower()] = found
         return found
 
     async def _installation_token(self, installation: int) -> str:
@@ -559,13 +758,18 @@ class GitHubClient:
         cached = self._tokens.get(installation)
         if cached is not None and datetime.now(UTC) < cached[1] - TOKEN_SAFETY_MARGIN:
             return cached[0]
-        with _app_credential_faults_named():
+        proven = self._proven_on(installation) if self._shared else {}
+        scope: dict[str, Any] = {"repository_ids": sorted(proven.values())} if proven else {}
+        with _app_credential_faults_named(shared=self._shared):
             async with self._app_api() as app:
                 resp = await app.rest.apps.async_create_installation_access_token(
                     installation,
                     permissions=APP_PERMISSIONS,
+                    **scope,
                 )
         minted = resp.parsed_data
+        if self._shared:
+            _check_repositories(proven, minted.repositories)
         self._tokens[installation] = (minted.token, _parse_expiry(minted.expires_at))
         return minted.token
 
@@ -591,7 +795,7 @@ class GitHubClient:
 
     async def describe_app(self) -> str:
         """The App's bot login, `{slug}[bot]`."""
-        with _app_credential_faults_named():
+        with _app_credential_faults_named(shared=self._shared):
             async with self._app_api() as app:
                 data = (await app.rest.apps.async_get_authenticated()).parsed_data
         slug = getattr(data, "slug", None)
@@ -621,7 +825,7 @@ class GitHubClient:
         """
         owner, name = split_repo(repo)
         installation = await self.installation_for(repo)
-        with _app_credential_faults_named():
+        with _app_credential_faults_named(shared=self._shared):
             async with self._app_api() as app:
                 data = (await app.rest.apps.async_get_installation(installation)).parsed_data
 
@@ -649,6 +853,7 @@ class GitHubClient:
                 if isinstance(level, str)
             },
             repo_reachable=reachable,
+            web_origin=self._web_origin,
         )
 
     async def mint_run_token(self, repo: str, permissions: Mapping[str, str]) -> RunToken:
@@ -670,8 +875,63 @@ class GitHubClient:
         stored = self._stored_token()
         if stored is not None:
             return RunToken(token=SecretStr(stored), expires_at=None, repo=repo)
+        if self._shared and repo.lower() != self._require_connection().code_repository:
+            # A process names its own `workspace.repo`, and can name the intake repository.
+            raise RepositoryNotProven(f"{repo} is not this project's code repository")
         token, expires_at = await self._mint_scoped([repo], permissions)
         return RunToken(token=token, expires_at=expires_at, repo=repo)
+
+    async def hold_run_token(self, repo: str, run_id: int, token: SecretStr) -> None:
+        """Record `token` as the run's current one, revoking the one it replaces."""
+        replaced = self._run_tokens.get(run_id)
+        self._run_tokens[run_id] = (repo, token)
+        if replaced is not None:
+            await self._revoke_quietly(*replaced)
+
+    async def release_run_token(self, run_id: int) -> None:
+        held = self._run_tokens.pop(run_id, None)
+        if held is not None:
+            await self._revoke_quietly(*held)
+
+    async def release_run_tokens_except(self, repo: str | None, keep: frozenset[int]) -> int:
+        """Revoke every token held for a run on `repo` (None: any) that is not in `keep`; how
+        many. Scoped to the repo: one client can serve several projects, whose runs `keep` does
+        not name."""
+        gone = [
+            run_id
+            for run_id, (held_repo, _) in self._run_tokens.items()
+            if run_id not in keep and (repo is None or held_repo.lower() == repo.lower())
+        ]
+        for run_id in gone:
+            await self.release_run_token(run_id)
+        return len(gone)
+
+    async def _revoke_quietly(self, repo: str, token: SecretStr) -> None:
+        """Best effort: a token left alive dies within its hour, and a run's end must not wait."""
+        try:
+            await self.revoke_run_token(token, repo=repo)
+        except Exception:
+            logger.warning("could not revoke a run's GitHub token on %s", repo, exc_info=True)
+
+    async def revoke_run_token(self, token: SecretStr, *, repo: str) -> None:
+        """Revoke a minted run token, authenticated by the token itself, once and briefly: it
+        spends the installation's limit, and a tick waits on it. GitHub answers 204, or 401 for
+        a token already dead; either way it no longer works."""
+        limit = self._backoff_key(repo)
+        self._check_backoff(limit)
+        async with GitHub(
+            token.get_secret_value(),
+            base_url=self._api_url,
+            async_transport=self._transport,
+            ssl_verify=self._verify,
+            timeout=REVOKE_TIMEOUT,
+            auto_retry=False,
+        ) as gh:
+            try:
+                await gh.rest.apps.async_revoke_installation_access_token()
+            except RequestFailed as exc:
+                if exc.response.status_code != 401:
+                    raise
 
     async def mint_read_token(self, repos: Sequence[str]) -> ReadToken:
         """A read-only token over `repos`, one installation's, for the assistant (§7.18). Never
@@ -688,18 +948,46 @@ class GitHubClient:
         token, expires_at = await self._mint_scoped(repos, READ_PERMISSIONS)
         return ReadToken(token=token, expires_at=expires_at, repos=tuple(repos))
 
+    async def confirm_repositories(self) -> None:
+        """Ask GitHub, as the shared App, whether each repository of this connection is what it
+        says: on a live installation of this App that belongs to its owner, and the ID still under
+        its name. `RepositoryNotProven` when one is not."""
+        connection, _key = self._require_app()
+        by_owner: dict[str, list[str]] = {}
+        for repo in connection.repositories:
+            by_owner.setdefault(split_repo(repo)[0].lower(), []).append(repo)
+        for owner, repos in by_owner.items():
+            installation = await self.installation_for(repos[0])
+            with _app_credential_faults_named(shared=self._shared):
+                async with self._app_api() as app:
+                    found = (await app.rest.apps.async_get_installation(installation)).json()
+            account = found.get("account") or {}
+            if str(found.get("app_id")) != connection.app_id:
+                raise RepositoryNotProven(f"The installation on {owner} is another App's")
+            if found.get("suspended_at") is not None:
+                raise RepositoryNotProven(f"The Factorial GitHub App is suspended on {owner}")
+            if str(account.get("login") or "").lower() != owner:
+                raise RepositoryNotProven(f"The installation is not on {owner}")
+            await self._mint_scoped(repos, {"metadata": "read"})
+
     async def _mint_scoped(
         self, repos: Sequence[str], permissions: Mapping[str, str]
     ) -> tuple[SecretStr, datetime]:
         """A token on `repos`, all under one owner, with exactly `permissions`, or
         `TokenScopeNotGranted`."""
+        proven = self._proven(repos) if self._shared else {}
         installation = await self.installation_for(repos[0])
         target = ", ".join(repos)
-        with _app_credential_faults_named():
+        scope: dict[str, Any] = (
+            {"repository_ids": sorted(proven.values())}
+            if self._shared
+            else {"repositories": [split_repo(repo)[1] for repo in repos]}
+        )
+        with _app_credential_faults_named(shared=self._shared):
             async with self._app_api() as app:
                 resp = await app.rest.apps.async_create_installation_access_token(
                     installation,
-                    repositories=[split_repo(repo)[1] for repo in repos],
+                    **scope,
                     # UNCHECKED at the type level: `AppPermissionsType` is a TypedDict of literal
                     # levels and a `Mapping[str, str]` cannot be proven to satisfy it. A scope
                     # name this cast smuggles through is dropped client-side — githubkit
@@ -712,6 +1000,8 @@ class GitHubClient:
                     permissions=cast("AppPermissionsType", dict(permissions)),
                 )
         minted = resp.parsed_data
+        if self._shared:
+            _check_repositories(proven, minted.repositories)
         granted = _granted_permissions(minted.permissions)
         if violations := check_granted(permissions, granted):
             raise TokenScopeNotGranted(
@@ -746,6 +1036,20 @@ def _granted_permissions(granted: Any) -> dict[str, str]:
     if not isinstance(granted, BaseModel):
         return {}
     return {scope: level for scope, level in granted.model_dump().items() if isinstance(level, str)}
+
+
+def _check_repositories(requested: Mapping[str, int], granted: object) -> None:
+    """The repositories a shared App's token covers must be the proven ones, by ID and by name: a
+    repository renamed, or its name taken by a new one, is held until a person chooses again."""
+    found = (
+        {str(repo.full_name).lower(): int(repo.id) for repo in granted}
+        if isinstance(granted, list)
+        else {}
+    )
+    if found != dict(requested):
+        raise RepositoryNotProven(
+            f"GitHub's token does not cover exactly {', '.join(sorted(requested))}"
+        )
 
 
 def _format_scopes(scopes: Mapping[str, str]) -> str:

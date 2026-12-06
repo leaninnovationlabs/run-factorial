@@ -25,6 +25,8 @@ from orchestrator.db.models import (
     StepRun,
     StepRunStatus,
     Ticket,
+    TicketSource,
+    TicketSourceKind,
     TicketStatus,
 )
 from orchestrator.github import (
@@ -34,6 +36,8 @@ from orchestrator.github import (
     SnapshotState,
     StateSource,
 )
+from orchestrator.gitlab.client import GitLabError
+from orchestrator.settings import GitLabSettings
 from tests.api_harness import (
     TOKEN,
     build_app,
@@ -46,6 +50,8 @@ from tests.api_harness import (
 )
 from tests.members import ensure_member
 from tests.reconcile_world import _process
+from tests.reference_tracker import REFERENCE_KIND, ReferenceTracker, reference_entry
+from tests.tracker_entries import registered
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
 
@@ -304,7 +310,7 @@ def pull(
     )
 
 
-def preview_app(session: AsyncSession, reader: Callable[[str, int], StateSource]) -> FastAPI:
+def preview_app(session: AsyncSession, reader: deps.RepoReader) -> FastAPI:
     app = build_app(make_settings(), session)
     app.dependency_overrides[deps.repo_reader_dependency] = lambda: reader
     return app
@@ -314,7 +320,7 @@ async def _preview(
     session: AsyncSession,
     auth: dict[str, str],
     ticket: Ticket,
-    reader: Callable[[str, int], StateSource],
+    reader: deps.RepoReader,
 ) -> dict[str, Any]:
     async with client_for(preview_app(session, reader)) as client:
         response = await client.get(f"/api/tickets/{ticket.id}/restart/preview", headers=auth)
@@ -328,8 +334,7 @@ async def test_the_preview_lists_what_a_restart_cancels_closes_and_deletes(
     ticket, head = await behind(async_session)
     _add_run(async_session, ticket, 1, StepRunStatus.RUNNING)
     await async_session.flush()
-    repo = (await async_session.get_one(Project, ticket.project_id)).github_repo
-    seen: list[tuple[str, int]] = []
+    seen: list[str] = []
     reader = observed_repo(
         branches=[
             BranchState(name="main", sha="d" * 40),
@@ -356,8 +361,8 @@ async def test_the_preview_lists_what_a_restart_cancels_closes_and_deletes(
         "merged_outside": [],
         "blockers": [],
     }
-    # Where the worker observes: the project's repo, under the ticket's own issue number.
-    assert seen == [(repo, 12)]
+    # The ticket's own key. Where each side is read is the bindings' (`test_project_bindings`).
+    assert seen == ["12"]
 
 
 async def test_a_parked_session_is_abandoned_rather_than_cancelled(
@@ -408,6 +413,25 @@ async def test_the_preview_names_what_refuses_the_restart(
     ]
 
 
+async def test_the_preview_names_a_closed_ticket_as_its_tracker_does(
+    async_session: AsyncSession, auth: dict[str, str]
+) -> None:
+    project = await seed_project(async_session)
+    async_session.add(TicketSource(project_id=project.id, kind=REFERENCE_KIND, external_ref="REF"))
+    await async_session.flush()
+    ticket = await seed_ticket(async_session, project, step="plan", external_key="REF-12")
+    pinned = await async_session.get_one(ProcessVersion, ticket.process_version_id)
+    pinned.content = _process("p").model_dump(mode="json", by_alias=True)
+    await async_session.flush()
+
+    with registered(reference_entry(ReferenceTracker())):
+        body = await _preview(async_session, auth, ticket, observed_repo(issue_state="closed"))
+
+    assert "Issue REF-12 is closed. Reopen it first." in [
+        blocker["detail"] for blocker in body["blockers"]
+    ]
+
+
 async def test_a_retired_lane_has_no_target(
     async_session: AsyncSession, auth: dict[str, str]
 ) -> None:
@@ -439,11 +463,11 @@ class _GitHubDown(SnapshotState):
         raise RequestFailed(Response(raw, dict[str, Any]))
 
 
-def _github_down(repo: str, number: int) -> StateSource:
+def _github_down(key: str) -> StateSource:
     issue = IssueState(
-        number=number, title="", body="", state="open", labels=frozenset(), assignees=()
+        key=key, title="", body="", state="open", labels=frozenset(), assignees=()
     )
-    return _GitHubDown(repo=repo, issue_state=issue)
+    return _GitHubDown(repo="acme/app", issue_state=issue)
 
 
 async def test_the_preview_fails_when_github_does(
@@ -470,6 +494,101 @@ async def test_the_preview_needs_a_github_connection(
 
     assert response.status_code == 503
     assert "no GitHub connection" in response.json()["detail"]
+
+
+GITLAB_PULL_URL = "https://gitlab.test/group/app/-/merge_requests/5"
+
+
+class GitLabProject:
+    """A project's GitLab client over literals: issue 12 is open, and the repository holds the
+    ticket's branch and the merge request from it."""
+
+    settings = GitLabSettings(base_url="https://gitlab.test")
+
+    async def get(self, url: str, **params: object) -> object:
+        assert url.endswith(f"/issues/{KEY}"), url
+        return {"iid": int(KEY), "title": "Add a widget", "state": "opened"}
+
+    async def paginate(self, url: str, **params: object) -> list[object]:
+        if url.endswith("/repository/branches"):
+            return [{"name": SPEC, "commit": {"id": "c" * 40}}]
+        assert url.endswith("/merge_requests"), url
+        return [
+            {
+                "iid": 5,
+                "state": "opened",
+                "source_branch": SPEC,
+                "target_branch": "main",
+                "sha": "c" * 40,
+                "web_url": GITLAB_PULL_URL,
+            }
+        ]
+
+
+class _GitLabDown(GitLabProject):
+    async def paginate(self, url: str, **params: object) -> list[object]:
+        raise GitLabError(f"GitLab GET {url} failed: 502", status_code=502)
+
+
+async def on_gitlab(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, gitlab: GitLabProject | None
+) -> Ticket:
+    """`behind`, on a project whose issues and code are on GitLab, reached through `gitlab`. It
+    has no GitHub connection, as no GitLab project has."""
+    ticket, _ = await behind(session)
+    source = await session.get_one(TicketSource, ticket.ticket_source_id)
+    source.kind = TicketSourceKind.GITLAB
+    await session.flush()
+
+    async def project_client(_session: AsyncSession, _project: Project) -> GitLabProject | None:
+        return gitlab
+
+    monkeypatch.setattr("orchestrator.gitlab.project_client.client_for_project", project_client)
+    return ticket
+
+
+async def test_the_preview_reads_a_gitlab_project_from_gitlab(
+    async_session: AsyncSession, auth: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ticket = await on_gitlab(async_session, monkeypatch, GitLabProject())
+
+    async with client_for(build_app(make_settings(), async_session)) as client:
+        response = await client.get(f"/api/tickets/{ticket.id}/restart/preview", headers=auth)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["delete_branches"] == [SPEC]
+    assert body["close_prs"] == [
+        {"number": 5, "url": GITLAB_PULL_URL, "head": SPEC, "base": "main"}
+    ]
+    assert body["blockers"] == []
+
+
+async def test_the_preview_of_a_gitlab_project_fails_when_gitlab_does(
+    async_session: AsyncSession, auth: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """502, as when GitHub fails: a 500 would read as a fault of Factorial's own."""
+    ticket = await on_gitlab(async_session, monkeypatch, _GitLabDown())
+
+    async with client_for(build_app(make_settings(), async_session)) as client:
+        response = await client.get(f"/api/tickets/{ticket.id}/restart/preview", headers=auth)
+
+    assert response.status_code == 502
+    assert "from GitLab (HTTP 502)" in response.json()["detail"]
+
+
+async def test_the_preview_of_a_gitlab_project_needs_gitlab_configured(
+    async_session: AsyncSession, auth: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal names the host the project is on: a GitLab project has no GitHub connection
+    to make."""
+    ticket = await on_gitlab(async_session, monkeypatch, None)
+
+    async with client_for(build_app(make_settings(), async_session)) as client:
+        response = await client.get(f"/api/tickets/{ticket.id}/restart/preview", headers=auth)
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == deps.GITLAB_NOT_CONFIGURED
 
 
 # ----------------------------------------------------------------------------- the ticket detail

@@ -41,6 +41,15 @@ function page(load: Loader): AppRoute["page"] {
   return { Component: lazy(load), load };
 }
 
+/** The billing package's pages (`src/billing`), private and possibly absent: a page missing
+ *  there is no route and no navigation item. */
+const BILLING_PAGES = import.meta.glob<{ default: ComponentType }>("../../billing/*Page.tsx");
+
+function billingRoute(file: string, route: Omit<AppRoute, "page">): AppRoute[] {
+  const load = BILLING_PAGES[`../../billing/${file}.tsx`];
+  return load ? [{ ...route, page: page(load) }] : [];
+}
+
 const PAGES = {
   overview: page(() =>
     import("../../pages/OverviewPage").then((m) => ({ default: m.OverviewPage })),
@@ -53,6 +62,11 @@ const PAGES = {
   ),
   projectDashboard: page(() =>
     import("../../pages/ProjectDashboardPage").then((m) => ({ default: m.ProjectDashboardPage })),
+  ),
+  initializeProject: page(() =>
+    import("../../pages/InitializeProjectPage").then((m) => ({
+      default: m.InitializeProjectPage,
+    })),
   ),
   projectTickets: page(() =>
     import("../../pages/ProjectTicketsPage").then((m) => ({ default: m.ProjectTicketsPage })),
@@ -88,10 +102,18 @@ const PAGES = {
 export const ROUTES: AppRoute[] = [
   { path: "/overview", page: PAGES.overview, width: "full", fill: true },
   { path: "/projects", page: PAGES.projects, width: "full" },
-  { path: "/projects/new", page: PAGES.newProject, width: "narrow", needs: "projects:manage" },
+  // As wide as the project's Git source page, whose fields it shares.
+  { path: "/projects/new", page: PAGES.newProject, width: "full", needs: "projects:manage" },
   // A project is a place with pages (tech-stack decision 69): its dashboard is its home.
   { path: "/projects/:projectId", page: PAGES.projectDashboard, width: "full" },
   { path: "/projects/:projectId/tickets", page: PAGES.projectTickets, width: "full" },
+  // Its gallery and preview want the width.
+  {
+    path: "/projects/:projectId/initialize",
+    page: PAGES.initializeProject,
+    width: "full",
+    needs: "projects:manage",
+  },
   {
     path: "/projects/:projectId/configuration",
     page: PAGES.projectConfiguration,
@@ -118,6 +140,9 @@ export const ROUTES: AppRoute[] = [
   },
   { path: "/account/mcp", page: PAGES.mcpAccess, width: "full", needs: "mcp_tokens:mint" },
   { path: "/settings", page: PAGES.settings, width: "full", needs: "assistant:configure" },
+  ...billingRoute("UsagePage", { path: "/usage", width: "full", needs: "org:read" }),
+  // Every reader sees the plan; the page keeps its buttons and invoices for owners.
+  ...billingRoute("BillingPage", { path: "/billing", width: "full", needs: "org:read" }),
   { path: "/members", page: PAGES.members, width: "full", needs: "members:invite" },
   {
     path: "/members/invite",

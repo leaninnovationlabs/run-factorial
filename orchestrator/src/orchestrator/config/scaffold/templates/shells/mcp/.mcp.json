@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "__NAME__": {
+      "type": "http",
+      "url": "https://mcp.example.com/__NAME__/mcp",
+      "headers": {
+        "Authorization": "Bearer {secrets.SERVICE_TOKEN}"
+      },
+      "factorial": {
+        "description": "Describe in one line what the server gives an agent",
+        "secrets": [
+          {
+            "key": "SERVICE_TOKEN",
+            "description": "API token for the server"
+          }
+        ],
+        "tools": [],
+        "required": true
+      }
+    }
+  }
+}

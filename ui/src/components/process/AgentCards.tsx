@@ -42,7 +42,7 @@ export function agentDetails(agent: AgentDetail, steps: string[]): string {
     `Model: ${agent.model ?? "the runtime's default"}`,
     `Limits: ${facts({ ...agent, model: null })}`,
     `Skills: ${listed([...agent.skills_shared, ...agent.skills_local])}`,
-    `MCP servers: ${listed([...agent.mcp_shared, ...agent.mcp_local])}`,
+    `MCP servers: ${listed(agent.mcp)}`,
     `Secrets: ${listed(agent.secrets)}`,
     `Permissions: ${permissions}`,
   ].join("\n");

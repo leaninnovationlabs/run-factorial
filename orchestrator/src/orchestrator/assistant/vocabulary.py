@@ -18,6 +18,7 @@ __all__ = [
     "ALL_ASSISTANT_OFFERS",
     "BACKENDS",
     "HOST_ROLE_MODE",
+    "MANAGED_MODE",
     "SLOT_PREFIX",
     "BackendVocab",
     "assistant_offer",
@@ -32,6 +33,8 @@ __all__ = [
 SLOT_PREFIX: Final = "assistant:"
 #: The auth mode with nothing stored: each turn's bearer is minted from the host's AWS role.
 HOST_ROLE_MODE: Final = "bedrock"
+#: The auth mode with nothing stored: each turn runs on the deployment's lent Claude key.
+MANAGED_MODE: Final = "managed"
 
 
 @dataclass(frozen=True)
@@ -54,8 +57,13 @@ BACKENDS: Final[Mapping[str, BackendVocab]] = {
         credentials={
             "api_key": "ANTHROPIC_API_KEY",
             "subscription": "CLAUDE_CODE_OAUTH_TOKEN",
+            MANAGED_MODE: "ANTHROPIC_API_KEY",
         },
-        default_models={"api_key": "claude-opus-5-5", "subscription": "claude-opus-5-5"},
+        default_models={
+            "api_key": "claude-opus-5-5",
+            "subscription": "claude-opus-5-5",
+            MANAGED_MODE: "claude-opus-5-5",
+        },
     ),
     "codex_cli": BackendVocab(
         kind="codex_cli",
@@ -125,9 +133,14 @@ def parse_credential_slot(name: str) -> tuple[str, str] | None:
 
 
 def stores_credential(kind: str, auth_mode: str) -> bool:
-    """Bedrock's bearer is minted from the host's role for each turn, so nothing is stored."""
+    """Bedrock's bearer is minted from the host's role for each turn, and the managed key is the
+    deployment's, so neither is stored."""
     vocab = BACKENDS.get(kind)
-    return vocab is not None and auth_mode in vocab.credentials and auth_mode != HOST_ROLE_MODE
+    return (
+        vocab is not None
+        and auth_mode in vocab.credentials
+        and auth_mode not in (HOST_ROLE_MODE, MANAGED_MODE)
+    )
 
 
 def takes_images(backend: str, auth_mode: str) -> bool:

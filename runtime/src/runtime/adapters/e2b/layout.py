@@ -150,6 +150,9 @@ INSPECT: Final = f"{BIN_DIR}/inspect.sh"
 VIEW_RUNNER: Final = f"{BIN_DIR}/view-runner.sh"
 INSPECT_STATUS: Final = f"{BIN_DIR}/inspect-status.sh"
 INSPECT_STOP: Final = f"{BIN_DIR}/inspect-stop.sh"
+#: `factorial-ticket` (decision 111), installed with the scripts but not one of `SCRIPTS`: it is
+#: Python, run by the template's own `python3`, and on the agent's PATH.
+TICKET_COMMAND: Final = "/usr/local/bin/factorial-ticket"
 #: The checkout's and the config dir's resolved paths, a line each: the CLI's trust seeds name
 #: them exactly, and both dirs are in the agent's home, which it can relink.
 REALPATHS: Final = f"readlink -f {WORKSPACE} {CONFIG_DIR}"
@@ -163,9 +166,10 @@ SETUP_CONFIG_FETCH_FAILED: Final = 3
 SETUP_SH: Final = f"""#!/bin/bash
 # Prepares a fresh sandbox: ensures the agent's uid and its membership of the group it shares the
 # checkout with the preview through, the root run dir, and the checkout at $BASE.
-# $REPO and $BASE arrive in the environment; $BASE may be a branch or a sha. $CONFIG_SHA, when
-# set, is the pinned config commit: its objects are fetched after the checkout (a second fetch
-# would move FETCH_HEAD), skipped when the clone already holds it.
+# $REMOTE (the repository's clone URL) and $BASE arrive in the environment; $BASE may be a
+# branch or a sha. $CONFIG_SHA, when set, is the pinned config commit: its objects are fetched
+# after the checkout (a second fetch would move FETCH_HEAD), skipped when the clone already
+# holds it.
 set -euo pipefail
 id {AGENT_USER} >/dev/null 2>&1 || useradd --create-home --shell /bin/bash {AGENT_USER}
 getent group {WORKSPACE_GROUP} >/dev/null || groupadd {WORKSPACE_GROUP}
@@ -174,7 +178,7 @@ install -d -o root -g root -m 755 {RUN_DIR}
 install -d -o {AGENT_USER} -g {AGENT_USER} -m 700 {CONFIG_DIR}
 cd {AGENT_HOME}
 as_agent() {{ runuser -u {AGENT_USER} -- "$@"; }}
-as_agent git clone --quiet --filter=blob:none --no-checkout "https://github.com/$REPO.git" \\
+as_agent git clone --quiet --filter=blob:none --no-checkout "$REMOTE" \\
   {WORKSPACE}
 cd {WORKSPACE}
 as_agent git fetch --quiet --filter=blob:none origin "$BASE"
@@ -904,7 +908,7 @@ SCRIPTS: Final = {
 #: SCRUB_SH and INSPECT_STOP_SH from their arguments. `SIGNAL` runs as the agent, under the
 #: agent's environment.
 SCRIPT_ENV: Final[dict[str, frozenset[str]]] = {
-    SETUP: frozenset({"REPO", "BASE", "CONFIG_SHA"}),
+    SETUP: frozenset({"REMOTE", "BASE", "CONFIG_SHA"}),
     STOP: frozenset(),
     SCRUB: frozenset(),
     PREVIEW: frozenset(),

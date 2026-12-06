@@ -12,9 +12,10 @@ import hashlib
 import hmac
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -26,10 +27,22 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.deps import (
-    config_source_dependency,
-    issue_reader_dependency,
+from orchestrator.adapters.keys import NUMERIC_KEYS, KeyGrammar
+from orchestrator.adapters.registry import (
+    TrackerEntry,
+    forge_kind_for,
+    forge_of,
+    tracker_kind_for,
 )
+from orchestrator.api.deps import (
+    ApiGitHub,
+    IssueReader,
+    config_source_dependency,
+    github_for_dependency,
+    issue_reader_dependency,
+    read_bindings,
+)
+from orchestrator.api.gate_pull import observed_gate_pull_request
 from orchestrator.api.routes import tickets as tickets_routes
 from orchestrator.api.services.assistant_settings import save_assistant_status
 from orchestrator.config import load_process
@@ -42,7 +55,9 @@ from orchestrator.db.models import (
     StepKind,
     StepRun,
     StepRunStatus,
+    Ticket,
     TicketSource,
+    TicketSourceKind,
     TicketStatus,
 )
 from orchestrator.events import EventType, UnsafeEventDetails, append
@@ -52,14 +67,18 @@ from orchestrator.github import (
     ContentsNotFound,
     IssueState,
     PullRequestState,
+    RepoContents,
 )
-from orchestrator.github.client import RateLimited
+from orchestrator.github.client import GitHubClient, RateLimited
+from orchestrator.secrets import store
+from orchestrator.settings import GitLabSettings
 from tests.api_harness import (
     APP_ID,
     TOKEN,
     WEBHOOK_SECRET,
     build_app,
     client_for,
+    ensure_ready_runtime,
     make_run,
     make_settings,
     seed_connected,
@@ -76,6 +95,9 @@ from tests.api_probes import (
     seed_probe_project,
 )
 from tests.paths import SAMPLE_PROCESS
+from tests.reconcile_world import _process
+from tests.reference_tracker import ReferenceTracker, reference_entry
+from tests.tracker_entries import SilentWebhook, registered
 
 pytestmark = [
     pytest.mark.usefixtures("master_key"),
@@ -92,6 +114,10 @@ API_ROUTES: list[tuple[str, str]] = [
     ("PUT", "/api/projects/1/github-connection"),
     ("GET", "/api/projects/1/ticket-source"),
     ("PUT", "/api/projects/1/ticket-source"),
+    ("PATCH", "/api/projects/1/tracker-users"),
+    ("GET", "/api/projects/1/tracker-connection"),
+    ("PUT", "/api/projects/1/tracker-connection"),
+    ("GET", "/api/trackers"),
     ("GET", "/api/projects/1/board"),
     ("GET", "/api/projects/1/tickets"),
     ("GET", "/api/projects/1/tickets/97"),
@@ -113,7 +139,9 @@ API_ROUTES: list[tuple[str, str]] = [
     ("GET", "/api/orgs"),
     ("GET", "/api/orgs/default"),
     ("PATCH", "/api/orgs/default"),
+    ("GET", "/api/orgs/default/github-app"),
     ("GET", "/api/orgs/default/projects"),
+    ("GET", "/api/orgs/default/projects/usage"),
     ("POST", "/api/orgs/default/projects"),
     ("GET", "/api/orgs/default/runtimes"),
     ("GET", "/api/orgs/default/overview"),
@@ -518,27 +546,57 @@ async def test_ticket_detail_by_external_key_is_the_by_id_detail(
 # stands for that read.
 
 
+@dataclass
+class _Tracker:
+    """A tracker whose ticket read answers `answer`, or raises it, recording in `seen` the
+    reference and key each read asked for."""
+
+    answer: IssueState | Exception | None
+    seen: list[tuple[str, str]] = field(default_factory=list)
+    keys: KeyGrammar = NUMERIC_KEYS
+
+    async def ticket(self, ref: str, key: str) -> IssueState | None:
+        self.seen.append((ref, key))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def ticket_href(self, ref: str, key: str) -> str:
+        return f"https://tracker.test/{ref}/{key}"
+
+
 def issue_app(
-    session: AsyncSession, answer: IssueState | Exception, seen: list[tuple[str, int]] | None = None
+    session: AsyncSession,
+    answer: IssueState | Exception | None,
+    seen: list[tuple[str, str]] | None = None,
+    *,
+    ref: str = "acme/app",
 ) -> FastAPI:
-    """`build_app` with the issue reader answering `answer` (or raising it), recording its
-    arguments in `seen` so a test can assert WHICH repo and issue were asked for."""
-
-    async def read_issue(repo: str, number: int) -> IssueState:
-        if seen is not None:
-            seen.append((repo, number))
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
+    """`build_app` with the issue reader a `_Tracker` at `ref`. Where a real reader's reference
+    comes from is `test_the_description_route_reads_the_issues_repository`'s."""
+    tracker = _Tracker(answer) if seen is None else _Tracker(answer, seen)
+    reader = IssueReader(tracker, ref)  # type: ignore[arg-type]
     app = build_app(make_settings(), session)
-    app.dependency_overrides[issue_reader_dependency] = lambda: read_issue
+    app.dependency_overrides[issue_reader_dependency] = lambda: reader
     return app
+
+
+async def _ticket_in(
+    session: AsyncSession, *, code: str, intake: str, key: str
+) -> tuple[Project, Ticket]:
+    """A ticket of the project whose code is in `code`, admitted from a ticket source that names
+    `intake`."""
+    project = await seed_project(session, code)
+    session.add(
+        TicketSource(project_id=project.id, kind=TicketSourceKind.GITHUB, external_ref=intake)
+    )
+    await session.flush()
+    return project, await seed_ticket(session, project, external_key=key)
 
 
 def an_issue(number: int = 204, body: str = "The remit-to address is wrong.") -> IssueState:
     return IssueState(
-        number=number,
+        key=str(number),
         title="Invoices show the wrong remit-to address",
         body=body,
         state="open",
@@ -551,34 +609,57 @@ def an_issue(number: int = 204, body: str = "The remit-to address is wrong.") ->
 async def test_ticket_issue_reads_the_project_repo_live(
     auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    """The description comes back verbatim, and it is fetched from `project.github_repo` under the
-    ticket's own key — the same pair `worker.reconcile` observes, and the same repo the dashboard
-    builds its issue links from."""
+    """The description comes back verbatim, read under the ticket's own key at the reader's
+    reference, with the tracker's own link to it."""
     project = await seed_project(async_session, repo="northwind/harbor-invoices")
     ticket = await seed_ticket(async_session, project, external_key="204")
-    # The two repos are the same field in every other fixture, which would make the assertion
-    # below true either way. Split them, so this pins `github_repo` and not just "some repo".
-    source = (
-        await async_session.execute(
-            select(TicketSource).where(TicketSource.project_id == project.id)
-        )
-    ).scalar_one()
-    source.external_ref = "northwind/intake"
-    await async_session.flush()
-    seen: list[tuple[str, int]] = []
+    seen: list[tuple[str, str]] = []
+    app = issue_app(async_session, an_issue(), seen, ref="northwind/harbor-invoices")
 
-    async with client_for(issue_app(async_session, an_issue(), seen)) as client:
+    async with client_for(app) as client:
         body = (await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)).json()
 
-    assert seen == [("northwind/harbor-invoices", 204)]
+    assert seen == [("northwind/harbor-invoices", "204")]
     assert body == {
         "ticket_id": ticket.id,
         "repo": "northwind/harbor-invoices",
-        "number": 204,
+        "key": "204",
         "title": "Invoices show the wrong remit-to address",
         "body": "The remit-to address is wrong.",
         "state": "open",
+        "url": "https://tracker.test/northwind/harbor-invoices/204",
     }
+
+
+@pytest.mark.postgres
+async def test_the_description_route_reads_the_issues_repository(
+    auth: dict[str, str], async_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the real reader: the issue is read at the ticket source's reference, and the
+    answer names that repository and links there, not to the code's."""
+    _, ticket = await _ticket_in(async_session, code="acme/app", intake="acme/issues", key="12")
+    tracker = _Tracker(replace(an_issue(12), title="From the issues repo"))
+
+    def registries(_github: object, *, gitlab: object = None) -> Any:
+        async def bound(_session: AsyncSession, _project: Project) -> object:
+            return tracker
+
+        async def forge(_session: AsyncSession, _project: Project) -> object:
+            return object()
+
+        return {"github": bound}, {"github": forge}
+
+    monkeypatch.setattr("orchestrator.api.deps.host_registries", registries)
+    async with client_for(build_app(make_settings(), async_session)) as client:
+        body = (await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)).json()
+
+    assert tracker.seen == [("acme/issues", "12")]
+    assert (body["repo"], body["key"], body["title"], body["url"]) == (
+        "acme/issues",
+        "12",
+        "From the issues repo",
+        "https://tracker.test/acme/issues/12",
+    )
 
 
 @pytest.mark.postgres
@@ -595,11 +676,13 @@ async def test_ticket_issue_is_not_served_from_a_stored_copy(
     ticket = await seed_ticket(async_session, project, external_key="7")
     bodies = iter(["before the edit", "after the edit"])
 
-    async def read_issue(repo: str, number: int) -> IssueState:
-        return an_issue(number=7, body=next(bodies))
+    class Edited(_Tracker):
+        async def ticket(self, ref: str, key: str) -> IssueState:
+            return an_issue(number=7, body=next(bodies))
 
+    reader = IssueReader(Edited(None), project.github_repo)  # type: ignore[arg-type]
     app = build_app(make_settings(), async_session)
-    app.dependency_overrides[issue_reader_dependency] = lambda: read_issue
+    app.dependency_overrides[issue_reader_dependency] = lambda: reader
     async with client_for(app) as client:
         first = (await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)).json()
         second = (await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)).json()
@@ -622,6 +705,8 @@ async def test_ticket_issue_uses_gitlab_without_calling_the_github_reader(
     await async_session.flush()
 
     class Client:
+        settings = GitLabSettings(base_url="https://gitlab.test")
+
         async def get(self, path: str, **params: object) -> object:
             assert path == "/projects/group%2Fapp/issues/40"
             return {
@@ -640,11 +725,11 @@ async def test_ticket_issue_uses_gitlab_without_calling_the_github_reader(
         "orchestrator.gitlab.project_client.client_for_project", project_client
     )
 
-    async def github_reader(repo: str, number: int) -> IssueState:
+    async def no_github(project: Project) -> ApiGitHub | None:
         raise AssertionError("GitHub must not be called for a GitLab ticket")
 
     app = build_app(make_settings(), async_session)
-    app.dependency_overrides[issue_reader_dependency] = lambda: github_reader
+    app.dependency_overrides[github_for_dependency] = lambda: no_github
     async with client_for(app) as client:
         response = await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)
 
@@ -657,20 +742,22 @@ async def test_ticket_issue_separates_a_missing_ticket_from_a_missing_issue(
     auth: dict[str, str], async_session: AsyncSession
 ) -> None:
     """Both are 404s, and the detail is what tells an operator which one happened: a ticket this
-    orchestrator never admitted, or an issue GitHub will not hand over any more."""
+    orchestrator never admitted, or an issue GitHub will not hand over any more, whether the
+    tracker says so as no ticket or as an HTTP 404."""
     project = await seed_project(async_session, repo="northwind/harbor-invoices")
     ticket = await seed_ticket(async_session, project, external_key="204")
+    repo = "northwind/harbor-invoices"
 
-    async with client_for(issue_app(async_session, an_issue())) as client:
+    async with client_for(issue_app(async_session, an_issue(), ref=repo)) as client:
         unknown = await client.get("/api/tickets/999999999/issue", headers=auth)
     assert unknown.status_code == 404
     assert unknown.json()["detail"] == "Ticket not found."
 
-    gone = _a_request_failed(404)
-    async with client_for(issue_app(async_session, gone)) as client:
-        response = await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)
-    assert response.status_code == 404
-    assert "northwind/harbor-invoices" in response.json()["detail"]
+    for gone in (None, _a_request_failed(404)):
+        async with client_for(issue_app(async_session, gone, ref=repo)) as client:
+            response = await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)
+        assert response.status_code == 404
+        assert repo in response.json()["detail"]
 
 
 @pytest.mark.postgres
@@ -708,22 +795,6 @@ async def test_ticket_issue_answers_503_with_retry_after_while_github_s_limit_is
 
 
 @pytest.mark.postgres
-async def test_ticket_issue_refuses_a_key_that_is_not_an_issue_number(
-    auth: dict[str, str], async_session: AsyncSession
-) -> None:
-    """`external_key` is free text and a future source kind may not number its tickets. That is a
-    422 naming the key, never an unhandled `int()` surfacing as a 500."""
-    project = await seed_project(async_session)
-    ticket = await seed_ticket(async_session, project, external_key="PROJ-14")
-
-    async with client_for(issue_app(async_session, an_issue())) as client:
-        response = await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)
-
-    assert response.status_code == 422
-    assert "PROJ-14" in response.json()["detail"]
-
-
-@pytest.mark.postgres
 async def test_ticket_issue_fails_closed_without_a_github_connection(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
@@ -754,11 +825,87 @@ async def test_a_gate_pull_request_github_cannot_list_is_no_live_pick(
         raise _a_request_failed(502)
 
     monkeypatch.setattr(tickets_routes, "observed_gate_pull_request", unavailable)
-    async with client_for(build_app(make_settings(), async_session)) as client:
+    async with client_for(_connected_app(async_session)) as client:
         response = await client.get(f"/api/tickets/{ticket.id}/gate-pull-request", headers=auth)
 
     assert response.status_code == 200
     assert response.json()["number"] is None
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("kind", [TicketSourceKind.GITHUB, TicketSourceKind.GITLAB])
+async def test_ticket_issue_refuses_a_key_that_is_not_an_issue_number(
+    kind: str, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """Both forges read an issue by number. A key that is not one answers 422 naming the key,
+    never an `int()` failure surfacing as a 500."""
+    project = await seed_project(async_session)
+    ticket = await seed_ticket(async_session, project, external_key="REF-12")
+    source = (
+        await async_session.execute(
+            select(TicketSource).where(TicketSource.project_id == project.id)
+        )
+    ).scalar_one()
+    source.kind = kind
+    await async_session.flush()
+
+    async with client_for(issue_app(async_session, an_issue())) as client:
+        response = await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)
+
+    assert response.status_code == 422
+    assert "REF-12" in response.json()["detail"]
+
+
+class _RefKeys:
+    def parse(self, text: str) -> str | None:
+        return text if text.startswith("REF-") else None
+
+
+@pytest.mark.postgres
+async def test_ticket_issue_takes_a_key_its_trackers_grammar_reads(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The tracker's grammar decides what a key is, not the issue-number shape of GitHub's."""
+    project = await seed_project(async_session)
+    ticket = await seed_ticket(async_session, project, external_key="REF-12")
+    tracker = _Tracker(replace(an_issue(), key="REF-12"), keys=_RefKeys())  # type: ignore[arg-type]
+    reader = IssueReader(tracker, "REF")  # type: ignore[arg-type]
+    app = build_app(make_settings(), async_session)
+    app.dependency_overrides[issue_reader_dependency] = lambda: reader
+
+    async with client_for(app) as client:
+        response = await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)
+
+    assert response.status_code == 200, response.text
+    assert (response.json()["key"], response.json()["url"]) == (
+        "REF-12",
+        "https://tracker.test/REF/REF-12",
+    )
+
+
+@pytest.mark.postgres
+async def test_a_gate_lookup_for_a_key_that_is_not_an_issue_number_finds_no_pull_request(
+    async_session: AsyncSession,
+) -> None:
+    """At a real gate, so it is the key alone that finds nothing: the tracker would refuse to
+    observe it with a `ValueError`."""
+    project = await seed_project(async_session)
+    ticket = await seed_ticket(
+        async_session,
+        project,
+        step="spec_gate",
+        status=TicketStatus.WAITING_GATE,
+        external_key="REF-12",
+    )
+    pinned = await async_session.get_one(ProcessVersion, ticket.process_version_id)
+    pinned.content = _process("p").model_dump(mode="json", by_alias=True)
+    await async_session.flush()
+    bindings = await read_bindings(async_session, project, _unread_github)
+    assert bindings is not None
+
+    found = await observed_gate_pull_request(async_session, ticket, bindings)
+
+    assert found is None
 
 
 @pytest.mark.postgres
@@ -782,12 +929,26 @@ async def test_a_gate_pull_request_says_whether_it_is_closed(
         )
 
     monkeypatch.setattr(tickets_routes, "observed_gate_pull_request", closed)
-    async with client_for(build_app(make_settings(), async_session)) as client:
+    async with client_for(_connected_app(async_session)) as client:
         response = await client.get(f"/api/tickets/{ticket.id}/gate-pull-request", headers=auth)
 
     assert response.status_code == 200
     body = response.json()
     assert (body["number"], body["state"], body["merged"]) == (57, "closed", False)
+
+
+async def _unread_github(_project: Project) -> ApiGitHub:
+    """A GitHub connection that is never called: what a test reads through it is refused or
+    stood in first."""
+    client = GitHubClient(None)
+    return ApiGitHub(client=client, contents=RepoContents(client), bot_login="factorial[bot]")
+
+
+def _connected_app(session: AsyncSession) -> FastAPI:
+    """`build_app`, with every project connected through `_unread_github`."""
+    app = build_app(make_settings(), session)
+    app.dependency_overrides[github_for_dependency] = lambda: _unread_github
+    return app
 
 
 def _a_request_failed(status_code: int) -> RequestFailed:
@@ -1311,6 +1472,55 @@ async def test_overview_reports_a_ticket_that_has_never_run(
 
 
 @pytest.mark.postgres
+async def test_the_ticket_list_carries_the_attempt_the_board_reads(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    # The Tickets page sorts a project's tickets into the board's lanes, and Retrying is told
+    # from Running by this figure alone. A list that disagreed with the overview would put a
+    # ticket in one lane on a project's card and in another on the page the card opens.
+    project = await seed_project(async_session)
+    retrying = await seed_ticket(async_session, project, step="develop")
+    admitted = await seed_ticket(async_session, project, step="plan")
+    async_session.add_all(
+        [
+            StepRun(
+                ticket_id=retrying.id,
+                step_name="spec",
+                kind=StepKind.AGENT,
+                attempt=1,
+                status=StepRunStatus.SUCCEEDED,
+            ),
+            StepRun(
+                ticket_id=retrying.id,
+                step_name="develop",
+                kind=StepKind.AGENT,
+                attempt=1,
+                status=StepRunStatus.FAILED,
+            ),
+            StepRun(
+                ticket_id=retrying.id,
+                step_name="develop",
+                kind=StepKind.AGENT,
+                attempt=2,
+                status=StepRunStatus.RUNNING,
+            ),
+        ]
+    )
+    await async_session.flush()
+
+    listed = (await client.get(f"/api/projects/{project.id}/tickets", headers=auth)).json()
+    rows = {row["id"]: row for row in listed["tickets"]}
+    assert rows[retrying.id]["attempt"] == 2
+    assert rows[admitted.id]["attempt"] is None
+
+    overview = (await client.get("/api/orgs/default/overview", headers=auth)).json()
+    board = {t["ticket_id"]: t for t in overview["tickets"] if t["project_id"] == project.id}
+    assert {key: row["attempt"] for key, row in rows.items()} == {
+        key: row["attempt"] for key, row in board.items()
+    }
+
+
+@pytest.mark.postgres
 async def test_overview_says_how_the_current_step_ended(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
@@ -1498,6 +1708,29 @@ async def test_event_feed_paginates_on_id(
     ).json()
     assert drained["events"] == []
     assert drained["next_after_id"] is None
+
+
+@pytest.mark.postgres
+async def test_an_old_gateway_called_row_is_still_served(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The log is append-only, so a run gateway call recorded before decision 112 stays."""
+    project = await seed_project(async_session)
+    ticket = await seed_ticket(async_session, project)
+    row = Event(
+        project_id=project.id,
+        ticket_id=ticket.id,
+        type="gateway_called",
+        details={"capability": "tickets", "operation": "view", "outcome": "ok"},
+    )
+    async_session.add(row)
+    await async_session.flush()
+
+    response = await client.get(f"/api/projects/{project.id}/events", headers=auth)
+    assert response.status_code == 200
+    (served,) = [e for e in response.json()["events"] if e["id"] == row.id]
+    assert served["type"] == "gateway_called"
+    assert served["details"]["operation"] == "view"
 
 
 @pytest.mark.postgres
@@ -2312,11 +2545,778 @@ def test_project_repo_accepts_nested_gitlab_path() -> None:
         ProjectIn(name="x", github_repo="nopath")
 
 
-# ----------------------------------------------------------------------------------- admin
+@pytest.mark.postgres
+async def test_a_ticket_source_comes_from_the_git_source_host(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The Git source is set first: its host, chosen before any ticket source, is the only code
+    host a ticket source may name. Issues on one code host with code on the other stay refused."""
+    project = await seed_project(async_session, repo="acme/widgets")
+    base = f"/api/projects/{project.id}"
+    nested = "acme/platform/widgets"
+
+    chosen = await client.patch(
+        base, headers=auth, json={"github_repo": nested, "settings": {"forge": "gitlab"}}
+    )
+    assert chosen.status_code == 200, chosen.text
+    assert (await client.get(base, headers=auth)).json()["forge"]["kind"] == "gitlab"
+
+    other = await client.put(
+        f"{base}/ticket-source", headers=auth, json={"kind": "github", "external_ref": "acme/x"}
+    )
+    assert other.status_code == 422
+    assert "not supported yet" in other.json()["detail"]
+
+    same = await client.put(
+        f"{base}/ticket-source", headers=auth, json={"kind": "gitlab", "external_ref": nested}
+    )
+    assert same.status_code == 200, same.text
 
 
 @pytest.mark.postgres
-async def test_create_and_list_projects(client: AsyncClient, auth: dict[str, str]) -> None:
+@pytest.mark.parametrize("forge", ["github", "gitlab", None])
+async def test_a_registered_tracker_pairs_with_either_code_host(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession, forge: str | None
+) -> None:
+    """A tracker that hosts no code leaves the code where the Git source has it. A project with
+    no `forge` setting is on GitHub, and stays on GitHub once its tickets move."""
+    project = await seed_project(async_session, "grp/app")
+    project.settings = {} if forge is None else {"forge": forge}
+    await async_session.flush()
+
+    with registered(reference_entry(ReferenceTracker())):
+        answer = await client.put(
+            f"/api/projects/{project.id}/ticket-source",
+            headers=auth,
+            json={"kind": "reference", "external_ref": " REF "},
+        )
+        await async_session.refresh(project)
+        code_host = forge_kind_for(project, "reference")
+
+    assert answer.status_code == 200, answer.text
+    assert (answer.json()["kind"], answer.json()["external_ref"]) == ("reference", "REF")
+    assert code_host == (forge or "github")
+
+
+@pytest.mark.postgres
+async def test_an_unregistered_tracker_is_refused(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """Only GitHub and GitLab register in production, so a nosuch ticket source is refused by
+    name, and nothing is stored as GitHub in its place."""
+    project = await seed_project(async_session, "grp/app")
+    url = f"/api/projects/{project.id}/ticket-source"
+
+    answer = await client.put(url, headers=auth, json={"kind": "nosuch", "external_ref": "PROJ"})
+
+    assert answer.status_code == 422
+    assert "Factorial has no tracker named nosuch." in answer.text
+    assert (await client.get(url, headers=auth)).status_code == 404
+
+
+@pytest.mark.postgres
+async def test_a_ticket_source_needs_a_reference_whatever_its_tracker(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A tracker whose own check lets a blank reference through still gets none: an empty
+    reference reads the code repository's issues instead (`intake_repo`)."""
+    project = await seed_project(async_session, "grp/app")
+    lax = replace(reference_entry(ReferenceTracker()), normalize_ref=str.strip)
+
+    with registered(lax):
+        answer = await client.put(
+            f"/api/projects/{project.id}/ticket-source",
+            headers=auth,
+            json={"kind": "reference", "external_ref": " \t "},
+        )
+
+    assert answer.status_code == 422
+    assert "A ticket source needs a reference." in answer.text
+
+
+@pytest.mark.postgres
+async def test_an_unregistered_tracker_kind_degrades_and_is_never_github(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A ticket source stored for a tracker this deployment does not install: the project and
+    its ticket still load, the tracker is shown as none rather than as GitHub, and the code host
+    is GitHub, which a project with no `forge` setting means."""
+    project = await seed_project(async_session, "acme/legacy")
+    async_session.add(TicketSource(project_id=project.id, kind="nosuch", external_ref="LEG"))
+    await async_session.flush()
+    ticket = await seed_ticket(async_session, project, external_key="LEG-4")
+
+    listed = await client.get("/api/orgs/default/projects", headers=auth)
+    page = await client.get(f"/api/projects/{project.id}", headers=auth)
+    shown = await client.get(f"/api/tickets/{ticket.id}", headers=auth)
+    issue = await client.get(f"/api/tickets/{ticket.id}/issue", headers=auth)
+
+    assert listed.status_code == page.status_code == shown.status_code == 200
+    [item] = [row for row in listed.json() if row["id"] == project.id]
+    for body in (item, page.json()):
+        assert body["tracker"] is None
+        assert body["forge"]["kind"] == "github"
+    assert issue.status_code == 503
+    assert "no tracker named nosuch is installed" in issue.json()["detail"]
+    assert "GitHub" not in issue.json()["detail"]
+    assert await tracker_kind_for(async_session, project) == "nosuch"
+    assert forge_of(project, "nosuch") == "github"
+
+
+@pytest.mark.postgres
+async def test_a_ticket_source_does_not_move_under_open_tickets(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """An open ticket is read where its source points, so moving the source would move the
+    ticket onto another repository's issue with the same key."""
+    project, ticket = await _ticket_in(async_session, code="acme/app", intake="acme/app", key="12")
+    url = f"/api/projects/{project.id}/ticket-source"
+
+    moved = await client.put(
+        url, headers=auth, json={"kind": "github", "external_ref": "acme/other"}
+    )
+    assert moved.status_code == 409
+    assert "open tickets" in moved.json()["detail"]
+
+    kept = await client.put(
+        url,
+        headers=auth,
+        json={"kind": "github", "external_ref": "acme/app", "webhook_secret_ref": "HOOK"},
+    )
+    assert kept.status_code == 200, kept.text
+
+    ticket.closed_at = datetime.now(UTC)
+    await async_session.flush()
+    closed = await client.put(
+        url, headers=auth, json={"kind": "github", "external_ref": "acme/other"}
+    )
+    assert closed.status_code == 200, closed.text
+
+
+async def _tracked_elsewhere(session: AsyncSession, tracker_users: dict[str, str]) -> Project:
+    """A project whose tickets are on a tracker that is not its code host."""
+    project = await seed_project(session)
+    session.add(TicketSource(project_id=project.id, kind=TicketSourceKind.JIRA, external_ref="REF"))
+    project.settings = {"tracker_users": tracker_users}
+    await session.flush()
+    return project
+
+
+@pytest.mark.postgres
+async def test_tracker_users_change_against_the_map_as_it_stands(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A login matches in any case: setting `Alice` replaces `alice`, and removing `BOB` removes
+    `bob`. Removes and sets apply before the result is checked, so a tracker user moves from one
+    login to another in one change."""
+    project = await _tracked_elsewhere(async_session, {"alice": "acc-1", "bob": "acc-2"})
+    url = f"/api/projects/{project.id}/tracker-users"
+
+    changed = await client.patch(
+        url, headers=auth, json={"set": {"Alice": "acc-3", "carol": "acc-1"}, "remove": ["BOB"]}
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["settings"]["tracker_users"] == {"Alice": "acc-3", "carol": "acc-1"}
+
+    emptied = await client.patch(url, headers=auth, json={"remove": ["alice", "Carol"]})
+    assert emptied.status_code == 200, emptied.text
+    assert "tracker_users" not in emptied.json()["settings"]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("kind", [TicketSourceKind.GITHUB, None])
+async def test_tracker_users_are_refused_for_a_tracker_that_is_the_code_host(
+    client: AsyncClient,
+    auth: dict[str, str],
+    async_session: AsyncSession,
+    kind: TicketSourceKind | None,
+) -> None:
+    """A tracker that hosts the code has the code host's users. Before a ticket source exists
+    the project's host stands in, which is a code host too."""
+    project = await seed_project(async_session)
+    if kind is not None:
+        async_session.add(
+            TicketSource(project_id=project.id, kind=kind, external_ref=project.github_repo)
+        )
+        await async_session.flush()
+
+    refused = await client.patch(
+        f"/api/projects/{project.id}/tracker-users",
+        headers=auth,
+        json={"set": {"alice": "acc-1"}},
+    )
+
+    assert refused.status_code == 422
+    assert "code host" in refused.json()["detail"]
+    await async_session.refresh(project)
+    assert "tracker_users" not in project.settings
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        ({"set": {"mallory": "acc-1"}}, "acc-1"),
+        ({"set": {"bob": "acc-2", "carol": "acc-2"}}, "acc-2"),
+        ({"set": {"bob": "acc-2", "Bob": "acc-3"}}, "one login"),
+        ({"set": {"bob": " "}}, "blank"),
+    ],
+    ids=["against-the-stored-map", "within-one-change", "one-login-twice", "blank"],
+)
+async def test_two_logins_never_name_one_tracker_user(
+    client: AsyncClient,
+    auth: dict[str, str],
+    async_session: AsyncSession,
+    change: dict[str, Any],
+    says: str,
+) -> None:
+    """A tracker user is read back as one login, the `{ticket_owner}` who approves gates, so a
+    map in which two logins name one would make either of them that owner."""
+    project = await _tracked_elsewhere(async_session, {"alice": "acc-1"})
+
+    refused = await client.patch(
+        f"/api/projects/{project.id}/tracker-users", headers=auth, json=change
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert says in refused.json()["detail"]
+    await async_session.refresh(project)
+    assert project.settings["tracker_users"] == {"alice": "acc-1"}
+
+
+#: A tracker that is not a code host, whose connection is two stored values.
+CHIME = TrackerEntry(
+    kind="chime",
+    name="Chime",
+    keys=NUMERIC_KEYS,
+    code_host=False,
+    connection="chime",
+    build=lambda _connection: cast("Any", None),
+    failure=lambda _exc: None,
+    credentials=frozenset({"CHIME_TOKEN", "CHIME_USER"}),
+)
+CHIME_VALUES = {"CHIME_TOKEN": "chime-secret", "CHIME_USER": "bot@chime.example"}
+
+
+async def _on_chime(session: AsyncSession) -> Project:
+    project = await seed_project(session)
+    session.add(TicketSource(project_id=project.id, kind="chime", external_ref="CH"))
+    await session.flush()
+    return project
+
+
+@pytest.mark.postgres
+async def test_a_trackers_connection_is_stored_and_never_read_back(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """Stored under the names the tracker declares. A read says only which are stored, and the
+    Secrets page neither lists nor writes them: they are the tracker's, never a run's."""
+    project = await _on_chime(async_session)
+    url = f"/api/projects/{project.id}/tracker-connection"
+    secrets = f"/api/projects/{project.id}/secrets"
+
+    with registered(CHIME):
+        empty = await client.get(url, headers=auth)
+        saved = await client.put(url, headers=auth, json={"values": CHIME_VALUES})
+        read = await client.get(url, headers=auth)
+        listed = await client.get(secrets, headers=auth)
+        page = await client.get(f"/api/projects/{project.id}", headers=auth)
+
+    # CHIME keeps no settings and has no webhook of its own.
+    nothing_else = {"settings": {}, "webhook_url": ""}
+    assert empty.json() == {
+        "kind": "chime",
+        "stored": {"CHIME_TOKEN": False, "CHIME_USER": False},
+        **nothing_else,
+    }
+    assert saved.status_code == 200, saved.text
+    assert read.json() == saved.json()
+    assert read.json() == {
+        "kind": "chime",
+        "stored": {"CHIME_TOKEN": True, "CHIME_USER": True},
+        **nothing_else,
+    }
+    assert all(type(stored) is bool for stored in read.json()["stored"].values())
+    for answer in (saved, read, listed, page):
+        assert not any(value in answer.text for value in CHIME_VALUES.values()), answer.url
+    assert listed.json() == {"names": [], "deliveries": []}
+    assert page.json()["secret_names"] == [] and page.json()["secret_deliveries"] == []
+    for name, value in CHIME_VALUES.items():
+        stored = await store.get(async_session, project.id, name)
+        assert stored is not None and stored.get_secret_value() == value
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("on_chime", [True, False], ids=["chime-project", "github-project"])
+async def test_the_secrets_routes_refuse_and_hide_every_trackers_credential(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession, on_chime: bool
+) -> None:
+    """On every project, whatever its tracker now: a row a former ticket source left behind is
+    still a tracker's credential, and the generic routes would put it within a run's reach."""
+    project = await (_on_chime(async_session) if on_chime else seed_project(async_session))
+    await store.put(async_session, project.id, "CHIME_TOKEN", "chime-secret")
+    secrets = f"/api/projects/{project.id}/secrets"
+
+    with registered(CHIME):
+        written = await client.put(f"{secrets}/CHIME_TOKEN", headers=auth, json={"value": "x"})
+        patched = await client.patch(
+            f"{secrets}/CHIME_TOKEN", headers=auth, json={"sandbox_delivery": "env"}
+        )
+        deleted = await client.delete(f"{secrets}/CHIME_TOKEN", headers=auth)
+        listed = await client.get(secrets, headers=auth)
+        page = await client.get(f"/api/projects/{project.id}", headers=auth)
+
+    said = "CHIME_TOKEN is the Chime connection's. Set it on Tickets."
+    for refused in (written, patched, deleted):
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"] == said
+    assert listed.json() == {"names": [], "deliveries": []}
+    assert "CHIME_TOKEN" not in page.json()["secret_names"]
+    stored = await store.get(async_session, project.id, "CHIME_TOKEN")
+    assert stored is not None and stored.get_secret_value() == "chime-secret"
+
+
+@pytest.mark.postgres
+async def test_a_ticket_source_that_changes_kind_deletes_the_old_trackers_credentials(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """As a GitHub connection's secrets go when it stops being one. The project's own secrets
+    stay."""
+    project = await _on_chime(async_session)
+    for name, value in (*CHIME_VALUES.items(), ("DB_PASSWORD", "db-value")):
+        await store.put(async_session, project.id, name, value)
+
+    with registered(CHIME):
+        moved = await client.put(
+            f"/api/projects/{project.id}/ticket-source",
+            headers=auth,
+            json={"kind": "github", "external_ref": project.github_repo},
+        )
+
+    assert moved.status_code == 200, moved.text
+    assert list(await store.list_names(async_session, project.id)) == ["DB_PASSWORD"]
+
+
+#: Chime with a webhook, which verifies its deliveries with one more credential.
+CHIME_HOOKED = replace(
+    CHIME,
+    credentials=CHIME.credentials | {"CHIME_WEBHOOK_SECRET"},
+    webhook=SilentWebhook(),
+    webhook_credential="CHIME_WEBHOOK_SECRET",
+)
+
+
+@pytest.mark.postgres
+async def test_a_trackers_webhook_secret_is_its_connections_alone(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The secret its webhook verifies with is one of its credentials: the connection writes it,
+    the Secrets page neither shows nor writes it, and a change of kind deletes it. As a project
+    secret a run that declared it would get it, and could sign a delivery itself."""
+    project = await _on_chime(async_session)
+    secrets = f"/api/projects/{project.id}/secrets"
+    values = CHIME_VALUES | {"CHIME_WEBHOOK_SECRET": "hook-secret"}
+
+    with registered(CHIME_HOOKED):
+        written = await client.put(
+            f"{secrets}/CHIME_WEBHOOK_SECRET", headers=auth, json={"value": "a run's"}
+        )
+        saved = await client.put(
+            f"/api/projects/{project.id}/tracker-connection", headers=auth, json={"values": values}
+        )
+        listed = await client.get(secrets, headers=auth)
+        stored = await store.get(async_session, project.id, "CHIME_WEBHOOK_SECRET")
+        moved = await client.put(
+            f"/api/projects/{project.id}/ticket-source",
+            headers=auth,
+            json={"kind": "github", "external_ref": project.github_repo},
+        )
+
+    assert written.status_code == 409, written.text
+    assert written.json()["detail"] == (
+        "CHIME_WEBHOOK_SECRET is the Chime connection's. Set it on Tickets."
+    )
+    assert saved.status_code == 200, saved.text
+    assert stored is not None and stored.get_secret_value() == "hook-secret"
+    assert listed.json() == {"names": [], "deliveries": []}
+    assert moved.status_code == 200, moved.text
+    assert await store.list_names(async_session, project.id) == []
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"CHIME_TOKEN": "chime-secret"},
+        CHIME_VALUES | {"GH_TOKEN": "ghp-secret"},
+        {"CHIME_TOKEN": "chime-secret", "CHIME_USER": ""},
+        {"CHIME_TOKEN": "chime-secret", "CHIME_USER": " \t "},
+    ],
+    ids=["missing", "extra", "blank", "whitespace"],
+)
+async def test_a_trackers_connection_takes_exactly_its_credentials(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession, values: dict[str, str]
+) -> None:
+    project = await _on_chime(async_session)
+
+    with registered(CHIME):
+        refused = await client.put(
+            f"/api/projects/{project.id}/tracker-connection", headers=auth, json={"values": values}
+        )
+
+    assert refused.status_code == 422, refused.text
+    assert "CHIME_TOKEN, CHIME_USER" in refused.json()["detail"]
+    assert not any(value and value in refused.text for value in values.values())
+    assert await store.list_names(async_session, project.id) == []
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("kind", "says"),
+    [
+        (TicketSourceKind.GITHUB, "GitHub's connection is set on Git source"),
+        (None, "GitHub's connection is set on Git source"),
+        ("nosuch", "No tracker named nosuch is installed"),
+    ],
+    ids=["code-host", "no-source", "not-installed"],
+)
+async def test_a_tracker_connection_is_refused_for_a_tracker_without_one(
+    client: AsyncClient,
+    auth: dict[str, str],
+    async_session: AsyncSession,
+    kind: str | None,
+    says: str,
+) -> None:
+    """A code host's connection is its Git source's; before a ticket source exists the code
+    host stands in. A tracker that is not installed declares nothing to store."""
+    project = await seed_project(async_session)
+    if kind is not None:
+        async_session.add(TicketSource(project_id=project.id, kind=kind, external_ref="acme/app"))
+        await async_session.flush()
+    url = f"/api/projects/{project.id}/tracker-connection"
+
+    put = await client.put(url, headers=auth, json={"values": {"GH_TOKEN": "ghp-secret"}})
+    get = await client.get(url, headers=auth)
+
+    assert (put.status_code, get.status_code) == (409, 409), put.text
+    assert says in put.json()["detail"] and says in get.json()["detail"]
+    assert await store.list_names(async_session, project.id) == []
+
+
+@pytest.mark.postgres
+async def test_a_whole_settings_write_cannot_store_a_map_the_route_refuses(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project = await _tracked_elsewhere(async_session, {"alice": "acc-1"})
+
+    refused = await client.patch(
+        f"/api/projects/{project.id}",
+        headers=auth,
+        json={"settings": {"tracker_users": {"alice": "acc-1", "mallory": "acc-1"}}},
+    )
+
+    assert refused.status_code == 422, refused.text
+    await async_session.refresh(project)
+    assert project.settings["tracker_users"] == {"alice": "acc-1"}
+
+
+@pytest.mark.postgres
+async def test_the_project_page_names_a_login_with_no_tracker_user(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The row is read from the database, so the page's first paint carries it, beside the
+    runtime rows and never among the blockers."""
+    project = await _tracked_elsewhere(async_session, {"reviewer-1": "acc-1"})
+    config = _process("standard").model_dump(mode="json", by_alias=True)
+    config["roles"] = {"reviewers": ["reviewer-1", "reviewer-2"]}
+    async_session.add(
+        ProcessVersion(
+            project_id=project.id,
+            source_repo=project.github_repo,
+            process_key="standard",
+            content=config,
+            source_commit_sha="c" * 40,
+        )
+    )
+    await async_session.flush()
+
+    page = (await client.get(f"/api/projects/{project.id}", headers=auth)).json()
+
+    [row] = [row for row in page["readiness"] if row["key"] == "tracker_users"]
+    assert row["state"] == "warn"
+    assert "reviewer-2" in row["detail"] and "reviewer-1," not in row["detail"]
+    assert all("reviewer-2" not in blocker for blocker in page["blockers"])
+
+
+async def _closed_tickets(session: AsyncSession) -> tuple[Project, Ticket, Ticket]:
+    """A project on `acme/app` with one exited ticket, #12, and one done, #13."""
+    project, exited = await _ticket_in(session, code="acme/app", intake="acme/app", key="12")
+    done = await seed_ticket(session, project, status=TicketStatus.DONE, external_key="13")
+    exited.status = TicketStatus.EXITED
+    exited.closed_at = done.closed_at = datetime.now(UTC)
+    await session.flush()
+    return project, exited, done
+
+
+async def _quarantines(session: AsyncSession, project: Project) -> list[Event]:
+    return list(
+        await session.scalars(
+            select(Event)
+            .where(Event.project_id == project.id, Event.type == EventType.TICKET_QUARANTINED)
+            .order_by(Event.id)
+        )
+    )
+
+
+@pytest.mark.postgres
+async def test_a_moved_ticket_source_quarantines_its_exited_tickets_and_no_done_one(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """An exited ticket is still leased, so at the new reference it would re-enter on another
+    issue with the same key. A done one is never leased again."""
+    project, exited, done = await _closed_tickets(async_session)
+
+    moved = await client.put(
+        f"/api/projects/{project.id}/ticket-source",
+        headers=auth,
+        json={"kind": "github", "external_ref": "acme/other"},
+    )
+
+    assert moved.status_code == 200, moved.text
+    await async_session.refresh(exited)
+    await async_session.refresh(done)
+    assert exited.quarantined_at is not None
+    assert done.quarantined_at is None
+    [event] = await _quarantines(async_session, project)
+    assert event.ticket_id == exited.id
+    assert {k: event.details[k] for k in ("reason", "moved_from", "moved_to")} == {
+        "reason": "ticket_source_moved",
+        "moved_from": "acme/app",
+        "moved_to": "acme/other",
+    }
+    assert "acme/other" in event.details["error"]
+    assert "Requeue re-enters the ticket on the issue with the same key in acme/other" in (
+        event.details["error"]
+    )
+
+
+@pytest.mark.postgres
+async def test_a_ticket_source_put_that_moves_nothing_quarantines_nothing(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project, exited, _ = await _closed_tickets(async_session)
+
+    kept = await client.put(
+        f"/api/projects/{project.id}/ticket-source",
+        headers=auth,
+        json={"kind": "github", "external_ref": "acme/app", "webhook_secret_ref": "HOOK"},
+    )
+
+    assert kept.status_code == 200, kept.text
+    await async_session.refresh(exited)
+    assert exited.quarantined_at is None
+    assert await _quarantines(async_session, project) == []
+
+
+@pytest.mark.postgres
+async def test_a_ticket_source_in_another_case_is_not_refused_under_an_open_ticket(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A repository's name matches in any case, so `Acme/App` names the same issues."""
+    project, _ = await _ticket_in(async_session, code="acme/app", intake="acme/app", key="12")
+
+    respelled = await client.put(
+        f"/api/projects/{project.id}/ticket-source",
+        headers=auth,
+        json={"kind": "github", "external_ref": "Acme/App"},
+    )
+
+    assert respelled.status_code == 200, respelled.text
+
+
+@pytest.mark.postgres
+async def test_a_ticket_source_in_another_case_quarantines_nothing(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project, exited, _ = await _closed_tickets(async_session)
+
+    respelled = await client.put(
+        f"/api/projects/{project.id}/ticket-source",
+        headers=auth,
+        json={"kind": "github", "external_ref": "Acme/App"},
+    )
+
+    assert respelled.status_code == 200, respelled.text
+    await async_session.refresh(exited)
+    assert exited.quarantined_at is None
+    assert await _quarantines(async_session, project) == []
+
+
+@pytest.mark.postgres
+async def test_moving_the_git_source_host_moves_the_ticket_source(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project = await seed_project(async_session, repo="acme/widgets")
+    base = f"/api/projects/{project.id}"
+    put = await client.put(
+        f"{base}/ticket-source", headers=auth, json={"external_ref": "acme/widgets"}
+    )
+    assert put.status_code == 200
+
+    moved = await client.patch(
+        base,
+        headers=auth,
+        json={"github_repo": "group/sub/widgets", "settings": {"forge": "gitlab"}},
+    )
+    assert moved.status_code == 200, moved.text
+    source = (await client.get(f"{base}/ticket-source", headers=auth)).json()
+    assert source["id"] == put.json()["id"]
+    assert (source["kind"], source["external_ref"]) == ("gitlab", "group/sub/widgets")
+    assert source["webhook_secret_ref"] == "GITLAB_WEBHOOK_SECRET"
+
+    # A host change keeps a repository of the old host's shape out.
+    back = await client.patch(base, headers=auth, json={"settings": {"forge": "github"}})
+    assert back.status_code == 422
+    assert "GitHub repository" in back.json()["detail"]
+
+
+@pytest.mark.postgres
+async def test_the_git_source_host_stays_on_an_active_project_or_one_with_history(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A ticket's issue number belongs to its host, done or not, and a snapshot is offered by
+    repository path alone: only a paused project with no tickets and no synced processes
+    moves."""
+    project = await seed_project(async_session, repo="acme/widgets")
+    project.active = True
+    await async_session.flush()
+    base = f"/api/projects/{project.id}"
+    move = {"github_repo": "group/widgets", "settings": {"forge": "gitlab"}}
+
+    active = await client.patch(base, headers=auth, json=move)
+    assert active.status_code == 409
+    assert "Pause the project" in active.json()["detail"]
+
+    project.active = False
+    async_session.add(
+        ProcessVersion(
+            project_id=project.id,
+            source_repo=project.github_repo,
+            process_key="p",
+            content={"specVersion": "adlc/v1"},
+            source_commit_sha="a" * 40,
+        )
+    )
+    await async_session.flush()
+    synced = await client.patch(base, headers=auth, json={"settings": {"forge": "gitlab"}})
+    assert synced.status_code == 409
+    assert "processes synced from GitHub" in synced.json()["detail"]
+
+    await seed_ticket(async_session, project, status=TicketStatus.DONE)
+    history = await client.patch(base, headers=auth, json=move)
+    assert history.status_code == 409
+    assert "has 1 ticket," in history.json()["detail"]
+    assert (await client.get(f"{base}/ticket-source", headers=auth)).json()["kind"] == "github"
+
+
+@pytest.mark.postgres
+async def test_a_settings_write_that_names_no_host_keeps_the_git_source(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A whole-object settings write for another key is not a move back to GitHub."""
+    project = await seed_project(async_session, repo="group/widgets")
+    project.settings = {"forge": "gitlab"}
+    async_session.add(
+        TicketSource(project_id=project.id, kind="gitlab", external_ref="group/intake")
+    )
+    await async_session.flush()
+    base = f"/api/projects/{project.id}"
+
+    patched = await client.patch(base, headers=auth, json={"settings": {"egress_allowlist": []}})
+    assert patched.status_code == 200, patched.text
+    after = (await client.get(base, headers=auth)).json()
+    assert (after["forge"]["kind"], after["settings"].get("forge")) == ("gitlab", "gitlab")
+    source = (await client.get(f"{base}/ticket-source", headers=auth)).json()
+    assert (source["kind"], source["external_ref"]) == ("gitlab", "group/intake")
+
+
+@pytest.mark.postgres
+async def test_a_settings_write_on_an_uninstalled_tracker_binds_it_to_no_host(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project = await seed_project(async_session, repo="acme/widgets")
+    async_session.add(TicketSource(project_id=project.id, kind="nosuch", external_ref="WID"))
+    await async_session.flush()
+
+    patched = await client.patch(
+        f"/api/projects/{project.id}", headers=auth, json={"settings": {"egress_allowlist": []}}
+    )
+    assert patched.status_code == 200, patched.text
+    assert "forge" not in patched.json()["settings"]
+
+
+@pytest.mark.postgres
+async def test_a_project_created_with_only_a_gitlab_bag_is_on_gitlab(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The create body's older shape names GitLab by `settings.gitlab` alone. The repository is
+    taken in GitLab's shape for it, so the project must read as GitLab too."""
+    await ensure_ready_runtime(async_session)
+    nested = "acme/platform/widgets"
+    created = await client.post(
+        "/api/orgs/default/projects",
+        headers=auth,
+        json={
+            "name": f"gl-{uuid4().hex[:8]}",
+            "github_repo": nested,
+            "settings": {"gitlab": {"bot_login": "factorial-bot"}},
+        },
+    )
+    assert created.status_code == 201, created.text
+    base = f"/api/projects/{created.json()['id']}"
+    assert (await client.get(base, headers=auth)).json()["forge"]["kind"] == "gitlab"
+    source = await client.put(
+        f"{base}/ticket-source", headers=auth, json={"kind": "gitlab", "external_ref": nested}
+    )
+    assert source.status_code == 200, source.text
+
+
+# ----------------------------------------------------------------------------------- admin
+
+
+async def test_a_create_reads_a_repo_url_on_the_project_s_github_server(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    await ensure_ready_runtime(async_session)
+    created = await client.post(
+        "/api/orgs/default/projects",
+        headers=auth,
+        json={
+            "name": f"ghes-{uuid4().hex[:8]}",
+            "github_repo": "https://1.1.1.1/acme/widgets.git",
+            "settings": {"github": {"base_url": "https://1.1.1.1/", "mode": "token"}},
+        },
+    )
+    refused = await client.post(
+        "/api/orgs/default/projects",
+        headers=auth,
+        json={
+            "name": f"ghes-{uuid4().hex[:8]}",
+            "github_repo": "acme/widgets",
+            "settings": {"github": {"base_url": "https://127.0.0.1"}},
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["github_repo"] == "acme/widgets"
+    assert created.json()["settings"]["github"] == {"base_url": "https://1.1.1.1"}
+    assert refused.status_code == 422, refused.text
+
+
+@pytest.mark.postgres
+async def test_create_and_list_projects(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    await ensure_ready_runtime(async_session)
     name = f"proj-{uuid4().hex[:8]}"
     created = await client.post(
         "/api/orgs/default/projects",
@@ -2330,7 +3330,20 @@ async def test_create_and_list_projects(client: AsyncClient, auth: dict[str, str
     )
     assert created.status_code == 201
     body = created.json()
-    assert body["settings"] == {"agent_runtime": "claude"}
+    assert body["settings"] == {
+        "agent_runtime": "claude",
+        "egress_allowlist": [
+            "registry.npmjs.org",
+            "registry.yarnpkg.com",
+            "repo.yarnpkg.com",
+            "pypi.org",
+            "files.pythonhosted.org",
+            "registry-1.docker.io",
+            "auth.docker.io",
+            "production.cloudflare.docker.com",
+            "production.cloudfront.docker.com",
+        ],
+    }
 
     duplicate = await client.post(
         "/api/orgs/default/projects",
@@ -2345,9 +3358,10 @@ async def test_create_and_list_projects(client: AsyncClient, auth: dict[str, str
 
 @pytest.mark.postgres
 async def test_a_new_project_is_inactive_and_says_why(
-    client: AsyncClient, auth: dict[str, str]
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
     """The wizard's contract: created inactive, with the remaining steps spelled out."""
+    await ensure_ready_runtime(async_session)
     created = await client.post(
         "/api/orgs/default/projects",
         headers=auth,
@@ -2665,52 +3679,40 @@ async def test_the_pending_listing_is_empty_without_a_configured_app(
 
 
 @pytest.mark.postgres
-async def test_a_repo_still_on_the_root_process_file_syncs_and_is_offered(
+async def test_a_repo_still_on_the_root_process_file_has_nothing_to_sync(
     auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    """Back-compat, end to end: the legacy layout is read for ever, under whatever `name:` the
-    file carries — the identity rules bind a NEW lane, and a pinned snapshot has nothing to
-    migrate its name to."""
+    """Only `processes/` on the `factorial` branch is read: a root file would be a second source."""
     project = await seed_project(async_session)
     await async_session.flush()
     files = mini_config_files([])
-    files[".factorial/process.yaml"] = MINI_PROCESS_YAML
-    async with client_for(probe_app(async_session, files=files)) as client:
-        synced = await client.post(
-            f"/api/projects/{project.id}/process-versions/sync", headers=auth, json={}
-        )
-        assert synced.status_code == 201, synced.text
-        assert [(r["process"], r["outcome"]) for r in synced.json()["results"]] == [
-            ("mini", "created")
-        ]
-
-        # Offered under the file's own name, and settable as the default like any other lane.
-        rows = (await client.get(f"/api/projects/{project.id}/processes", headers=auth)).json()
-        assert [r["process_key"] for r in rows] == ["mini"]
-        assert (
-            await client.put(
-                f"/api/projects/{project.id}/default-process",
-                headers=auth,
-                json={"process_key": "mini"},
-            )
-        ).status_code == 200
-
-
-@pytest.mark.postgres
-async def test_a_repo_carrying_both_layouts_is_refused_at_sync(
-    auth: dict[str, str], async_session: AsyncSession
-) -> None:
-    """Silently preferring one would leave an operator editing a file nothing reads."""
-    project = await seed_project(async_session)
-    await async_session.flush()
-    files = lane_files("standard")
     files[".factorial/process.yaml"] = MINI_PROCESS_YAML
     async with client_for(probe_app(async_session, files=files)) as client:
         response = await client.post(
             f"/api/projects/{project.id}/process-versions/sync", headers=auth, json={}
         )
     assert response.status_code == 422
-    assert "both layouts" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert "No process file found" in detail
+    assert "git mv .factorial/process.yaml .factorial/processes/process-<name>.yaml" in detail
+
+
+@pytest.mark.postgres
+async def test_a_repo_still_on_adlc_is_told_to_move_it_at_sync(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project = await seed_project(async_session)
+    await async_session.flush()
+    files = mini_config_files([])
+    files[".adlc/process.yaml"] = MINI_PROCESS_YAML
+    async with client_for(probe_app(async_session, files=files)) as client:
+        response = await client.post(
+            f"/api/projects/{project.id}/process-versions/sync", headers=auth, json={}
+        )
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "no longer reads" in detail
+    assert "git mv .adlc/process.yaml .factorial/processes/process-<name>.yaml" in detail
 
 
 def test_a_github_repo_must_be_on_github() -> None:
@@ -2742,3 +3744,51 @@ def test_a_gitlab_repo_is_normalized_from_its_own_host() -> None:
             "group/sub/proj"
         )
         assert TicketSourceIn(kind="gitlab", external_ref=pasted).external_ref == "group/sub/proj"
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("master_key")
+async def test_an_app_delivery_is_tried_only_on_projects_of_its_server(
+    client: AsyncClient, async_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """App IDs are unique only within one GitHub server: a GitHub Enterprise Server delivery for
+    App 42 must not stamp a github.com project on App 42 as failing, nor the reverse."""
+    _record_wakes(monkeypatch)
+    repo = f"acme/twin-{uuid4().hex[:8]}"
+    dotcom = await seed_connected(async_session, repo, app_id=APP_ID, secret="dotcom")
+    ghes = await seed_connected(async_session, repo, app_id=APP_ID, secret="ghes")
+    settings = dict(ghes.settings)
+    settings["github"] = {**settings["github"], "base_url": "https://ghe.corp.example"}
+    ghes.settings = settings
+    await async_session.flush()
+    for project in (dotcom, ghes):
+        await seed_ticket(async_session, project)
+    body = json.dumps({"repository": {"full_name": repo}}).encode()
+
+    from_ghes = await client.post(
+        _app_url(),
+        content=body,
+        headers={
+            "X-Hub-Signature-256": sign(body, "ghes"),
+            "X-GitHub-Event": "issues",
+            "X-GitHub-Enterprise-Host": "GHE.corp.example",
+        },
+    )
+    from_dotcom = await client.post(
+        _app_url(),
+        content=body,
+        headers={"X-Hub-Signature-256": sign(body, "dotcom"), "X-GitHub-Event": "issues"},
+    )
+    assert from_ghes.status_code == 202
+    assert from_dotcom.status_code == 202
+
+    result = await async_session.execute(
+        select(TicketSource)
+        .where(TicketSource.project_id.in_([dotcom.id, ghes.id]))
+        .execution_options(populate_existing=True)
+    )
+    stamps = {row.project_id: row for row in result.scalars()}
+    assert stamps[dotcom.id].webhook_failed_at is None
+    assert stamps[ghes.id].webhook_failed_at is None
+    assert stamps[dotcom.id].webhook_verified_at is not None
+    assert stamps[ghes.id].webhook_verified_at is not None

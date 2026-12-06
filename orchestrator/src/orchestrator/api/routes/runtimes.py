@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Final, Literal
 
 from fastapi import APIRouter, HTTPException, Response, status
@@ -28,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from orchestrator.access import Permission
 from orchestrator.adapters.registry import display_of
 from orchestrator.api import device_login
-from orchestrator.api.access import SIGNED_IN, needs
+from orchestrator.api.access import SIGNED_IN, CallerDep, needs
 from orchestrator.api.bindings import process_bindings
 from orchestrator.api.deps import (
     LoginRunnerDep,
@@ -39,12 +40,13 @@ from orchestrator.api.deps import (
     SettingsDep,
 )
 from orchestrator.api.guards import NoEchoRoute, refuse_bad_name
-from orchestrator.api.runtimes_probe import TIMEOUT_SECONDS, probe, probe_e2b
+from orchestrator.api.runtimes_probe import TIMEOUT_SECONDS, ProbeResult, probe, probe_e2b
 from orchestrator.api.schemas import (
     AuthFailureOut,
     CredentialCheckOut,
     CredentialTestOut,
     ForgeDisplayOut,
+    ManagedDefaultOut,
     RuntimeCheckIn,
     RuntimeCheckOut,
     RuntimeCredentialIn,
@@ -63,6 +65,7 @@ from orchestrator.api.schemas import (
 from orchestrator.api.services.errors import as_sentence
 from orchestrator.db.models import (
     Event,
+    Organization,
     Project,
     Runtime,
     RuntimeCredential,
@@ -72,6 +75,13 @@ from orchestrator.db.models import (
     TicketSource,
 )
 from orchestrator.events import EventType
+from orchestrator.factorial.managed_runtime import (
+    MANAGED_SLUG,
+    REMOVED_KEY,
+    can_seed,
+    is_managed,
+    seed_managed_runtime,
+)
 from orchestrator.factorial.runtimes import (
     E2B_CREDENTIAL,
     ISOLATION_PLACES,
@@ -87,6 +97,7 @@ from orchestrator.factorial.runtimes import (
     family,
     is_subscription,
     isolation_of,
+    model_key_of,
     offer_of,
     parse_runtime_details,
     parse_runtime_metadata,
@@ -95,6 +106,7 @@ from orchestrator.factorial.runtimes import (
     template_of,
 )
 from orchestrator.factorial.sandbox_team import managed_gap, sandbox_team
+from orchestrator.plans import load_plans
 from orchestrator.secrets import store
 from orchestrator.settings import ManagedSandbox, Settings
 from runtime.adapters.e2b.client import E2bSandboxClient, TemplateBuild, template_builds
@@ -132,13 +144,13 @@ _REASON_MAX: Final = 200
 #: primary key so a runtime list never scans the whole log: a refusal older than these shows none.
 _AUTH_FAILURE_WINDOW: Final = 500
 
-_MANAGED_TEMPLATE: Final = "The template is provided with the Factorial-managed key."
+_MANAGED_TEMPLATE: Final = "The template is provided with the Factorial Managed Key."
 _MANAGED_NEEDS_NO_KEY: Final = (
-    f"A runtime on the Factorial-managed key needs no {E2B_CREDENTIAL}, because the deployment "
-    "provides the sandbox key."
+    f"A runtime on the Factorial Managed Key needs no {E2B_CREDENTIAL}, because the deployment "
+    "provides it."
 )
 _STORE_AN_OWN_KEY: Final = (
-    "To move this runtime off the Factorial-managed key, store the runtime's own "
+    "To move this runtime off the Factorial Managed Key, store the runtime's own "
     f"{E2B_CREDENTIAL} instead."
 )
 #: A team as the live-team guard compares it: the managed one by name, never by its key, so no
@@ -196,6 +208,27 @@ async def _refuse_moving_a_live_team(
             detail=f"Runtime {row.slug!r} has live step run(s) ({live}) in the sandbox team it "
             "runs in, and this change would move it to another team, where they cannot be "
             "resumed. Make the change after they finish.",
+        )
+
+
+async def _refuse_moving_a_live_model_key(
+    session: AsyncSession, row: Runtime, asked: str
+) -> None:
+    """A resumed run takes the runtime's key of the moment while its row keeps the key it
+    spawned with, so a move waits for live runs or the Claude credit counts the wrong key. A move
+    off the Factorial Managed Key needs the runtime's own key stored first."""
+    if live := await _live_runs(session, row.id):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=f"Runtime {row.slug!r} has live step run(s) ({live}). Change its model key "
+            "after they finish.",
+        )
+    name = credential_name_for(row.type)
+    if asked == "own" and name not in await store.list_names_for_runtime(session, row.id):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="To move this runtime off the Factorial Managed Key, store the runtime's own "
+            "Model Provider key first.",
         )
 
 
@@ -440,9 +473,9 @@ def _refuse_unoffered(settings: Settings, rt: str, isolation: Isolation) -> None
 
 
 def _refuse_landing_on_the_managed_key(
-    settings: Settings, organization: str, rt: str, details: Mapping[str, object]
+    settings: Settings, organization: Organization, rt: str, details: Mapping[str, object]
 ) -> None:
-    """What a runtime must pass before it runs on the Factorial-managed key, by a create, a key
+    """What a runtime must pass before it runs on the Factorial Managed Key, by a create, a key
     check or a move. Asked before the details validator, whose sentences name no reason."""
     if template_of(details) is not None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=_MANAGED_TEMPLATE)
@@ -450,7 +483,7 @@ def _refuse_landing_on_the_managed_key(
     if managed.api_key is None:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="This Factorial install provides no Factorial-managed key.",
+            detail="This Factorial install provides no Factorial Managed Key.",
         )
     isolation = details.get("isolation", "local_cli")
     # An unknown isolation, or one that is not a string, is the validator's to name.
@@ -461,20 +494,37 @@ def _refuse_landing_on_the_managed_key(
     ):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"The Factorial-managed key does not cover {rt} "
+            detail=f"The Factorial Managed Key does not cover {rt} "
             f"{ISOLATION_PLACES[isolation]} on this Factorial install.",
         )
-    if managed.limit_for(organization) == 0:
+    plans, now = load_plans(settings), datetime.now(UTC)
+    # With no plan, own keys are held too, so the own-key advice below would not help.
+    if plans.organization_fields(organization, now=now).get("billing_access") == "none":
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"The Factorial-managed key is not available to organization {organization!r}. "
-            "Use your own E2B key instead.",
+            detail="This organization has no active trial or subscription. An owner can "
+            "subscribe on the Billing page.",
+        )
+    if plans.starts(organization, managed, now=now) == 0:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The Factorial Managed Key is not available to organization "
+            f"{organization.slug!r}. Use your own Sandbox Provider key instead.",
+        )
+
+
+def _refuse_without_the_claude_key(settings: Settings) -> None:
+    if settings.model.managed.anthropic_api_key is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The Factorial Managed Key is not available on this deployment. Use your own "
+            "Model Provider key instead.",
         )
 
 
 def _offered_details_and_keys(
     settings: Settings,
-    organization: str,
+    organization: Organization,
     rt: str,
     details: dict[str, object],
     credentials: dict[str, SecretStr],
@@ -485,9 +535,12 @@ def _offered_details_and_keys(
     if managed:
         _refuse_landing_on_the_managed_key(settings, organization, rt, details)
     valid = _validated_details(rt, details)
+    managed_model = model_key_of(valid) == "managed"
+    if managed_model:
+        _refuse_without_the_claude_key(settings)
     isolation = isolation_of(valid)
     _refuse_unoffered(settings, rt, isolation)
-    allowed = create_credential_names(rt, isolation, managed=managed)
+    allowed = create_credential_names(rt, isolation, managed=managed, managed_model=managed_model)
     for name in credentials:
         if name not in allowed:
             raise HTTPException(
@@ -518,13 +571,17 @@ async def check_runtime(
 ) -> RuntimeCheckOut:
     """Test the keys in the body, and list the sandbox team's templates, before a runtime exists.
     Nothing is stored, recorded or logged, and the answer is fixed sentences, as
-    `check_credential`'s is. On the Factorial-managed key only the model key is tested: the
+    `check_credential`'s is. On the Factorial Managed Key only the model key is tested: the
     pool's key is not probed for a caller, and its builds are not listed to one."""
     response.headers["Cache-Control"] = "no-store"
     valid, isolation, values = _offered_details_and_keys(
-        settings, organization.slug, payload.type, payload.details, payload.credentials
+        settings, organization, payload.type, payload.details, payload.credentials
     )
-    model = probe(payload.type, values, client=http, held="given", details=valid)
+    model = (
+        _factorial_claude_key()
+        if model_key_of(valid) == "managed"
+        else probe(payload.type, values, client=http, held="given", details=valid)
+    )
     e2b: CredentialCheckOut | None = None
     templates: list[RuntimeTemplateBuildOut] = []
     if isolation == "e2b" and sandbox_key_of(valid) == "own":
@@ -541,6 +598,11 @@ async def check_runtime(
     )
 
 
+async def _factorial_claude_key() -> ProbeResult:
+    """The deployment's Claude key is not probed for a caller, as the managed E2B key is not."""
+    return ProbeResult(ok=True, detail="The Factorial Managed Key is used. Nothing to test.")
+
+
 async def _probe_e2b_key(key: str, held: Literal["stored", "given"]) -> CredentialCheckOut:
     client = E2bSandboxClient(key, request_timeout=TIMEOUT_SECONDS)
     checked = await probe_e2b(client, held=held)
@@ -550,13 +612,13 @@ async def _probe_e2b_key(key: str, held: Literal["stored", "given"]) -> Credenti
 async def _probe_managed_key(key: SecretStr | None) -> CredentialCheckOut:
     if key is None:
         return CredentialCheckOut(
-            ok=False, detail="The Factorial-managed key is not available on this deployment."
+            ok=False, detail="The Factorial Managed Key is not available on this deployment."
         )
     client = E2bSandboxClient(key.get_secret_value(), request_timeout=TIMEOUT_SECONDS)
     if (await probe_e2b(client)).ok:
-        return CredentialCheckOut(ok=True, detail="E2B accepted the Factorial-managed key.")
+        return CredentialCheckOut(ok=True, detail="E2B accepted the Factorial Managed Key.")
     return CredentialCheckOut(
-        ok=False, detail="E2B did not answer to the Factorial-managed key. Try again."
+        ok=False, detail="E2B did not answer to the Factorial Managed Key. Try again."
     )
 
 
@@ -580,7 +642,9 @@ async def _check_e2b(
 @needs(SIGNED_IN)
 async def runtime_options(settings: SettingsDep) -> RuntimeOptionsOut:
     return RuntimeOptionsOut(
-        offered=sorted(settings.offers), managed_sandbox=sorted(settings.managed_offers)
+        offered=sorted(settings.offers),
+        managed_sandbox=sorted(settings.managed_offers),
+        managed_model=settings.model.managed.anthropic_api_key is not None,
     )
 
 
@@ -591,7 +655,7 @@ async def create_runtime(
 ) -> RuntimeOut:
     """Create a Runtime. `slug` and `type` are fixed from here on (`RuntimePatch`)."""
     details, _, values = _offered_details_and_keys(
-        settings, organization.slug, payload.type, payload.details, payload.credentials
+        settings, organization, payload.type, payload.details, payload.credentials
     )
     if template_of(details) is not None and E2B_CREDENTIAL not in values:
         raise HTTPException(
@@ -614,10 +678,66 @@ async def create_runtime(
     except IntegrityError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"A runtime with slug {payload.slug!r} already exists in {organization.slug!r}.",
+            detail=_slug_taken(payload.slug, organization),
         ) from exc
     for name, value in values.items():
         await store.put_for_runtime(session, row.id, name, value.get_secret_value())
+    await session.refresh(row)
+    return await _out(session, row, settings.runtime.e2b.managed)
+
+
+def _slug_taken(slug: str, organization: Organization) -> str:
+    return f"A runtime with slug {slug!r} already exists in {organization.slug!r}."
+
+
+async def _managed_slug_row(session: AsyncSession, organization: Organization) -> Runtime | None:
+    return await session.scalar(
+        select(Runtime).where(
+            Runtime.organization_id == organization.id, Runtime.slug == MANAGED_SLUG
+        )
+    )
+
+
+@org_router.get("/runtimes/managed", response_model=ManagedDefaultOut)
+@needs(Permission.RUNTIMES_MANAGE)
+async def managed_default(
+    session: SessionDep, settings: SettingsDep, organization: OrganizationDep
+) -> ManagedDefaultOut:
+    return ManagedDefaultOut(
+        offered=can_seed(settings),
+        present=(row := await _managed_slug_row(session, organization)) is not None
+        and is_managed(row),
+    )
+
+
+@org_router.post(
+    "/runtimes/managed", response_model=RuntimeOut, status_code=status.HTTP_201_CREATED
+)
+@needs(Permission.RUNTIMES_MANAGE)
+async def add_managed_runtime(
+    session: SessionDep, settings: SettingsDep, organization: OrganizationDep, caller: CallerDep
+) -> RuntimeOut:
+    if not can_seed(settings):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="This Factorial install does not offer the Factorial Managed runtime.",
+        )
+    if await _managed_slug_row(session, organization) is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=_slug_taken(MANAGED_SLUG, organization),
+        )
+    try:
+        row = await seed_managed_runtime(
+            session, organization, settings, actor=caller.email or "operator", force=True
+        )
+    except IntegrityError:
+        row = None
+    if row is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=_slug_taken(MANAGED_SLUG, organization),
+        )
     await session.refresh(row)
     return await _out(session, row, settings.runtime.e2b.managed)
 
@@ -648,10 +768,19 @@ async def update_runtime(
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=_STORE_AN_OWN_KEY)
         to_managed = current == "own" and asked == "managed"
         if to_managed:
-            _refuse_landing_on_the_managed_key(
-                settings, row.organization_slug, row.type, payload.details
-            )
-        details = _validated_details(row.type, {**payload.details, "sandbox_key": asked})
+            owner = await session.get(Organization, row.organization_id)
+            assert owner is not None
+            _refuse_landing_on_the_managed_key(settings, owner, row.type, payload.details)
+        current_model = model_key_of(row.details)
+        asked_model = payload.details.get("model_key", current_model)
+        if asked_model == "managed" and current_model != "managed":
+            _refuse_without_the_claude_key(settings)
+        if row.type == "claude_api" and asked_model != current_model:
+            await _refuse_moving_a_live_model_key(session, row, asked_model)
+        merged = {**payload.details, "sandbox_key": asked}
+        if row.type == "claude_api":
+            merged["model_key"] = asked_model
+        details = _validated_details(row.type, merged)
         # A live run keeps the kind it spawned with, but its E2B sandbox needs the runtime's key,
         # which only an E2B runtime holds.
         moved = details.get("isolation") != row.details.get("isolation")
@@ -703,6 +832,10 @@ async def delete_runtime(runtime_id: int, session: SessionDep) -> Response:
             detail=f"Runtime {row.slug!r} still has live step run(s) ({live}). Wait for them "
             "to finish, or interrupt them first.",
         )
+    if is_managed(row):
+        owner = await session.get(Organization, row.organization_id, with_for_update=True)
+        assert owner is not None
+        owner.settings = {**(owner.settings or {}), REMOVED_KEY: True}
     await session.execute(sql_delete(Runtime).where(Runtime.id == runtime_id))
     await session.flush()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -892,14 +1025,17 @@ async def check_credential(
     Not rate-limited, like every route here: each press is one GET per credential."""
     row = await _require_runtime(session, runtime_id)
     name = credential_name_for(row.type)
-    held = await store.get_for_runtime(session, row.id, name)
-    result = await probe(
-        row.type,
-        {} if held is None else {name: held},
-        client=http,
-        held="stored",
-        details=row.details,
-    )
+    if model_key_of(row.details) == "managed":
+        result = await _factorial_claude_key()
+    else:
+        held = await store.get_for_runtime(session, row.id, name)
+        result = await probe(
+            row.type,
+            {} if held is None else {name: held},
+            client=http,
+            held="stored",
+            details=row.details,
+        )
     e2b: CredentialCheckOut | None = None
     if _is_e2b(row):
         team = await sandbox_team(session, row, settings.runtime.e2b.managed)

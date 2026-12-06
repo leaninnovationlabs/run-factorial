@@ -59,6 +59,7 @@ import { isDashboardPath } from "./paths";
 import { capped, describeTarget, keepsNativeMenu, pointedElement } from "./pointed";
 import { ShowMeSpotlight, type Shown, showMeHref } from "./showMe";
 import { isBlank, type Stream, useConversationStream } from "./useConversationStream";
+import { useStrayDropGuard } from "./useFileDrop";
 
 export const ASSISTANT_PATH = "/assistant";
 
@@ -104,6 +105,9 @@ type Assistant = {
   /** The "Assistant" group for a menu a place already has, or null for a reader who may not use
    *  the assistant. `pointed` is read when an entry is chosen. */
   pointEntries: (pointed: () => Pointed) => MenuEntry | null;
+  /** Read the open conversation's items again: a card waiting on a redraw the stream has not
+   *  brought. Here rather than in the session, so a card is not drawn again for every word. */
+  refreshConversation: () => void;
 };
 
 /** What the assistant's page reads and writes across visits. */
@@ -172,6 +176,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   /** The frame the bar was minimized from, which it opens again. */
   const barFrom = useRef<Frame>("mini");
   const canAsk = useCan("assistant:use");
+  useStrayDropGuard();
   const startsNew = useRef(false);
   const wantsFocus = useRef(false);
   const [pointedCount, setPointedCount] = useState(0);
@@ -298,8 +303,9 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
               ],
             }
           : null,
+      refreshConversation: stream.refresh,
     }),
-    [frame, prefs, canDock, canAsk],
+    [frame, prefs, canDock, canAsk, stream.refresh],
   );
   const assistantNow = useRef<Assistant | null>(null);
   assistantNow.current = assistant;

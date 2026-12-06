@@ -1,10 +1,11 @@
-"""GitLab issue writer: the GitHub App writer's twin for a GitLab ticket source."""
+"""Opening a ticket on the GitLab tracker: the GitHub tracker's twin for a GitLab ticket
+source."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from orchestrator.gitlab.issues import GitLabIssueWriter
+from orchestrator.gitlab.host import GitLabTracker
 
 
 class _Client:
@@ -52,11 +53,11 @@ class _Client:
 
 async def test_create_opens_the_issue_with_labels_and_assignee() -> None:
     client = _Client()
-    writer = GitLabIssueWriter(client)  # type: ignore[arg-type]
+    tracker = GitLabTracker(client)  # type: ignore[arg-type]
 
-    assert await writer.assignable("group/app", "operator") is True
-    assert await writer.labels("group/app") == frozenset({"factorial:new"})
-    issue = await writer.create(
+    assert await tracker.assignable("group/app", "operator") is True
+    assert await tracker.labels("group/app") == frozenset({"factorial:new"})
+    issue = await tracker.create_ticket(
         "group/app",
         title="Do the thing",
         body="body",
@@ -64,7 +65,7 @@ async def test_create_opens_the_issue_with_labels_and_assignee() -> None:
         assignees=["operator"],
     )
 
-    assert issue.number == 7
+    assert issue.key == "7"
     create = next(call for call in client.calls if call[0] == "POST")
     assert create[1] == "/projects/group%2Fapp/issues"
     assert create[2] == {
@@ -77,9 +78,9 @@ async def test_create_opens_the_issue_with_labels_and_assignee() -> None:
 
 async def test_find_marked_returns_the_earliest_matching_issue() -> None:
     client = _Client()
-    writer = GitLabIssueWriter(client)  # type: ignore[arg-type]
+    tracker = GitLabTracker(client)  # type: ignore[arg-type]
 
-    found = await writer.find_marked(
+    found = await tracker.find_marked(
         "group/app",
         "factorial-request:abc",
         creator="bot",
@@ -87,4 +88,39 @@ async def test_find_marked_returns_the_earliest_matching_issue() -> None:
     )
 
     assert found is not None
-    assert found.number == 4
+    assert found.key == "4"
+
+
+class _TwoMarked(_Client):
+    """One page holding two issues with one marker, iid 10 listed before iid 9."""
+
+    async def get(self, url: str, **params: object) -> object:
+        self.calls.append(("GET", url, params))
+        if not url.endswith("/issues") or params.get("page") not in (None, 1):
+            return []
+        return [
+            {
+                "iid": iid,
+                "title": "t",
+                "description": "x\n<!-- factorial-request:abc -->",
+                "state": "opened",
+                "labels": [],
+                "assignees": [],
+            }
+            for iid in (10, 9)
+        ]
+
+
+async def test_the_earliest_marked_issue_is_the_lowest_iid_not_the_first_text() -> None:
+    """Keys are text, and "10" sorts before "9" as text: the original is the lower iid."""
+    tracker = GitLabTracker(_TwoMarked())  # type: ignore[arg-type]
+
+    found = await tracker.find_marked(
+        "group/app",
+        "factorial-request:abc",
+        creator="bot",
+        since=datetime(2026, 10, 1, tzinfo=UTC),
+    )
+
+    assert found is not None
+    assert found.key == "9"

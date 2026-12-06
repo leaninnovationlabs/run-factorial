@@ -17,9 +17,11 @@ first would leave the install with data and no owner.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 import ssl
@@ -43,8 +45,8 @@ from orchestrator.access.accounts import (
     user_by_email,
 )
 from orchestrator.api.access import from_the_dashboard
-from orchestrator.api.deps import AccountSessionsDep, SettingsDep
-from orchestrator.api.services import membership
+from orchestrator.api.deps import AccountSessions, AccountSessionsDep, SettingsDep
+from orchestrator.api.services import github_app, membership
 from orchestrator.api.sessions import (
     SESSION_COOKIE,
     SignedSession,
@@ -56,12 +58,19 @@ from orchestrator.settings import APP_PREFIX, AuthSettings, Settings
 __all__ = [
     "GoogleIdentity",
     "OidcIdentity",
+    "app_root",
+    "cookies_secure",
     "google_identity_dependency",
     "live_session",
+    "local_path",
     "oidc_identity_dependency",
+    "pkce_challenge",
+    "pkce_verifier",
     "router",
     "set_session_cookie",
 ]
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["auth"])
 
@@ -69,6 +78,10 @@ STATE_COOKIE = "sf_oauth_state"
 PROVIDER_COOKIE = "sf_oauth_provider"
 PKCE_COOKIE = "sf_oauth_pkce"
 ID_TOKEN_COOKIE = "sf_id_token"
+#: How long a sign-out waits for the database to drop its GitHub proof.
+_FORGET_SECONDS = 2.0
+#: The event loop holds only a weak reference to a task.
+_forgetting: set[asyncio.Task[None]] = set()
 #: The dashboard path to land on after the callback. The dashboard shows its sign-in screen in
 #: place of whatever page a lapsed session was on, so that page is what `next` names.
 NEXT_COOKIE = "sf_oauth_next"
@@ -138,11 +151,11 @@ def _tls_verify() -> ssl.SSLContext:
     return context
 
 
-def _pkce_verifier() -> str:
+def pkce_verifier() -> str:
     return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
 
 
-def _pkce_challenge(verifier: str) -> str:
+def pkce_challenge(verifier: str) -> str:
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
@@ -266,7 +279,7 @@ def _require_enabled(settings: Settings) -> None:
         )
 
 
-def _secure(settings: Settings) -> bool:
+def cookies_secure(settings: Settings) -> bool:
     return settings.auth.external_url.startswith("https")
 
 
@@ -282,13 +295,13 @@ def _redirect_uri(settings: Settings) -> str:
     return f"{settings.auth.external_url.rstrip('/')}{APP_PREFIX}/auth/callback"
 
 
-def _app_root(request: Request) -> str:
+def app_root(request: Request) -> str:
     """Where the app is mounted (`APP_PREFIX` behind the site, empty in a test of the app alone).
     Its cookies and redirects go there, because a browser sends `/auth` cookies only to `/auth`."""
     return str(request.scope.get("root_path", ""))
 
 
-def _local_path(value: str | None, root: str) -> str | None:
+def local_path(value: str | None, root: str) -> str | None:
     """`value` if it is a path on this origin, else None, so `next` cannot become an open
     redirect: a scheme, a host, a protocol-relative `//`, a backslash (which browsers read as a
     slash) or a control character each refuse it. So does anything outside ASCII: the cookie that
@@ -328,7 +341,7 @@ def set_session_cookie(
         ),
         max_age=settings.auth.session_max_age,
         httponly=True,
-        secure=_secure(settings) or _reached_by_https(request),
+        secure=cookies_secure(settings) or _reached_by_https(request),
         samesite="lax",
         path="/",
     )
@@ -371,7 +384,7 @@ def _start_login(
     pkce: bool = False,
 ) -> RedirectResponse:
     state = secrets.token_urlsafe(24)
-    verifier = _pkce_verifier() if pkce else None
+    verifier = pkce_verifier() if pkce else None
     params = {
         "client_id": client_id,
         "redirect_uri": _redirect_uri(settings),
@@ -381,7 +394,7 @@ def _start_login(
         **extra,
     }
     if verifier:
-        params["code_challenge"] = _pkce_challenge(verifier)
+        params["code_challenge"] = pkce_challenge(verifier)
         params["code_challenge_method"] = "S256"
     response = RedirectResponse(
         f"{authorize_url}?{urlencode(params)}",
@@ -399,11 +412,11 @@ def _start_login(
             value,
             max_age=600,
             httponly=True,
-            secure=_secure(settings),
+            secure=cookies_secure(settings),
             samesite="lax",
             path=f"{root}/auth",
         )
-    target = _local_path(next_path, root)
+    target = local_path(next_path, root)
     if target is None:
         response.delete_cookie(NEXT_COOKIE, path=f"{root}/auth")
     else:
@@ -412,7 +425,7 @@ def _start_login(
             target,
             max_age=600,
             httponly=True,
-            secure=_secure(settings),
+            secure=cookies_secure(settings),
             samesite="lax",
             path=f"{root}/auth",
         )
@@ -429,8 +442,8 @@ async def login(
     links keep working when a deployment swaps Google for Okta."""
     _require_enabled(settings)
     if settings.auth.google_enabled:
-        return _google_login(settings, _app_root(request), next_path)
-    return await _oidc_login(settings, _app_root(request), next_path)
+        return _google_login(settings, app_root(request), next_path)
+    return await _oidc_login(settings, app_root(request), next_path)
 
 
 @router.get("/auth/google/login")
@@ -440,7 +453,7 @@ async def google_login(
     next_path: Annotated[str | None, Query(alias="next")] = None,
 ) -> RedirectResponse:
     _require_google(settings)
-    return _google_login(settings, _app_root(request), next_path)
+    return _google_login(settings, app_root(request), next_path)
 
 
 @router.get("/auth/oidc/login")
@@ -450,7 +463,7 @@ async def oidc_login(
     next_path: Annotated[str | None, Query(alias="next")] = None,
 ) -> RedirectResponse:
     _require_oidc(settings)
-    return await _oidc_login(settings, _app_root(request), next_path)
+    return await _oidc_login(settings, app_root(request), next_path)
 
 
 def _google_login(settings: Settings, root: str, next_path: str | None) -> RedirectResponse:
@@ -503,7 +516,7 @@ async def callback(
     state: str | None = None,
 ) -> RedirectResponse:
     _require_enabled(settings)
-    root = _app_root(request)
+    root = app_root(request)
     expected_state = request.cookies.get(STATE_COOKIE)
     if not state or not expected_state or not hmac.compare_digest(state, expected_state):
         return _back_to_sign_in(root, "retry")
@@ -551,7 +564,7 @@ async def callback(
         return _back_to_sign_in(root, "refused")
 
     # Checked again here: the cookie is ours, but it is a value the browser sent back.
-    target = _local_path(request.cookies.get(NEXT_COOKIE), root) or f"{root}/"
+    target = local_path(request.cookies.get(NEXT_COOKIE), root) or f"{root}/"
     response = RedirectResponse(target, status_code=status.HTTP_302_FOUND)
     response.delete_cookie(STATE_COOKIE, path=f"{root}/auth")
     response.delete_cookie(PROVIDER_COOKIE, path=f"{root}/auth")
@@ -566,7 +579,7 @@ async def callback(
             id_token,
             max_age=settings.auth.session_max_age,
             httponly=True,
-            secure=_secure(settings),
+            secure=cookies_secure(settings),
             samesite="lax",
             path="/",
         )
@@ -623,8 +636,35 @@ def _clear_session_cookies(response: Response) -> None:
     response.delete_cookie(ID_TOKEN_COOKIE, path="/")
 
 
+async def _forget_proofs(
+    request: Request, settings: Settings, account_sessions: AccountSessions
+) -> None:
+    cookie = request.cookies.get(SESSION_COOKIE)
+    if cookie is None or _signed(request, settings) is None:
+        return
+
+    async def forget() -> None:
+        try:
+            async with account_sessions() as session:
+                await github_app.forget_session(session, cookie)
+        except Exception:
+            # A sign-out always clears the cookie; the proof ends on its own in minutes.
+            log.exception("a sign-out left its GitHub proof")
+
+    # Its own task, and waited for rather than cancelled: cancelling a query or closing its
+    # connection can itself hang on a database that does not answer.
+    task = asyncio.create_task(forget())
+    _forgetting.add(task)
+    task.add_done_callback(_forgetting.discard)
+    _, late = await asyncio.wait({task}, timeout=_FORGET_SECONDS)
+    if late:
+        log.warning("a sign-out did not wait for its GitHub proof to be dropped")
+
+
 @router.get("/auth/logout")
-async def logout_and_leave_idp(request: Request, settings: SettingsDep) -> RedirectResponse:
+async def logout_and_leave_idp(
+    request: Request, settings: SettingsDep, account_sessions: AccountSessionsDep
+) -> RedirectResponse:
     """Clear the factory session, then end the IdP session when the issuer supports it.
 
     A POST only drops our cookie. Okta (and any OIDC issuer with `end_session_endpoint`)
@@ -632,7 +672,7 @@ async def logout_and_leave_idp(request: Request, settings: SettingsDep) -> Redir
     """
     # The bare origin, not the prefix: it is the post-logout URI the IdP has registered, and the
     # app 302s it into the prefix.
-    root = _app_root(request)
+    root = app_root(request)
     destination = (
         settings.auth.external_url.rstrip("/") + "/" if settings.auth.external_url else f"{root}/"
     )
@@ -640,6 +680,7 @@ async def logout_and_leave_idp(request: Request, settings: SettingsDep) -> Redir
         # A GET can be a link on another site; only the dashboard's own sign-out, or the address
         # bar, ends a session this way. A browser too old to send the header is let through.
         return RedirectResponse(destination, status_code=status.HTTP_302_FOUND)
+    await _forget_proofs(request, settings, account_sessions)
     end_session = ""
     if settings.auth.oidc_enabled:
         try:
@@ -667,7 +708,10 @@ async def logout_and_leave_idp(request: Request, settings: SettingsDep) -> Redir
 
 
 @router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout() -> Response:
+async def logout(
+    request: Request, settings: SettingsDep, account_sessions: AccountSessionsDep
+) -> Response:
+    await _forget_proofs(request, settings, account_sessions)
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     _clear_session_cookies(response)
     return response

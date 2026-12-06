@@ -76,6 +76,6 @@ objective. The run is complete only when your PR is open.
 ## What not to do
 
 - Do not write application code, tests, or config.
-- Do not stop and wait for input; nobody has to answer. Assume and document instead.
+- Do not stop and wait for input before you ask for review. Assume and document instead.
 - Do not pad. A reviewer who skims will miss the assumption that matters.
 - Do not invent facts about the codebase. If you did not read it, the tag is not `repo`.

@@ -10,14 +10,33 @@
  *
  * Some models write a list with a bullet character, which markdown reads as one paragraph, so a
  * line that starts with one is made a `-` item before the text is parsed (`bulletLines`).
+ *
+ * Inline code that is a config file's path links to the editor on it (`configFileLink`), for the
+ * project the conversation is asking about (`ChatProject`); with none, it stays code.
  */
 
-import { memo } from "react";
+import { createContext, memo, type ReactNode, useContext } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Code, CodeBlock, cx } from "../../ui";
+import { Code, CodeBlock, cx, DiffBlock } from "../../ui";
 import { DashboardLink, isDashboardPath } from "../AssistantProvider";
+import { configFileLink } from "../configFileLink";
 import { useBodyText } from "../frames";
+
+/** The project the conversation is asking about, or null. */
+export const ChatProject = createContext<number | null>(null);
+
+function InlineCode({ children }: { children?: ReactNode }) {
+  const projectId = useContext(ChatProject);
+  const href = typeof children === "string" ? configFileLink(children, projectId) : null;
+  return href ? (
+    <DashboardLink to={href}>
+      <Code>{children}</Code>
+    </DashboardLink>
+  ) : (
+    <Code>{children}</Code>
+  );
+}
 
 const LINK = "font-medium underline underline-offset-2";
 
@@ -43,7 +62,19 @@ export function bulletLines(text: string): string {
     .join("\n");
 }
 
-type Hast = { type: string; value?: string; children?: Hast[] };
+type Hast = {
+  type: string;
+  value?: string;
+  tagName?: string;
+  properties?: { className?: unknown };
+  children?: Hast[];
+};
+
+function isDiffFence(node: Hast | undefined): boolean {
+  const code = node?.children?.find((child) => child.tagName === "code");
+  const classes = code?.properties?.className;
+  return Array.isArray(classes) && classes.includes("language-diff");
+}
 
 function textOf(node: Hast | undefined): string {
   if (!node) return "";
@@ -81,8 +112,15 @@ const COMPONENTS: Components = {
   blockquote: ({ children }) => (
     <blockquote className="border-l-2 border-bold pl-3 text-subtle">{children}</blockquote>
   ),
-  code: ({ children }) => <Code>{children}</Code>,
-  pre: ({ node }) => <CodeBlock text={textOf(node as Hast).replace(/\n$/, "")} label="code" />,
+  code: ({ children }) => <InlineCode>{children}</InlineCode>,
+  pre: ({ node }) => {
+    const text = textOf(node as Hast).replace(/\n$/, "");
+    return isDiffFence(node as Hast) ? (
+      <DiffBlock lenient text={text} label="diff" />
+    ) : (
+      <CodeBlock text={text} label="code" />
+    );
+  },
   table: ({ children }) => (
     <div className="overflow-x-auto">
       <table className="w-full border-collapse">{children}</table>
@@ -103,13 +141,42 @@ const COMPONENTS: Components = {
   ),
 };
 
+/** A link as text that shows its address, never as something to click. */
+function PlainLink({ href, children }: { href?: string; children?: ReactNode }) {
+  if (!href || children === href) return <span>{href || children}</span>;
+  return (
+    <span>
+      {children} ({href})
+    </span>
+  );
+}
+
+const PLAIN: Components = {
+  ...COMPONENTS,
+  a: ({ href, children }) => <PlainLink href={href}>{children}</PlainLink>,
+};
+
 /** Memoized on its text: the provider holds the draft, so every key typed in the composer draws
- *  the conversation again, and markdown is parsed on every draw of a reply. */
-export const AssistantText = memo(function AssistantText({ text }: { text: string }) {
+ *  the conversation again, and markdown is parsed on every draw of a reply.
+ *
+ *  `plainLinks` is for text an agent wrote, which a prompt injection may have shaped: a link there
+ *  shows where it goes and is not followed. */
+export const AssistantText = memo(function AssistantText({
+  text,
+  plainLinks = false,
+}: {
+  text: string;
+  plainLinks?: boolean;
+}) {
   const body = useBodyText();
   return (
     <div className={cx("space-y-2 leading-relaxed break-words text-default", body)}>
-      <Markdown remarkPlugins={[remarkGfm]} skipHtml urlTransform={safeUrl} components={COMPONENTS}>
+      <Markdown
+        remarkPlugins={[remarkGfm]}
+        skipHtml
+        urlTransform={plainLinks ? (url) => url : safeUrl}
+        components={plainLinks ? PLAIN : COMPONENTS}
+      >
         {bulletLines(text)}
       </Markdown>
     </div>

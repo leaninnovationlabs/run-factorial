@@ -7,10 +7,10 @@
  * the server's arrays are the geography, so a row's presence (`branch_protection` disappears
  * under `policy: ignored`) and state come from the same truth the activation check reads. The
  * sections are the pages that put those rows in a reading order, some of them several to a page:
- * Git Source draws every row about the repository host — the App's reach, the rules on the default
- * and config branches, the CI, the gate approvers — and Tickets draws the ticket source and its
- * GitHub connection with the labels its issues carry. The config branch itself, missing or on a
- * pushed head, is Process's.
+ * Git Source draws every row about the repository host — its connection and webhook, the App's
+ * reach, the rules on the default and config branches, the CI, the gate approvers — and Tickets
+ * draws the ticket source, which reads through that connection, with the labels its issues carry.
+ * The config branch itself, missing or on a pushed head, is Process's.
  * Details has no row of its own, and Runtime adds the project's permits to its runtime rows.
  */
 
@@ -25,6 +25,9 @@ export const ROW_TITLES: Record<ReadinessKey, string> = {
   config_branch: "Config branch",
   config_branch_rules: "Config branch rules",
   ticket_source: "Ticket source",
+  tracker: "Tracker connection",
+  tracker_webhook: "Tracker webhook",
+  tracker_users: "Tracker users",
   process_config: "Process config",
   secrets: "Secrets",
   labels: "Ticket labels",
@@ -69,6 +72,7 @@ export const READINESS: Record<
 export const NEVER_BLOCKS = new Set<ReadinessKey>([
   "app_access",
   "github_webhook",
+  "tracker_webhook",
   "labels",
   "branch_protection",
   "config_branch_rules",
@@ -128,12 +132,15 @@ export const SECTIONS: readonly Section[] = [
     probe: false,
     summary: "Name and description",
   },
-  // Everything the repository host must carry, read live: the App's reach, the rules on the
-  // default and config branches, the CI that `ci_green` waits on, and who may approve a gate.
+  // Set up first: the host and its connection, which every other page reads through, then what
+  // the repository must carry, read live: the App's reach, the rules on the default and config
+  // branches, the CI that `ci_green` waits on, and who may approve a gate.
   {
     slug: "repository-setup",
     title: "Git source",
     keys: [
+      "github_connection",
+      "github_webhook",
       "app_access",
       "branch_protection",
       "config_branch_rules",
@@ -154,11 +161,10 @@ export const SECTIONS: readonly Section[] = [
   {
     slug: "ticket-source",
     title: "Tickets",
-    keys: ["ticket_source", "github_connection", "github_webhook", "labels"],
+    keys: ["ticket_source", "tracker", "tracker_webhook", "tracker_users", "labels"],
     icon: "tickets",
     probe: true,
     alwaysShown: true,
-    saidInBody: ["github_connection", "github_webhook"],
   },
   // Which runtime each process runs on, and what this project permits them: the runtimes, the
   // extra hosts, the MCP servers. Permits are operator state rather than a readiness row, so the

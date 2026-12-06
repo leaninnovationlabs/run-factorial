@@ -10,6 +10,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Final
 
+from runtime.adapters._cli.forge import ENV_GIT_FORGE, ENV_GIT_HOST, run_forge
 from runtime.adapters._cli.probes import PROBEABLE_EXPECTATIONS
 from runtime.adapters._cli.process import CommandResult
 from runtime.contract import (
@@ -152,11 +153,12 @@ def config_gone(sha: str | None) -> str:
         "repository."
     )
 
-def agent_git_identity(bot_login: str) -> dict[str, str]:
+def agent_git_identity(bot_login: str, host: str = "github.com") -> dict[str, str]:
     """Who an agent's commits name, by env: a session's HOME holds no `.gitconfig`, and git on a
-    host with no mail domain refuses to commit without one."""
+    host with no mail domain refuses to commit without one. The address is the noreply domain
+    of the run's own forge host."""
     name = bot_login or "factorial-agent"
-    email = f"{name}@users.noreply.github.com"
+    email = f"{name}@users.noreply.{host}"
     return {
         "GIT_AUTHOR_NAME": name,
         "GIT_AUTHOR_EMAIL": email,
@@ -183,6 +185,37 @@ def host_session_environment(carried: Collection[str] = ()) -> dict[str, str]:
 
 def config_env(sha: str | None) -> dict[str, str]:
     return {ENV_CONFIG_SHA: sha} if sha else {}
+
+
+def workspace_lines(workspace: Workspace) -> list[str]:
+    """The `# Workspace` section. Agent instructions name no branch, only "your branch" and "the
+    base branch", so this is where the process file's names reach the agent."""
+    lines = [
+        "# Workspace",
+        f"- repo: {workspace.repo}",
+        f"- your branch: {workspace.branch}",
+        f"- base branch: {workspace.base}",
+        *config_lines(workspace),
+        "",
+        'The instructions call these "your branch" and "the base branch". Use these exact names '
+        "in every git, gh and glab command.",
+    ]
+    if "{slug}" in workspace.branch:
+        glob = workspace.branch.replace("{slug}", "*")
+        lines.append(
+            "Your branch is a pattern, not a name: resolve it before any git, gh or glab command. "
+            f"Run `git ls-remote --heads origin '{glob}'` and list the open PRs (or MRs) whose "
+            f"head matches {glob} (`gh pr list --head` needs an exact name, so list them and "
+            "match the head yourself). If one exists, use that name as your branch everywhere, "
+            "including every `--head` lookup and checkout. If none exists, fill `{slug}` with a "
+            "short slug and keep the rest exactly as written."
+        )
+    lines.append(
+        "You are in a checkout of the repo at the base branch. Push your branch and open the PR "
+        "yourself (`gh` is authenticated)."
+    )
+    return lines
+
 
 def config_lines(workspace: Workspace) -> list[str]:
     """The `# Workspace` line that points the agent at its pinned config."""
@@ -221,7 +254,7 @@ _TEXT_RULE: Final = (
 def files_lines(spec: RunSpec) -> list[str]:
     """The `# Files` section (tech-stack decision 71): the files the dashboard shows from the
     branch the run pushes, and the rules each is served under, once per type. Adapter translation
-    of `RunSpec.shown_files`, as "branch to push" is. Nothing when the step shows no files. What
+    of `RunSpec.shown_files`, as "your branch" is. Nothing when the step shows no files. What
     to write in a file is the agent's instructions', never this section's. A path with `*` is a
     pattern, explained once; one whose extension is not fixed gets every rule."""
     if not spec.shown_files:
@@ -282,21 +315,35 @@ def git_env(secrets: Mapping[str, str]) -> dict[str, str]:
     token = secrets.get(ENV_GH_TOKEN)
     if not token:
         return {}
-    host = secrets.get("GIT_HTTP_HOST") or "github.com"
-    if host == "github.com":
-        return {
+    kind, host = run_forge(secrets)
+    if kind == "gitlab" and not secrets.get(ENV_GIT_HOST):
+        raise SpawnError(
+            "This GitLab run names no GitLab host, so its token would have no server to go to. "
+            "Check the project's GitLab connection on Git source.",
+            reason=SpawnReason.CONFIG,
+        )
+    if kind == "github":
+        env = {
             ENV_GH_TOKEN: token,
             "GITHUB_TOKEN": token,  # `gh` accepts either; some subcommands only read this one
             "GIT_CONFIG_COUNT": "2",
             "GIT_CONFIG_KEY_0": "credential.helper",
             "GIT_CONFIG_VALUE_0": "",
-            "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
+            "GIT_CONFIG_KEY_1": f"credential.https://{host}.helper",
             "GIT_CONFIG_VALUE_1": (
                 '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
             ),
             "GIT_TERMINAL_PROMPT": "0",  # fail instead of blocking forever on a missing credential
         }
-    # GitLab (and any other non-GitHub host): oauth2, scoped helper, no osxkeychain prompt.
+        if host != "github.com":
+            # gh reads an Enterprise Server's token from GH_ENTERPRISE_TOKEN, never GH_TOKEN.
+            env |= {
+                "GH_HOST": host,
+                "GH_ENTERPRISE_TOKEN": token,
+                ENV_GIT_FORGE: kind,
+                ENV_GIT_HOST: host,
+            }
+        return env
     helper = '!f() { echo username=oauth2; echo "password=$GH_TOKEN"; }; f'
     return {
         ENV_GH_TOKEN: token,
@@ -310,7 +357,8 @@ def git_env(secrets: Mapping[str, str]) -> dict[str, str]:
         "GIT_ASKPASS": "",
         "GITLAB_TOKEN": token,
         "GITLAB_HOST": host,
-        "GIT_HTTP_HOST": host,
+        ENV_GIT_FORGE: kind,
+        ENV_GIT_HOST: host,
         **GLAB_QUIET_ENV,
     }
 

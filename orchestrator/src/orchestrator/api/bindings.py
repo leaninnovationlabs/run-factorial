@@ -1,16 +1,15 @@
-"""Which Runtime each project's process binds — one rule, read by three routes.
+"""Which Runtime each project's process binds — one rule, read by two routes.
 
-The projects list's Runtime column, the runtimes list's connected count and a runtime's own page
-all come from `process_bindings`, so no two of them can disagree. The rule is the one readiness
-applies (`factorial.registry.latest_process_versions` + `config.runtime`): a project is bound by
-the `runtime:` the latest version of each AVAILABLE lane names — the version a ticket entering
-that lane now would pin — and by nothing an older version, a retired lane, or an in-flight
-ticket says. One row per lane, so a project running several processes binds each runtime they
-name; a reader that wants one runtime per project picks the default lane's.
+The runtimes list's connected count and a runtime's own page both come from `process_bindings`,
+so the two cannot disagree. The rule is the one readiness applies
+(`factorial.registry.latest_process_versions` + `config.runtime`): a project is bound by the
+`runtime:` the latest version of each AVAILABLE lane names — the version a ticket entering that
+lane now would pin — and by nothing an older version, a retired lane, or an in-flight ticket
+says. One row per lane, so a project running several processes binds each runtime they name.
 
 A slug with no Runtime row is still a binding as far as the project is concerned (the process
-names it, and the projects list shows it) but binds no runtime: readiness calls that row
-"no longer exists", and a count that credited it would name a runtime that is not there.
+names it) but binds no runtime: readiness calls that row "no longer exists", and a count that
+credited it would name a runtime that is not there.
 """
 
 from __future__ import annotations

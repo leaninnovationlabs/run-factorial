@@ -8,9 +8,11 @@
  *
  * Every run has a Terminal section, even one that never had a terminal: it says so there, and its
  * Transcript switch shows the run's transcript in the terminal's place. The section opens on the
- * terminal. The terminal stays mounted behind the transcript, so switching back keeps the
- * connection and the writer seat; the transcript mounts afresh each time, so a live one opens at
- * its foot.
+ * terminal when the reader can attach to it, and on the transcript otherwise. That choice is made
+ * once per selected run, from the terminal query `TerminalTab` already runs (read here without a
+ * fetch of its own); a later change in the terminal never flips the view under a reader. The
+ * terminal stays mounted behind the transcript, so switching back keeps the connection and the
+ * writer seat; the transcript mounts afresh each time, so a live one opens at its foot.
  *
  * A section mounts when it first expands and stays mounted through a collapse, hidden in its own
  * place, so a collapsed terminal keeps its connection and a collapsed preview keeps its page. A
@@ -28,12 +30,16 @@
  *
  * Keyed on the step by its caller, not on the run: moving to another attempt keeps what the
  * reader had open, the Preview's tab too. An attempt that arrives as a live agent run opens its
- * terminal, with the transcript switched off.
+ * Terminal section, and the view inside it is chosen again for that run.
  */
 
+import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { api } from "../../api/client";
+import { keys } from "../../api/keys";
+import { useCan, useOrganizationDetail } from "../../api/organizationQueries";
 import { useRunActivity } from "../../api/queries";
-import type { StepRun } from "../../api/types";
+import type { StepRun, TrackerDisplay } from "../../api/types";
 import type { ForgeHost } from "../../forge";
 import { runShown } from "../../status";
 import { TerminalTab, TerminalUnavailable } from "../terminal/TerminalTab";
@@ -84,6 +90,7 @@ export function OutputDrawer({
   spawn,
   repo,
   forge,
+  tracker = null,
   hasPreview,
   declaresFiles,
   awaitsReview = false,
@@ -104,7 +111,8 @@ export function OutputDrawer({
   latest: StepRun | null;
   spawn: Spawn | undefined;
   repo: string | null | undefined;
-  forge?: ForgeHost;
+  forge: ForgeHost;
+  tracker?: TrackerDisplay | null;
   /** The step's pinned config declares a preview. */
   hasPreview: boolean;
   /** That preview declares files: the section is called Files. */
@@ -130,7 +138,28 @@ export function OutputDrawer({
     named && sections.includes(named) ? [named] : phone ? ["terminal"] : sections,
   );
   const [mounted, setMounted] = useState<ReadonlySet<NamedSection>>(() => new Set(open));
-  const [transcript, setTranscript] = useState(false);
+  const [transcript, setTranscriptState] = useState(false);
+  // The run whose view the reader chose: no answer moves it after that.
+  const readerChose = useRef<number | null>(null);
+  const setTranscript = (on: boolean) => {
+    readerChose.current = run.id;
+    setTranscriptState(on);
+  };
+  const terminalInfo = useQuery({
+    queryKey: keys.runTerminal(run.id),
+    queryFn: () => api.getRunTerminal(run.id),
+    enabled: false,
+  }).data;
+  const permissionsKnown = useOrganizationDetail().isSuccess;
+  const canTerminal = useCan("tickets:terminal");
+  // An unsettled answer or unread permissions would pick the transcript for a run about to attach.
+  useEffect(() => {
+    if (readerChose.current === run.id) return;
+    if (run.kind !== "agent") return setTranscriptState(true);
+    if (!permissionsKnown || !terminalInfo) return;
+    if (!terminalInfo.attachable && !terminalInfo.settled) return;
+    setTranscriptState(!(terminalInfo.attachable && canTerminal));
+  }, [run.id, run.kind, terminalInfo, canTerminal, permissionsKnown]);
   const [entry, setEntry] = useState<string | null>(null);
   const [text, setText] = useState<LongContent | null>(null);
   const shownRun = useRef(run.id);
@@ -141,7 +170,6 @@ export function OutputDrawer({
       setOpen((before) =>
         phone ? ["terminal"] : before.includes("terminal") ? before : [...before, "terminal"],
       );
-      setTranscript(false);
     }
   }, [run, phone]);
 
@@ -165,7 +193,8 @@ export function OutputDrawer({
 
   // The gate's change request takes the footer first; Approve then stays in the terminal.
   const approve = !awaitsReview ? null : hasPreview && !reviewGate ? "footer" : "terminal";
-  const { shown: approveShown } = useReviewOffer(run, approve === "footer");
+  const current = latest === null || latest.id === run.id;
+  const { state: approveState } = useReviewOffer(run, approve === "footer", { current });
 
   const runId = run.runtime_run_id;
   const activity = useRunActivity(run.id, Boolean(runId), isLive(run));
@@ -225,7 +254,9 @@ export function OutputDrawer({
             }}
           />
         ) : (
-          approveShown && <ReviewApproval run={run} ticketId={ticketId} />
+          approveState !== "hidden" && (
+            <ReviewApproval run={run} ticketId={ticketId} current={current} />
+          )
         )
       }
       onClose={onClose}
@@ -283,7 +314,7 @@ export function OutputDrawer({
                       <TerminalUnavailable
                         why={
                           isLive(run)
-                            ? "this run has no terminal. Switch on Transcript to follow it"
+                            ? "this run has no terminal. Its transcript is under the Transcript switch"
                             : "This step has no terminal."
                         }
                       />
@@ -302,6 +333,7 @@ export function OutputDrawer({
                             entry={entry}
                             repo={repo}
                             forge={forge}
+                            tracker={tracker}
                             held={null}
                             onOpenText={setText}
                           />

@@ -39,7 +39,7 @@ CLIENT = GitHubClient(None)
 
 def _state(number: int, *labels: str, state: str = "open") -> IssueState:
     return IssueState(
-        number=number, title="t", body="", state=state, labels=frozenset(labels), assignees=()
+        key=str(number), title="t", body="", state=state, labels=frozenset(labels), assignees=()
     )
 
 
@@ -115,7 +115,7 @@ async def test_the_listing_asks_for_every_state_under_one_label() -> None:
     issues = await parked.labelled_issues(REPO, LABEL_EXIT)
 
     assert issues is not None
-    assert [(i.number, i.state) for i in issues] == [(1, "closed"), (2, "open")]
+    assert [(i.key, i.state) for i in issues] == [("1", "closed"), ("2", "open")]
     assert api.calls[0]["state"] == "all"
     assert api.calls[0]["labels"] == LABEL_EXIT
 
@@ -124,7 +124,7 @@ async def test_pull_requests_are_dropped_like_admission_drops_them() -> None:
     parked, _ = _parked([[_raw(1, LABEL_EXIT), _raw(2, LABEL_EXIT, pull_request={"url": "x"})]])
     issues = await parked.labelled_issues(REPO, LABEL_EXIT)
     assert issues is not None
-    assert [i.number for i in issues] == [1]
+    assert [i.key for i in issues] == ["1"]
 
 
 async def test_a_failed_listing_is_none_not_an_exception() -> None:
@@ -174,25 +174,38 @@ async def test_two_tickets_under_one_label_cost_one_listing() -> None:
     source = _Counting(issues_by_repo={REPO: (_state(1, LABEL_EXIT), _state(2, LABEL_EXIT))})
     cache = ParkedListings(lambda _client: source)
 
-    first = await cache.issue(CLIENT, REPO, 1, (LABEL_EXIT,))
-    second = await cache.issue(CLIENT, REPO, 2, (LABEL_EXIT,))
+    first = await cache.issue(CLIENT, REPO, "1", (LABEL_EXIT,))
+    second = await cache.issue(CLIENT, REPO, "2", (LABEL_EXIT,))
 
-    assert (first.number, second.number) == (1, 2)  # type: ignore[union-attr]
+    assert (first.key, second.key) == ("1", "2")  # type: ignore[union-attr]
     assert source.calls == [(REPO, LABEL_EXIT)]
     assert (cache.listings, cache.served, cache.fell_back, cache.failed) == (1, 2, 0, 0)
+
+
+async def test_a_parked_listing_is_keyed_by_text() -> None:
+    issue = IssueState(
+        key="7",
+        title="",
+        body="",
+        state="open",
+        labels=frozenset({LABEL_BLOCKED}),
+        assignees=(),
+    )
+    listings = ParkedListings(lambda _client: InMemoryParked({"acme/app": (issue,)}))
+    assert await listings.issue(GitHubClient(None), "acme/app", "7", (LABEL_BLOCKED,)) is issue
 
 
 async def test_a_ticket_absent_from_its_listing_is_a_miss() -> None:
     """The label came off, or the issue moved: the caller reads it itself."""
     listing = InMemoryParked(issues_by_repo={REPO: (_state(1, LABEL_EXIT),)})
     cache = ParkedListings(lambda _client: listing)
-    assert await cache.issue(CLIENT, REPO, 2, (LABEL_EXIT,)) is None
+    assert await cache.issue(CLIENT, REPO, "2", (LABEL_EXIT,)) is None
     assert cache.fell_back == 1
 
 
 async def test_an_unavailable_repo_misses_every_ticket() -> None:
     cache = ParkedListings(lambda _client: InMemoryParked(unavailable=frozenset({REPO})))
-    assert await cache.issue(CLIENT, REPO, 1, (LABEL_EXIT,)) is None
+    assert await cache.issue(CLIENT, REPO, "1", (LABEL_EXIT,)) is None
     assert (cache.listings, cache.served, cache.fell_back, cache.failed) == (1, 0, 1, 1)
 
 
@@ -204,8 +217,8 @@ async def test_each_client_reads_its_own_listing_of_one_repo() -> None:
     sources[other] = _Counting(issues_by_repo={REPO: (_state(1, LABEL_EXIT),)})
     cache = ParkedListings(sources.__getitem__)
 
-    await cache.issue(CLIENT, REPO, 1, (LABEL_EXIT,))
-    await cache.issue(other, REPO, 1, (LABEL_EXIT,))
+    await cache.issue(CLIENT, REPO, "1", (LABEL_EXIT,))
+    await cache.issue(other, REPO, "1", (LABEL_EXIT,))
 
     assert sources[CLIENT].calls == sources[other].calls == [(REPO, LABEL_EXIT)]
 
@@ -214,7 +227,7 @@ async def test_a_blocked_ticket_is_looked_for_under_blocked_then_interrupted() -
     source = _Counting(issues_by_repo={REPO: (_state(7, LABEL_INTERRUPTED),)})
     cache = ParkedListings(lambda _client: source)
 
-    found = await cache.issue(CLIENT, REPO, 7, PARKING_LABELS_BY_STATUS[TicketStatus.BLOCKED])
+    found = await cache.issue(CLIENT, REPO, "7", PARKING_LABELS_BY_STATUS[TicketStatus.BLOCKED])
 
     assert found is not None and LABEL_INTERRUPTED in found.labels
     assert source.calls == [(REPO, LABEL_BLOCKED), (REPO, LABEL_INTERRUPTED)]

@@ -1,20 +1,26 @@
 /**
  * The Runtimes page: the operator-owned substrates a repo's `process.yaml` may name by slug.
  *
- * The same shape as Projects — one full-width list, each row a link to its own page — because
- * a runtime is a thing an operator opens, reads and comes back to, not a row to edit beside a
- * table. The slug is the one column a repo depends on: `process.yaml` writes it after
- * `runtime:`, so it is shown as code, exactly as it must be typed.
+ * One full-width list, each row a link to its own page, because a runtime is a thing an
+ * operator opens, reads and comes back to, not a row to edit beside a table. The slug is the
+ * one column a repo depends on: `process.yaml` writes it after `runtime:`, so it is shown as
+ * code, exactly as it must be typed.
  */
 
-import { Link } from "react-router-dom";
-import { useRuntimes } from "../api/queries";
+import { useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { api } from "../api/client";
+import { useCan } from "../api/organizationQueries";
+import { keys, useManagedRuntime, useRuntimes } from "../api/queries";
+import type { Runtime } from "../api/types";
 import {
   credentialState,
   RUNTIME_TYPE_LABELS,
   sandboxLabelOf,
 } from "../components/runtimes/runtimes";
 import {
+  Button,
   Code,
   DataTable,
   EmptyState,
@@ -44,23 +50,31 @@ const HEAD = [
 export function RuntimesPage() {
   const query = useRuntimes();
   usePageTitle(["Runtimes"]);
+  const [addError, setAddError] = useState<unknown>(null);
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Runtimes"
         actions={
-          <LinkButton
-            to="/runtimes/new"
-            appearance="primary"
-            iconBefore="plus"
-            data-assist-anchor="runtimes.new"
-          >
-            Create runtime
-          </LinkButton>
+          <>
+            <AddManaged onError={setAddError} />
+            <LinkButton
+              to="/runtimes/new"
+              appearance="primary"
+              iconBefore="plus"
+              data-assist-anchor="runtimes.new"
+            >
+              Create runtime
+            </LinkButton>
+          </>
         }
         staleSince={staleSince(query)}
       />
+
+      {addError !== null && (
+        <ErrorMessage error={addError} title="Couldn't add Factorial Managed" />
+      )}
 
       {query.error && !query.data ? (
         <ErrorMessage
@@ -90,7 +104,8 @@ export function RuntimesPage() {
             }
             cells={(runtime) => {
               const connected =
-                credentialState(runtime.type, runtime.credential_names) === "connected";
+                credentialState(runtime.type, runtime.credential_names, runtime.details) ===
+                "connected";
               return {
                 name: (
                   <Link to={`/runtimes/${runtime.slug}`} className="font-medium hover:underline">
@@ -113,6 +128,43 @@ export function RuntimesPage() {
         </Panel>
       )}
     </div>
+  );
+}
+
+/** One click puts back the seeded runtime an org deleted, through its own route so the server
+ *  keeps the org's choice to have removed it until this button is pressed. */
+function AddManaged({ onError }: { onError: (error: unknown) => void }) {
+  const canManage = useCan("runtimes:manage");
+  const state = useManagedRuntime({ enabled: canManage });
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const inFlight = useRef(false);
+  const [pending, setPending] = useState(false);
+  if (!canManage || !state.data?.offered || state.data.present) return null;
+
+  async function add() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(true);
+    onError(null);
+    try {
+      const row = await api.addManagedRuntime();
+      client.setQueryData<Runtime[]>(keys.runtimes, (rows) => rows && [...rows, row]);
+      void client.invalidateQueries({ queryKey: keys.runtimes });
+      void client.invalidateQueries({ queryKey: keys.runtimeManaged });
+      navigate(`/runtimes/${row.slug}`);
+    } catch (caught) {
+      onError(caught);
+    } finally {
+      inFlight.current = false;
+      setPending(false);
+    }
+  }
+
+  return (
+    <Button onClick={add} isLoading={pending}>
+      Add Factorial Managed
+    </Button>
   );
 }
 

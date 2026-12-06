@@ -42,8 +42,8 @@ with the text that sits here, which a test keeps equal, the same `speckit-*`
 skills, and `skills/spec-page/`, which the plan agent declares to write the summary page its
 plan step shows (docs/enable-previews.md). A commit of the template writes the same paths
 without `test-agent`, which the `primary` lane does not name. The one other difference is the MCP server, which needs an endpoint, a
-secret and an allowlist entry: the commit writes it as the inert `mcp/product-docs.yaml.example`,
-and leaves `plan-agent`'s `mcp:` block commented out until you set it up. The **`stacked`**
+secret and an allowlist entry: the commit writes it as the inert `.mcp.json.example`,
+and leaves `plan-agent`'s `mcp:` line commented out until you set it up. The **`stacked`**
 variant remains a separate, leaner prompt set for the other lane shape, where the implementation
 pull request targets the spec branch instead of the base branch. It ships no agent-local skills and
 no MCP server at all; it is not what this sample's own lane matches.
@@ -63,32 +63,32 @@ copy alone unless you edit that file in the builder yourself.
   skills/                      # skills shared by every agent in this process
     project-constitution/SKILL.md
     spec-page/SKILL.md         #   the plan step's summary page (see its `preview.files`)
-  mcp/                         # MCP servers shared by any agent that names them; one YAML
-    product-docs.yaml          #   document per server, file stem == server name. Also the
-                               #   commented reference for the format
+  .mcp.json                    # every MCP server, under `mcpServers` in the shape other
+                               #   tools read; Factorial's own fields sit under `factorial`
   agents/
     <agent-name>/              # folder name == the `agent:` name a process file uses
       agent.yaml               # manifest: prompts, skills, mcp, model, limits, declared
                                #   secrets, permissions. The process's Runtime picks the CLI
       system-prompt.md         # who the agent is + its output contract
-      instructions.md          # operational context: workspace, delivery, revision flow
+      instructions.md          # operational context: workspace, delivery, revision flow;
+                               #   a run's {ticket_display}, {pr_title_prefix} and
+                               #   {pr_closing_line} are filled in here, and nowhere else
       skills/                  # skills only this agent uses
         <skill-name>/SKILL.md
-      mcp/                     # MCP servers only this agent uses (same format as .factorial/mcp/)
-        <server-name>.yaml
+        <skill-name>/references/  # optional files copied beside SKILL.md into every run
 ```
 
 Conventions: one folder per agent, folder name is the registry name (kebab-case); prompts are
 plain markdown, never inlined in YAML; skills follow the SKILL.md format with `---` YAML
 frontmatter (`name`, `description`); secrets are *declared* in agent.yaml (and in each MCP server
-file) and *stored* in the orchestrator (encrypted), never in this folder. The vendor API key is
+entry) and *stored* in the orchestrator (encrypted), never in this folder. The vendor API key is
 the exception: when the process file names a `runtime:`, that Runtime holds it and the manifest's
 declaration of it is inert.
 
 ## MCP servers: selecting is not granting
 
 `.factorial/` lives in the repo agents open PRs against, so this folder cannot be the thing that grants
-an agent a tool. A server file *selects*; the project's operator allowlist
+an agent a tool. A server entry *selects*; the project's operator allowlist
 (`project.settings.mcp_allowlist` in the orchestrator's database, which no agent can reach)
 *permits*. A declared server whose name, transport, URL, command/args or tool patterns the
 allowlist does not cover blocks the agent from running at all, with the mismatch
@@ -96,7 +96,7 @@ named. `agent.yaml` names servers and nothing else: tool narrowing lives
 in the server file, so one policy never has two homes.
 
 **Before copying this folder into a real repo:** `plan-agent` references `product-docs`, whose URL
-is a placeholder. Either drop the `mcp:` block from `agent.yaml` (and the `mcp/` folder), or point
+is a placeholder. Either drop the `mcp:` line from `agent.yaml` (and `.mcp.json`), or point
 the server at a real endpoint and add the matching entry to `project.settings.mcp_allowlist`.
 Otherwise `plan-agent` will not resolve, and the orchestrator will say exactly that.
 
@@ -115,7 +115,7 @@ The process file references three agents, all present. Human gates need none:
 
 | Step | Agent | Skills | MCP |
 |---|---|---|---|
-| `plan` | `plan-agent` | speckit-specify, speckit-clarify, speckit-tasks + shared project-constitution, spec-page | shared product-docs |
+| `plan` | `plan-agent` | speckit-specify, speckit-clarify, speckit-tasks + shared project-constitution, spec-page | product-docs |
 | `build` | `build-agent` | shared project-constitution | none |
 | `test` | `test-agent` | shared project-constitution | none |
 

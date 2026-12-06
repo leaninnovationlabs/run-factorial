@@ -22,7 +22,7 @@ from orchestrator.api.services.controls import (
     request_unblock,
 )
 from orchestrator.api.services.errors import Conflict
-from orchestrator.api.services.refs import current_run, resolve_ticket
+from orchestrator.api.services.refs import current_run, resolve_ticket, spell_ref
 from orchestrator.api.services.restarts import request_restart
 from orchestrator.api.services.results import RequestResult
 from orchestrator.api.services.tickets import request_exit, request_reentry, request_requeue
@@ -76,7 +76,7 @@ async def ticket_ref(session: AsyncSession, ticket: Ticket) -> str:
             .where(TicketSource.id == ticket.ticket_source_id)
         )
     ).scalar_one()
-    return f"{repo}#{ticket.external_key}"
+    return spell_ref(repo, ticket.external_key)
 
 
 async def require_run(session: AsyncSession, ticket: Ticket, ref: str, verb: str) -> StepRun:
@@ -269,7 +269,7 @@ async def run_ticket_resume(
 async def factorial_ticket_unblock(
     ticket: TicketArg, project: TicketProjectArg = None, tc: ToolContext = Depends(tool_context)
 ) -> ToolResult:
-    """Release an escalation, as removing `factorial:blocked` on GitHub would. The loop grants
+    """Release an escalation, as removing `factorial:blocked` on the issue would. The loop grants
     the step one fresh attempt after its retry backoff (a paid agent run), or reopens a
     rejected gate for review. Only for a ticket blocked on an escalation. A parked session
     takes factorial_ticket_resume instead."""

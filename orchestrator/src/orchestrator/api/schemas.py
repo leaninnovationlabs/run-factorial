@@ -10,10 +10,10 @@ here keeps `process.yaml`'s camelCase aliases and is not re-cased.
 
 from __future__ import annotations
 
-import re
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
+from urllib.parse import urlsplit
 
 from pydantic import (
     AliasChoices,
@@ -27,16 +27,29 @@ from pydantic import (
     model_validator,
 )
 
+from orchestrator.adapters.registry import UnknownHost, tracker_entry
 from orchestrator.assistant.config import AssistantSettings
 from orchestrator.config.lint import LintWarning
 from orchestrator.config.loader import MAX_CONFIG_CHARS
 from orchestrator.db.models import EnteredBy, RuntimeType
 from orchestrator.events.read_models import Outcome
-from orchestrator.factorial.runtime_policy import validate_settings
+from orchestrator.factorial.runtime_policy import validate_settings, without_stale_notes
 from orchestrator.factorial.runtimes import SLUG_RE
+from orchestrator.forge.host import github_host
+from orchestrator.forge.hosts import MAX_CA_CHARS
+from orchestrator.forge.repos import (
+    GITHUB_REPO_PATTERN,
+    GITLAB_REPO_PATTERN,
+    match_repo,
+    normalize_repo,
+    without_host,
+)
 
 __all__ = [
+    "GITHUB_REPO_PATTERN",
+    "GITLAB_REPO_PATTERN",
     "ActivityTurnOut",
+    "AlwaysEgressOut",
     "ApprovalOut",
     "ApproveIn",
     "AssistantBackendOut",
@@ -84,7 +97,6 @@ __all__ = [
     "CredentialTestOut",
     "DashboardLifetimeOut",
     "DashboardLimitsOut",
-    "DefaultBranchConfigOut",
     "DefaultProcessIn",
     "EventFeed",
     "EventOut",
@@ -105,7 +117,6 @@ __all__ = [
     "LabelSpecOut",
     "LabelsCreated",
     "LabelsListOut",
-    "LanePreviewOut",
     "LargestRunOut",
     "LeadTimeOut",
     "LongestGateOut",
@@ -157,8 +168,9 @@ __all__ = [
     "ProjectOut",
     "ProjectPatch",
     "ProjectReadiness",
-    "ProjectRuntimeRef",
     "ProjectSpendOut",
+    "ProjectUsageOut",
+    "ProjectsUsageOut",
     "ReadinessItem",
     "ReadyResponse",
     "RestartBlockerOut",
@@ -214,6 +226,8 @@ __all__ = [
     "TimelineEntryOut",
     "TimelineResponse",
     "ToolCallOut",
+    "TrackerDisplayOut",
+    "TrackerUsersChange",
     "TurnCredentialIn",
     "TurnCredentialOut",
     "UnknownHeadOut",
@@ -397,7 +411,7 @@ class TicketDetail(_Out):
     #: snapshot: what the step waits on before it starts. Names them, never says which is false,
     #: which only an evaluation against GitHub can.
     waiting_on: list[str] = []
-    #: Set while the ticket waits for a sandbox on the Factorial-managed key: its start is held
+    #: Set while the ticket waits for a sandbox on the Factorial Managed Key: its start is held
     #: by a limit and no attempt is spent (`events.sandbox_waits`). Null otherwise.
     sandbox_wait: SandboxWaitOut | None = None
     step_runs: list[StepRunOut]
@@ -438,7 +452,7 @@ class RestartBlockerOut(_Out):
 
 
 class RestartPreviewOut(_Out):
-    """`GET /tickets/{id}/restart/preview`: what a restart would do now, read live off GitHub.
+    """`GET /tickets/{id}/restart/preview`: what a restart would do now, read live off the forge.
     Advisory: the worker recomputes it from its own observation when it answers the request."""
 
     #: The ticket's pin, and the lane head a restart lands on: null when the lane is retired.
@@ -528,6 +542,8 @@ class PreviewOut(_Out):
     status: Literal["none", "starting", "ready", "failed", "stopping", "stopped"]
     #: Why it failed or stopped, from the loop or the sandbox: data, shown as text.
     reason: str | None = None
+    #: Set when the organization's hours refused the start: starting again now does not help.
+    code: Literal["no_hours", "no_plan"] | None = None
     #: The run's own sandbox serves this step's preview (`preview.services`, decision 54).
     served_by_runtime: bool = False
     #: Start is offered now: the sandbox is kept and nothing serves.
@@ -593,7 +609,7 @@ class InspectOut(_Out):
     #: code, or an older event's sentence.
     reason: str | None = None
     #: The parameters the code is worded with (`closed_by`, `limit_seconds`, `after_seconds`,
-    #: `limit`), as the park recorded them.
+    #: `limit`, `resets_at`), as the park recorded them.
     reason_details: dict[str, str | int] = {}
     #: Open session is offered now.
     startable: bool = False
@@ -782,7 +798,7 @@ class ChangeRequestOut(RequestOut):
 class ConflictFixOut(RequestOut):
     """`RequestOut`, plus what became of a conflict-fix request by the time the woken pass
     landed: `accepted` (the gate sent the work back), `refused` with the loop's `reason`
-    (`no_fix_step`, `no_pull_request`, `already_merged`, `mergeable`, `newer_attempt`,
+    (`no_fix_step`, `no_pull_request`, `already_merged`, `forced`, `mergeable`, `newer_attempt`,
     `unsafe_branch`), or `pending`."""
 
     request_id: int
@@ -839,23 +855,25 @@ class TicketProcessOut(_Out):
 
 
 class TicketIssueOut(_Out):
-    """The ticket's issue as GitHub has it right now — what the description modal shows.
+    """The ticket as its tracker has it right now — what the description modal shows.
 
-    Read live per request, never a stored copy (`github.repo_issue`): the issue is GitHub's, the
-    orchestrator only observes it, and a body cached at admission would be wrong exactly when
-    someone edits the issue to unblock a stuck ticket. `repo` and `number` come back so the client
-    can build the issue's own URL without a second source of truth for it.
+    Read live per request at the ticket source's reference, never a stored copy: the ticket is
+    the tracker's, the orchestrator only observes it, and a body cached at admission would be
+    wrong exactly when someone edits the ticket to unblock it. `url` is the tracker's own link to
+    it, so the client builds none.
     """
 
     ticket_id: int
     repo: str
-    number: int
+    key: str
     title: str
     #: The issue body verbatim, markdown and all. Empty string for an issue with no description —
     #: GitHub's `null` is normalised away at the adapter boundary.
     body: str
     #: `open` or `closed`, as GitHub spells it. The ticket's own status is `TicketDetail.status`.
     state: str
+    #: The ticket's page on its tracker.
+    url: str
 
 
 class GatePullRequestOut(_Out):
@@ -898,6 +916,10 @@ class TicketListItem(_Out):
     #: keeps the lane it entered however the project's default or its own labels change later.
     process_key: str
     attempts: int
+    #: Attempt number at `current_step`, counted from the last restart; null before its first run
+    #: there. Over 1 is a retry. The same figure `OverviewTicket.attempt` carries, so the Tickets
+    #: page can file a ticket in the lane the board files it in.
+    attempt: int | None = None
     #: The same three figures `StepRunOut` carries per attempt, summed over the ticket's. Zero
     #: rather than null for a ticket that has not run: nothing was spent, which is a figure.
     input_tokens: int
@@ -1345,6 +1367,37 @@ class DashboardLimitsOut(_Out):
     p90_min_runs: int
 
 
+# `GET /orgs/{org}/projects/usage`: the Projects page's sums, one row per project
+# (`events.read_models.projects_usage`). Money and durations follow the dashboard's rules above.
+
+
+class WeekDoneOut(_Out):
+    #: A UTC Monday.
+    week_start: date
+    done: int
+
+
+class ProjectUsageOut(_Out):
+    project_id: int
+    #: Distinct tickets done, over the project's whole life.
+    done: int
+    #: Done tickets a week since the first admission; null under a day and before any ticket.
+    velocity_per_week: float | None = None
+    #: The last eight weeks, oldest first, the current week last.
+    done_by_week: list[WeekDoneOut]
+    cost_usd: Money
+    #: See `ProjectSpendOut.cost_estimated`.
+    cost_estimated: bool
+    #: When a run last started or ended; null before the first.
+    last_run_at: datetime | None = None
+
+
+class ProjectsUsageOut(_Out):
+    #: The one clock read every figure is as of.
+    as_of: datetime
+    projects: list[ProjectUsageOut]
+
+
 class ProjectDashboardOut(_Out):
     """Every figure the project dashboard draws, in one answer (tech-stack decision 61).
 
@@ -1399,9 +1452,12 @@ class ProjectDashboardOut(_Out):
 
 
 class SandboxWaitOut(_Out):
-    """Why a ticket waits for a sandbox now: the Factorial-managed key's limit
-    (`events.sandbox_waits`). `scope` is `organization` or `pool`; a `limit` of 0 means the key is
-    not available to the organization."""
+    """Why a ticket waits for a sandbox now: the Factorial Managed Key's limit
+    (`events.sandbox_waits`). `scope` is `organization`, `pool` or `compute` (its weekly hours are
+    used: `limit` is hours, and `resets_at` says when they return), `credit` (the month's Claude
+    credit is used: `limit` is dollars) or `billing` (no active trial or subscription, on any
+    key); a `limit` of 0 means the key is not available to the
+    organization."""
 
     scope: str
     limit: int
@@ -1409,6 +1465,7 @@ class SandboxWaitOut(_Out):
     #: The waiting runtime's slug, and its id while it exists, for a link to its page.
     runtime: str
     runtime_id: int | None = None
+    resets_at: datetime | None = None
 
 
 class OverviewProjectOut(_Out):
@@ -1463,104 +1520,146 @@ def _checked_settings[T: (dict[str, Any], dict[str, Any] | None)](value: T) -> T
     # Refused at the write: a malformed list would otherwise refuse every E2B spawn later.
     if value is not None:
         validate_settings(value)
+        return cast(T, without_stale_notes(value))
     return value
 
 
-# GitHub stays owner/name. GitLab ticket sources may be nested group/sub/project.
-GITHUB_REPO_PATTERN = r"^[^/\s]+/[^/\s]+$"
-GITLAB_REPO_PATTERN = r"^[^/\s]+(?:/[^/\s]+)+$"
-
-
 def _gitlab_settings(settings: object) -> bool:
+    """The host `create_project` stores: `forge` when given, else GitLab for a GitLab bag."""
     if not isinstance(settings, dict):
         return False
-    if settings.get("forge") == "gitlab":
-        return True
+    if "forge" in settings:
+        return settings["forge"] == "gitlab"
     bag = settings.get("gitlab")
     return isinstance(bag, dict) and bool(bag)
 
 
-def _match_repo(value: str, pattern: str, *, label: str) -> str:
-    if re.fullmatch(pattern, value) is None:
-        raise ValueError(f"{label} should match the pattern {pattern!r}.")
-    return value
-
-
-def checked_repo(value: str, *, gitlab: bool) -> str:
-    """`github_repo` held to its forge's shape: owner/name on GitHub; on GitLab a path of any
-    depth, taken from a URL on any host. Raises `ValueError`."""
+def checked_repo(value: str, *, gitlab: bool, origin: str = "") -> str:
+    """`github_repo` held to its forge's shape: owner/name on GitHub, taken from a URL on the
+    project's own GitHub `origin` alone; on GitLab a path of any depth, taken from a URL on any
+    host. Raises `ValueError`."""
     if gitlab:
-        return _match_repo(_without_host(value), GITLAB_REPO_PATTERN, label="github_repo")
-    return _match_repo(value, GITHUB_REPO_PATTERN, label="github_repo")
-
-
-def _normalize_repo(value: object) -> object:
-    """`owner/name` from the shapes people actually paste: a clone URL, an SSH remote, a
-    trailing `.git`. Normalized BEFORE the pattern check, because a `.git` that survives strands
-    the project behind an App-access check that can never pass."""
-    if not isinstance(value, str):
-        return value
-    text = value.strip()
-    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:"):
-        text = text.removeprefix(prefix)
-    return text.rstrip("/").removesuffix(".git")
-
-
-def _without_host(repo: str) -> str:
-    """A GitLab path from a clone URL or SSH remote on any host. Applied only once the forge is
-    known to be GitLab: on GitHub another host's path names someone else's repository."""
-    if repo.startswith(("https://", "http://")):
-        from urllib.parse import urlsplit
-
-        return urlsplit(repo).path.strip("/").removesuffix(".git")
-    if repo.startswith("git@") and ":" in repo:
-        return repo.split(":", 1)[1].strip("/").removesuffix(".git")
-    return repo
+        return match_repo(without_host(value), GITLAB_REPO_PATTERN, label="github_repo")
+    parts = urlsplit(origin)
+    if parts.hostname and value.startswith((f"{origin}/", f"git@{parts.hostname}:")):
+        value = without_host(value)
+    return match_repo(value, GITHUB_REPO_PATTERN, label="github_repo")
 
 
 class TicketSourceIn(BaseModel):
     """What the project reacts to. Separate from `github_repo` because intake and artifacts can
-    differ (data-model.md)."""
+    differ (data-model.md). `kind` is any registered tracker, and that tracker reads
+    `external_ref` (`TrackerEntry.normalize_ref`)."""
 
-    kind: Literal["github", "gitlab"] = "github"
+    kind: str = "github"
     external_ref: str = Field(min_length=1)
-
-    _normalize_external_ref = field_validator("external_ref", mode="before")(_normalize_repo)
     #: The *name* of a `secret` row holding the webhook secret, never the secret itself.
     webhook_secret_ref: str | None = None
 
     @model_validator(mode="after")
     def _check_external_ref(self) -> TicketSourceIn:
-        if self.kind == "gitlab":
-            self.external_ref = _without_host(self.external_ref)
-        pattern = GITLAB_REPO_PATTERN if self.kind == "gitlab" else GITHUB_REPO_PATTERN
-        _match_repo(self.external_ref, pattern, label="external_ref")
+        try:
+            entry = tracker_entry(self.kind)
+        except UnknownHost:
+            raise ValueError(f"Factorial has no tracker named {self.kind}.") from None
+        ref = entry.normalize_ref(self.external_ref)
+        # Whatever the tracker accepts: an empty reference reads the code repository's issues
+        # (`intake_repo`).
+        if not ref.strip():
+            raise ValueError("A ticket source needs a reference.")
+        self.external_ref = ref
         return self
 
 
 class GitHubConnectionIn(BaseModel):
     """A project's GitHub credentials. A secret left blank keeps the stored one; the secrets
-    never come back out (`GitHubConnectionOut`)."""
+    never come back out (`GitHubConnectionOut`). Mode `factorial` takes none of them: its
+    authority is the caller's sign-in to GitHub (`api.services.github_app`). It takes the
+    repositories the caller chose, which must be the project's: another member can move those
+    until the save."""
 
-    mode: Literal["app", "token"]
+    mode: Literal["app", "token", "factorial"]
     app_id: str | None = None
     private_key: SecretStr | None = None
     webhook_secret: SecretStr | None = None
     token: SecretStr | None = None
     #: Found from GitHub when left blank.
     bot_login: str | None = None
+    #: A GitHub Enterprise Server origin; empty is github.com, and None keeps the stored one.
+    base_url: str | None = None
+    #: PEM for a server behind a private CA; empty clears it, and None keeps the stored one
+    #: unless the server URL changes.
+    ca_bundle: str | None = None
+    #: `factorial` only, and required: the code repository the caller chose.
+    repository: str | None = None
+    #: `factorial` only: where the issues are, null when they are in `repository`.
+    intake_repository: str | None = None
+
+
+class RepositorySearchIn(BaseModel):
+    """A credential to list repositories with: typed beside its host, or a project's stored one,
+    never both. Nothing in it is stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["app", "token", "gitlab"]
+    #: A project of the organization, whose stored credential of this kind to use.
+    project_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
+    base_url: str | None = Field(default=None, max_length=2048)
+    ca_bundle: str | None = Field(default=None, max_length=MAX_CA_CHARS)
+    app_id: str | None = Field(default=None, max_length=100)
+    private_key: SecretStr | None = Field(default=None, max_length=8192)
+    token: SecretStr | None = Field(default=None, max_length=4096)
+
+
+class RepositorySearchRow(BaseModel):
+    full_name: str
+    private: bool
+    default_branch: str | None = None
+
+
+class RepositorySearchOut(BaseModel):
+    repositories: list[RepositorySearchRow]
+    #: The credential reaches more than are listed.
+    truncated: bool = False
+
+
+class ProvenRepositoryOut(_Out):
+    id: int
+    full_name: str
+
+
+class GitHubAppOut(BaseModel):
+    """The deployment's GitHub App, and what the caller's own sign-in to it proved."""
+
+    available: bool
+    slug: str = ""
+    #: The GitHub login of an unexpired proof; None without one.
+    login: str | None = None
+    repositories: list[ProvenRepositoryOut] = []
+    #: GitHub listed more than was read.
+    truncated: bool = False
+    expires_at: datetime | None = None
+
+
+class GitHubPermissionOut(BaseModel):
+    scope: str
+    access: str
 
 
 class GitHubConnectionOut(BaseModel):
-    mode: Literal["app", "token"] | None
+    mode: Literal["app", "token", "factorial"] | None
     app_id: str
     bot_login: str
     installations: dict[str, int]
     private_key_set: bool
     webhook_secret_set: bool
     token_set: bool
-    #: Where GitHub is told to deliver this project's webhooks; empty before a mode is chosen.
+    #: Where GitHub is told to deliver this project's webhooks; empty before a mode is chosen,
+    #: and in mode `factorial`, whose webhook is the deployment's.
     webhook_url: str
+    base_url: str = ""
+    ca_bundle_set: bool = False
 
 
 class TicketSourceOut(_Out):
@@ -1677,6 +1776,13 @@ class ListChange(BaseModel):
     remove: list[str] = Field(default_factory=list)
 
 
+class NotesChange(BaseModel):
+    """Notes to set (by host; an empty note deletes) and hosts whose note to delete."""
+
+    set: dict[str, str] = Field(default_factory=dict)
+    remove: list[str] = Field(default_factory=list)
+
+
 class PermitsChange(BaseModel):
     """A change to a project's E2B permits (decision 25), applied on the server to the settings
     as they stand. The page sends what changed, never the whole object, so two saves in flight
@@ -1684,6 +1790,86 @@ class PermitsChange(BaseModel):
 
     runtime_allowlist: ListChange | None = None
     egress_allowlist: ListChange | None = None
+    egress_notes: NotesChange | None = None
+
+
+class TrackerConnectionIn(BaseModel):
+    """The credentials of a project's tracker that is not its code host: one value for each name
+    the tracker declares, and no other. Write-only (`TrackerConnectionOut`). `settings` are the
+    tracker's non-secret settings, for a tracker that keeps some; None keeps the stored ones."""
+
+    values: dict[str, SecretStr]
+    settings: dict[str, object] | None = None
+
+
+class TrackerConnectionOut(BaseModel):
+    """Which of the tracker's credentials are stored, never a value; the non-secret settings it
+    keeps; and the URL its webhook is registered at, empty for a tracker without one or a
+    deployment with no public address."""
+
+    kind: str
+    stored: dict[str, bool]
+    settings: dict[str, object] = Field(default_factory=dict)
+    webhook_url: str = ""
+
+
+class SettingFieldOut(BaseModel):
+    name: str
+    label: str
+    kind: str
+    required: bool
+    help: str
+    choices: list[str]
+    default: str | None
+
+
+class TrackerOut(BaseModel):
+    """An installed tracker, as the dashboard draws its ticket-source form."""
+
+    kind: str
+    name: str
+    code_host: bool
+    ref_label: str
+    ref_example: str
+    credentials: list[str]
+    settings_key: str | None
+    fields: list[SettingFieldOut]
+    webhook: bool
+    #: Which of `credentials` its webhook deliveries are signed with; None without a webhook.
+    webhook_credential: str | None = None
+    #: How many assignees one ticket holds; None for no limit.
+    max_assignees: int | None
+    #: Labels need no definition: the tracker makes one when a ticket first carries it.
+    labels_defined_on_use: bool
+
+
+class TrackerUserOut(BaseModel):
+    """One entry of the map: a code-host login, its tracker user, and the tracker's name for that
+    user; None when the tracker does not know the id, or did not answer."""
+
+    login: str
+    user: str
+    name: str | None
+
+
+class TrackerUsersOut(BaseModel):
+    entries: list[TrackerUserOut]
+
+
+class TrackerPersonOut(BaseModel):
+    """Someone the tracker can assign, as a search finds them."""
+
+    id: str
+    name: str
+
+
+class TrackerUsersChange(BaseModel):
+    """A change to a project's `tracker_users`, applied to the map as it stands: `set` gives a
+    code-host login its tracker user, and `remove` takes a login's away. Logins match without
+    regard to case."""
+
+    set: dict[str, str] = Field(default_factory=dict)
+    remove: list[str] = Field(default_factory=list)
 
 
 class PendingIssueOut(BaseModel):
@@ -1759,18 +1945,21 @@ class AgentDetailOut(BaseModel):
     max_turns: int | None = None
     skills_local: list[str] = Field(default_factory=list)
     skills_shared: list[str] = Field(default_factory=list)
-    mcp_local: list[str] = Field(default_factory=list)
-    mcp_shared: list[str] = Field(default_factory=list)
+    #: Names from `.mcp.json`; a legacy pin's local and shared servers, together.
+    mcp: list[str] = Field(default_factory=list)
     secrets: list[str] = Field(default_factory=list)
     #: `None` when the manifest asks for nothing, which means the default profile — not no access.
     permissions: dict[str, str] | None = None
 
 
 class ConfigFileContentOut(BaseModel):
-    """One config file's text at the pinned commit."""
+    """One config file's text at a commit: a pinned one, or the `factorial` head."""
 
     path: str
     content: str
+    #: Set only for a read at the `factorial` head: the head and the file's blob there.
+    head_sha: str | None = None
+    blob_sha: str | None = None
 
 
 class LabelSpecOut(BaseModel):
@@ -1791,13 +1980,33 @@ class ProcessValidateIn(BaseModel):
     content: str = Field(min_length=1, max_length=MAX_CONFIG_CHARS)
 
 
+class ConfigIssueOut(BaseModel):
+    """One problem in a config file, with the lines it is about when the server found them."""
+
+    message: str
+    #: The path the problem names (`steps.0.next`), for a reader with no line to go to.
+    where: str | None = None
+    #: 1-based and inclusive.
+    line: int | None = None
+    end_line: int | None = None
+
+
+class LocatedWarningOut(LintWarning):
+    """A lint warning, with the lines its `loc` names in the text it was found in."""
+
+    line: int | None = None
+    end_line: int | None = None
+
+
 class ProcessValidateOut(BaseModel):
     """errors come from the parser (the config is unusable); warnings from the lint layer
-    (the config parses green and would misbehave)."""
+    (the config parses green and would misbehave). `issues` is `errors` split into its problems,
+    each with its lines, for an editor that marks them."""
 
     valid: bool
     errors: list[str] = Field(default_factory=list)
-    warnings: list[LintWarning] = Field(default_factory=list)
+    issues: list[ConfigIssueOut] = Field(default_factory=list)
+    warnings: list[LocatedWarningOut] = Field(default_factory=list)
     #: The parsed echo when valid — what previews draw from, so they render the server's read
     #: of the text rather than the client's.
     content: dict[str, Any] | None = None
@@ -1892,6 +2101,8 @@ class ConfigCommitIn(BaseModel):
     edits: list[ConfigEditIn] = Field(default_factory=list)
     created: list[SelectedFileIn] = Field(default_factory=list)
     deleted: list[ConfigDeleteIn] = Field(default_factory=list)
+    #: The head the draft was read at; the commit is refused if the branch has moved since.
+    expected_head: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
 
 
 class RestorePreviewOut(BaseModel):
@@ -1921,6 +2132,11 @@ class DraftProblemOut(BaseModel):
     path: str | None = None
     message: str
     hint: str | None = None
+    #: The path into the file the problem names, and its lines there (1-based, inclusive), when
+    #: the problem is in one file and the server found them.
+    where: str | None = None
+    line: int | None = None
+    end_line: int | None = None
 
 
 class DraftCheckOut(BaseModel):
@@ -1928,17 +2144,15 @@ class DraftCheckOut(BaseModel):
 
     valid: bool
     problems: list[DraftProblemOut] = Field(default_factory=list)
-    warnings: list[LintWarning] = Field(default_factory=list)
+    warnings: list[LocatedWarningOut] = Field(default_factory=list)
     would_write: list[str] = Field(default_factory=list)
     would_delete: list[str] = Field(default_factory=list)
 
 
 class ConfigBranchIn(BaseModel):
-    """What a seed starts from: the default branch's config folder, or nothing, for a template."""
+    """A seed takes no options: the branch always starts empty. Any field is a 422."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="forbid")
-
-    from_: Literal["default_branch", "empty"] = Field(default="default_branch", alias="from")
+    model_config = ConfigDict(extra="forbid")
 
 
 class ConfigBranchOut(BaseModel):
@@ -2033,24 +2247,6 @@ class ProcessTemplateOut(BaseModel):
     lanes: list[TemplateLaneOut]
 
 
-class LanePreviewOut(BaseModel):
-    key: str
-    content: dict[str, Any]
-    agents: list[AgentDetailOut]
-
-
-class DefaultBranchConfigOut(BaseModel):
-    """The config folder the default branch's head holds, which a seed would copy unchanged."""
-
-    branch: str
-    sha: str
-    config_dir: str
-    #: Empty when `error` is set.
-    lanes: list[LanePreviewOut]
-    #: Why the folder does not parse. The copy is still allowed; the editor is where it is fixed.
-    error: str | None = None
-
-
 class ProcessTemplatesOut(BaseModel):
     templates: list[ProcessTemplateOut]
     #: What a new agent, skill, MCP server or process starts from: kind to file to body, with
@@ -2062,6 +2258,8 @@ class PredicateOut(BaseModel):
     name: str
     min_args: int
     max_args: int
+    #: Argument names in order; a trailing `?` marks an optional one.
+    args: list[str] = Field(default_factory=list)
 
 
 class VocabularyOut(BaseModel):
@@ -2072,6 +2270,12 @@ class VocabularyOut(BaseModel):
     placeholders: list[str]
     input_sources: list[str]
     compositions: list[str]
+    step_kinds: list[str] = Field(default_factory=list)
+    #: `factorial:<step>` is a pattern; the rest are the status labels.
+    labels: list[str] = Field(default_factory=list)
+    released_by_removal: list[str] = Field(default_factory=list)
+    #: JSON schema per file kind: `process`, `agent`, `mcp_server`.
+    schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class SecretDeliveryIn(BaseModel):
@@ -2104,6 +2308,15 @@ class SecretName(BaseModel):
     name: str
 
 
+class AlwaysEgressOut(BaseModel):
+    """A host a sandbox run of the project reaches that its egress list does not hold."""
+
+    host: str
+    purpose: str
+    #: Reached only when an agent uses it (an MCP server), not on every run.
+    when_used: bool = False
+
+
 class SecretDeliveryOut(BaseModel):
     """A project secret's sandbox delivery. Never the value."""
 
@@ -2134,11 +2347,13 @@ class RuntimeProvidedSecret(BaseModel):
 
 
 class OrganizationSettings(BaseModel):
-    """`organization.settings`, validated on read and on write (design.md §7.19). No fields yet:
-    the first organization-level customization is one, and `extra="forbid"` keeps anything else
-    out until it is."""
+    """`organization.settings`, validated on read and on write (design.md §7.19); `extra="forbid"`
+    keeps out anything undeclared. A server-owned field is read here, never written by PATCH."""
 
     model_config = ConfigDict(extra="forbid")
+
+    #: Set when the organization deletes the Factorial Managed runtime (decision 117).
+    managed_runtime_removed: bool = False
 
 
 class OrganizationOut(_Out):
@@ -2153,9 +2368,23 @@ class OrganizationOut(_Out):
     created_at: datetime
     updated_at: datetime
     role: str | None = None
-    #: Active runs the organization may have at one time on the Factorial-managed key; 0 when the
+    #: Active runs the organization may have at one time on the Factorial Managed Key; 0 when the
     #: key is not available to it, null when the deployment provides none.
     managed_sandbox_limit: int | None = None
+    #: Hours a week on the managed key; null when unlimited or the deployment sets none.
+    managed_weekly_hours: int | None = None
+    #: Whether the organization gets the deployment's weekly hours (its account's first does).
+    free_compute: bool = True
+    #: With billing on, whether a trial or a paid period lets its work start; null while billing
+    #: is off, as are the two dates.
+    billing_access: Literal["trial", "paid", "none"] | None = None
+    trial_ends_at: datetime | None = None
+    paid_until: datetime | None = None
+    #: Whether Stripe knows it, so an owner can reach the portal without access (a failed
+    #: renewal) as well as with it.
+    billing_customer: bool | None = None
+    #: The deployment's trial length in days, for the plan's card.
+    trial_days: int | None = None
 
 
 class OrganizationDetail(OrganizationOut):
@@ -2244,11 +2473,16 @@ class ProjectIn(BaseModel):
     name: str = Field(min_length=1)
     github_repo: str = Field(min_length=1)
 
-    _normalize_github_repo = field_validator("github_repo", mode="before")(_normalize_repo)
+    _normalize_github_repo = field_validator("github_repo", mode="before")(normalize_repo)
 
     @model_validator(mode="after")
     def _check_github_repo(self) -> ProjectIn:
-        self.github_repo = checked_repo(self.github_repo, gitlab=_gitlab_settings(self.settings))
+        # The origin only says which URL prefix to strip; `create_project` checks the host.
+        self.github_repo = checked_repo(
+            self.github_repo,
+            gitlab=_gitlab_settings(self.settings),
+            origin=github_host(self.settings).web_origin,
+        )
         return self
 
     description: str | None = None
@@ -2269,10 +2503,10 @@ class ProjectPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1)
     description: str | None = None
     #: Shape-checked by `update_project` with `checked_repo`: which forge's shape applies is the
-    #: project's ticket source's to say, and the body does not carry it.
+    #: host the project is left on, which the body alone does not say.
     github_repo: str | None = Field(default=None, min_length=1)
 
-    _normalize_github_repo = field_validator("github_repo", mode="before")(_normalize_repo)
+    _normalize_github_repo = field_validator("github_repo", mode="before")(normalize_repo)
     settings: dict[str, Any] | None = None
 
     _check_settings = field_validator("settings")(_checked_settings)
@@ -2286,10 +2520,21 @@ class ForgeDisplayOut(_Out):
     name: str
     origin: str
     pull_noun: str
-    issue_path: str
     pull_path: str
     tree_path: str
     commit_path: str
+
+
+class TrackerDisplayOut(_Out):
+    """How the project's tracker names and links its tickets, whichever host keeps them. The UI
+    uses this instead of building a ticket link from the code host."""
+
+    kind: str
+    name: str
+    ticket_noun: str
+    #: The ticket's page, with `{key}` where the key goes.
+    ticket_url: str
+    new_ticket_url: str | None = None
 
 
 class ProjectOut(_Out):
@@ -2304,21 +2549,18 @@ class ProjectOut(_Out):
     active: bool
     created_at: datetime
     forge: ForgeDisplayOut | None = None
+    #: None for a tracker this deployment does not install, and on a route that does not send it.
+    tracker: TrackerDisplayOut | None = None
 
 
-class ProjectRuntimeRef(_Out):
-    """The runtime a project's latest process version names (`api.bindings`). `name` is None
-    when no Runtime row carries the slug any more: the list still shows what the process says,
-    and nothing counts it."""
-
-    slug: str
-    name: str | None
+class ProjectPatched(ProjectOut):
+    #: The GitLab secrets removed because the write named another server, which
+    #: needs its own, or left GitLab.
+    removed_secrets: list[str] = []
 
 
 class ProjectListItem(ProjectOut):
-    runtime: ProjectRuntimeRef | None = None
-    #: What the project reacts to, so the repository link opens that forge. None means GitHub,
-    #: which is what a project with no source is.
+    #: What the project reacts to; None until one is saved.
     ticket_source: TicketSourceOut | None = None
 
 
@@ -2330,6 +2572,8 @@ ReadinessKey = Literal[
     "config_branch",
     "config_branch_rules",
     "ticket_source",
+    "tracker",
+    "tracker_webhook",
     "github_connection",
     "github_webhook",
     "process_config",
@@ -2339,6 +2583,7 @@ ReadinessKey = Literal[
     "branch_protection",
     "ci_workflows",
     "gate_approvers",
+    "tracker_users",
 ]
 
 
@@ -2381,6 +2626,11 @@ class ReadinessItem(BaseModel):
     process: str | None = None
     #: The slug that process names. Only `runtime` rows set one.
     runtime_slug: str | None = None
+    #: The slug again, set only when no runtime row has it: the row offers a switch.
+    missing_runtime: str | None = None
+    #: The logins with no tracker user, set only by a `tracker_users` row that warns: the editor
+    #: offers each one.
+    missing_logins: list[str] | None = None
     state: Literal["ok", "blocked", "warn", "unknown"]
     summary: str
     detail: str | None = None
@@ -2399,6 +2649,13 @@ class LabelsCreated(BaseModel):
 
     created: list[str]
 
+
+
+class EgressMenuOut(_Out):
+    """One Add-menu entry: hosts that are added together."""
+
+    label: str
+    hosts: list[str]
 
 class ProjectDetail(ProjectOut):
     """A project plus what the UI needs to decide whether it can be activated.
@@ -2433,6 +2690,21 @@ class ProjectDetail(ProjectOut):
     runtime_provided_secrets: list[RuntimeProvidedSecret] = Field(default_factory=list)
     #: How each stored key is supplied to a run.
     secret_deliveries: list[SecretDeliveryOut] = Field(default_factory=list)
+    #: The hosts every sandbox run of this deployment may reach, which no project can remove
+    #: (`FACTORIAL_RUNTIME__ALLOWED_EGRESS`).
+    allowed_egress: list[str] = Field(default_factory=list)
+    #: What a new project's egress list starts with: `egress_host` rows marked default.
+    default_egress: list[str] = Field(default_factory=list)
+    #: Each `egress_host` row's label, by host.
+    egress_purposes: dict[str, str] = Field(default_factory=dict)
+    #: The project's own note on a host it lists, by host; shown over the purpose.
+    egress_notes: dict[str, str] = Field(default_factory=dict)
+    #: The Add menu's entries, from `egress_host.menu_group`, in `position` order.
+    egress_menu: list[EgressMenuOut] = Field(default_factory=list)
+    #: The forge, harness and permitted MCP hosts its sandbox runtimes reach; empty when no lane
+    #: runs in a sandbox. From the current config: in-flight tickets keep their pinned
+    #: runtimes.
+    always_egress: list[AlwaysEgressOut] = Field(default_factory=list)
     blockers: list[str]
     warnings: list[str] = Field(default_factory=list)
     #: The repo-side rows `GET /readiness` will return, so the page holds their places from its
@@ -2499,8 +2771,17 @@ class RuntimeCheckIn(BaseModel):
 class RuntimeOptionsOut(_Out):
     #: `<runtime.type>@<details.isolation>` entries this deployment offers, sorted.
     offered: list[str]
-    #: The offered entries the Factorial-managed key covers, sorted; empty when it covers none.
+    #: The offered entries the Factorial Managed Key covers, sorted; empty when it covers none.
     managed_sandbox: list[str]
+    #: Whether a `claude_api` runtime may use the Factorial Claude key (decision 105).
+    managed_model: bool = False
+
+
+class ManagedDefaultOut(_Out):
+    #: Whether this deployment can seed the Factorial Managed runtime at all.
+    offered: bool
+    #: Whether this organization holds a runtime with its slug.
+    present: bool
 
 
 class RuntimePatch(BaseModel):
@@ -2562,7 +2843,7 @@ class RuntimeOut(_Out):
     #: The same rows with their timestamps, ordered by name like `credential_names`.
     credentials: list[RuntimeCredentialOut]
     #: Projects whose latest process version names this slug (`api.bindings`); the same rule
-    #: the projects list's Runtime column and `GET /runtimes/{id}/projects` read.
+    #: `GET /runtimes/{id}/projects` reads.
     connected_projects: int
     last_auth_failure: AuthFailureOut | None = None
     #: Whose E2B team the sandboxes run in. A managed runtime stores no E2B_API_KEY and no
@@ -2845,8 +3126,9 @@ class ChatItemsOut(_Out):
 class GitHubTokenOut(_Out):
     """How the assistant process reads `repos` (design.md §7.18): a read-only token minted for
     one App and owner, or, for a token project, no token and the API's read proxy as
-    `base_url`. A GitLab project's entry is always that proxy, and names the project and the
-    bot login its tools read, which the process has no other way to learn."""
+    `base_url`. An entry of the deployment's own App names its bot login, whose setting the
+    process is not given. A GitLab project's entry is always that proxy, and names the project
+    and the bot login its tools read, which the process has no other way to learn."""
 
     repos: list[str]
     token: str
@@ -2908,6 +3190,13 @@ class ChatMessageIn(BaseModel):
         if not self.text.strip() and not self.context and not self.attachments:
             raise ValueError("a message needs words, something pointed at or a file")
         return self
+
+
+class ProposalEditIn(BaseModel):
+    """The owner's new text for a pending proposal, by `GET …/editable`'s keys. Each value's
+    limits are its tool's own (`mcp_server/chat/edits.py`)."""
+
+    values: dict[str, str | None]
 
 
 class ChatMessageAccepted(_Out):

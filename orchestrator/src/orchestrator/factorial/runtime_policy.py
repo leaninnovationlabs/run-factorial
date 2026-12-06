@@ -12,8 +12,13 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Final
 
+from orchestrator.adapters.people import TRACKER_USERS_KEY, checked_tracker_users
+from orchestrator.db.models import EGRESS_HOST_PATTERN
+
 __all__ = [
     "EGRESS_KEY",
+    "EGRESS_NOTES_KEY",
+    "EGRESS_NOTE_MAX",
     "RUNTIME_KEY",
     "SettingsInvalid",
     "egress_allowlist",
@@ -21,14 +26,16 @@ __all__ = [
     "egress_hosts",
     "runtime_permitted",
     "validate_settings",
+    "without_stale_notes",
 ]
 
 RUNTIME_KEY: Final = "runtime_allowlist"
 EGRESS_KEY: Final = "egress_allowlist"
-
-#: A host or a `*.` wildcard of one, as E2B's egress rules take them. Never `*`, an address or a
-#: CIDR: each opens a sandbox to far more than the one service an operator meant.
-_HOST: Final = re.compile(r"(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?")
+#: `{host: note}`: display text for the Egress hosts table. Never read by an egress decision.
+EGRESS_NOTES_KEY: Final = "egress_notes"
+EGRESS_NOTE_MAX: Final = 80
+_CONTROL: Final = re.compile(r"[\x00-\x1f\x7f]")
+_HOST: Final = re.compile(EGRESS_HOST_PATTERN)
 
 
 class SettingsInvalid(ValueError):
@@ -77,14 +84,70 @@ def egress_covers(allowed: Iterable[str], host: str) -> bool:
 
 
 def validate_settings(settings: Mapping[str, object]) -> None:
-    """Refuse a settings write these lists would refuse at every spawn, or that names a GitLab
-    host or CA file the GitLab clients refuse."""
+    """Refuse a settings write these lists would refuse at every spawn, or that names a code
+    host other than GitHub or GitLab, or a GitHub or GitLab host or CA file the clients refuse,
+    or a `tracker_users` map its own route would refuse, or a tracker's settings its own check
+    would refuse."""
     # Deferred: `orchestrator.gitlab` imports this package through its config reader.
-    from orchestrator.gitlab.hosts import HostRefused, check_project_gitlab
+    from orchestrator.adapters.registry import registered_trackers
+    from orchestrator.forge.hosts import HostRefused, check_project_github, check_project_gitlab
 
+    if "forge" in settings and settings["forge"] not in ("github", "gitlab"):
+        raise SettingsInvalid('project.settings.forge must be "github" or "gitlab".')
+    if TRACKER_USERS_KEY in settings:
+        try:
+            checked_tracker_users(settings[TRACKER_USERS_KEY])
+        except ValueError as exc:
+            raise SettingsInvalid(str(exc)) from exc
     _strings(settings, RUNTIME_KEY)
     egress_allowlist(settings)
+    _check_egress_notes(settings)
     try:
         check_project_gitlab(settings)
+        check_project_github(settings)
     except HostRefused as exc:
         raise SettingsInvalid(str(exc)) from exc
+    for entry in registered_trackers().values():
+        if entry.settings is not None and entry.settings.key in settings:
+            try:
+                entry.settings.check(settings[entry.settings.key])
+            except ValueError as exc:
+                raise SettingsInvalid(str(exc)) from exc
+
+
+def without_stale_notes(settings: dict[str, object]) -> dict[str, object]:
+    """`settings` without the note of any host its egress list does not hold: a write that
+    shortens the list is never refused over a note it left behind."""
+    notes = settings.get(EGRESS_NOTES_KEY)
+    if not isinstance(notes, dict):
+        return settings
+    hosts = settings.get(EGRESS_KEY)
+    if not isinstance(hosts, list):
+        hosts = []
+    listed = {h.strip().lower() for h in hosts if isinstance(h, str)}
+    kept = {
+        host: n
+        for h, n in notes.items()
+        if isinstance(h, str) and (host := h.strip().lower()) in listed
+    }
+    pruned = {k: v for k, v in settings.items() if k != EGRESS_NOTES_KEY}
+    if kept:
+        pruned[EGRESS_NOTES_KEY] = kept
+    return pruned
+
+
+def _check_egress_notes(settings: Mapping[str, object]) -> None:
+    notes = settings.get(EGRESS_NOTES_KEY)
+    if notes is None:
+        return
+    key = f"project.settings.{EGRESS_NOTES_KEY}"
+    if not isinstance(notes, dict):
+        raise SettingsInvalid(f"{key} must be an object of host to note")
+    for host, note in notes.items():
+        if not isinstance(note, str) or not note or note != note.strip():
+            raise SettingsInvalid(f"{key}.{host} must be trimmed, non-empty text")
+        if len(note) > EGRESS_NOTE_MAX or _CONTROL.search(note):
+            raise SettingsInvalid(
+                f"{key}.{host} must be at most {EGRESS_NOTE_MAX} characters, with no control "
+                "characters"
+            )

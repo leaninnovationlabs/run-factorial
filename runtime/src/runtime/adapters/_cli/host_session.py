@@ -12,7 +12,9 @@ they are `HostSession`'s too. Each adapter keeps `spawn`.
 A spawn writes the run's environment to a 0600 file that `launch.sh` reads, deletes and execs
 the CLI with, so no secret is on argv or in the tmux server's own environment
 (`_cli/launch.py`). The CLI is the pane's process, and the session conf keeps its pane once it
-dies, so the pane holds its pid and then its exit status.
+dies, so the pane holds its pid and then its exit status. Beside `launch.sh` every launch also
+writes `factorial-ticket` (`_cli/ticket.py`), run by the worker's own interpreter, and puts
+that folder first on the CLI's PATH. Every host run and view on the root shares the folder.
 
 `_HostSessionSupervisor` reads the run's hook signals and the session log from local files as
 E2B's supervisor reads them from its sandbox (`_cli/session_reader.py`), and watches the pane
@@ -62,6 +64,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
@@ -103,6 +106,7 @@ from runtime.adapters._cli.launch import (
     VIEW_ENV_FILE,
     launch_argv,
     launch_prefix,
+    on_path,
     write_env_file,
     write_launch_files,
 )
@@ -151,6 +155,7 @@ from runtime.adapters._cli.session_state import (
 )
 from runtime.adapters._cli.session_state import finalise as _finalise
 from runtime.adapters._cli.session_state import write_state as _write_state
+from runtime.adapters._cli.ticket import TICKET_SCRIPT, ticket_script
 from runtime.adapters._cli.tmux import PaneState, TmuxServer
 from runtime.contract import (
     AdapterUnavailable,
@@ -1874,9 +1879,10 @@ def _write_adopted_files(
     elif skills.exists():
         shutil.rmtree(skills)
     for skill in spec.skills:
-        folder = skills / skill.name
-        folder.mkdir(parents=True, exist_ok=True)
-        write_new(folder / "SKILL.md", skill.content.encode(), 0o644)
+        for rel, data in skill.files().items():
+            path = skills / skill.name / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_new(path, data, 0o644)
 
 
 def _size(path: Path) -> int | None:
@@ -1907,8 +1913,11 @@ def _write_launch(
     for path, text in rendered.files.items():
         write_private(path, text)
     tmux_.prepare(root)
-    write_launch_files(root, {SIGNAL_SCRIPT: SIGNAL_SH})
-    write_env_file(env_file, rendered.env)
+    # The worker's own interpreter, as a host need have no other `python3`; `-I` keeps the
+    # agent's PYTHON* variables and the folder the script sits in off its import path.
+    scripts = {SIGNAL_SCRIPT: SIGNAL_SH, TICKET_SCRIPT: ticket_script(f"{sys.executable} -I")}
+    folder = write_launch_files(root, scripts)
+    write_env_file(env_file, on_path(rendered.env, folder))
 
 
 def _read(signals: Path, signals_from: int, log_path: Path, log_from: int, limit: int) -> _Read:

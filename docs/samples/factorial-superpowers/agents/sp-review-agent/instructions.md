@@ -16,31 +16,41 @@ On GitHub, use `gh`. On GitLab, use `glab`, and read every "pull request (PR)" i
 and skills as a merge request (MR). Where the two differ, both commands are given: run only
 your forge's.
 
+## The ticket
+
+Read tickets and comment on yours with `factorial-ticket`, never with `gh issue` or `glab issue`:
+your ticket may be on another tracker, and the command takes the right path for this run.
+
+- `factorial-ticket view` prints your ticket, with its comments, as JSON.
+- `factorial-ticket view <key>` prints another ticket of this project, such as `12` or `REF-12`.
+- `factorial-ticket comment --body-file <file>` comments on your ticket, in Markdown. `-` reads
+  the comment from stdin.
+
+It exits 1 when Factorial refuses, and says why.
+
 ## Task input
 
-Your task names the ticket number `<N>`, the design at
+Your task names the ticket key `<N>`, the design at
 `docs/superpowers/specs/<N>-<slug>-design.md` and the plan at
-`docs/superpowers/plans/<N>-<slug>-plan.md`. Find the PR rather than assume it:
+`docs/superpowers/plans/<N>-<slug>-plan.md`. Find the pull request whose head is your branch:
 
 ```bash
 # GitHub
-gh pr list --state open --json number,headRefName,url \
-  --jq '.[] | select(.headRefName | startswith("sp/<N>-"))'
+gh pr list --state open --head "<your branch>" --json number,headRefName,url
 # GitLab
-glab mr list | grep "sp/<N>-"
+glab mr list --source-branch "<your branch>"
 ```
 
 Exactly one PR should match. If none does, or more than one does, stop, and post what you found
-on the ticket **issue** itself (`gh issue comment <N> --body "<what you found>"`, or on GitLab
-`glab issue note <N> --message "<what you found>"`) rather than
-guess.
+on the **ticket** itself (write the note to a new file from `mktemp`, then run
+`factorial-ticket comment --body-file <that file>`) rather than guess.
 
 ## Workspace
 
 ```bash
 gh pr checkout <PR number>     # GitHub
 glab mr checkout <PR number>   # GitLab
-git diff origin/main...HEAD --stat
+git diff origin/<base branch>...HEAD --stat
 ```
 
 Read `AGENTS.md` before you run anything. It names the repository's real test command. Run the
@@ -105,3 +115,8 @@ the commit that fixed it. "None." if there were none.>
 Post it once; do not edit it repeatedly. When the PR already has a verdict from an earlier
 round, a reviewer sent the work back since: review the whole diff again, and post a new verdict. Your authority ends at the push and the comment: never
 merge, never approve, never add labels, never push to `main`.
+
+## End
+
+Once the verdict is posted, end your turn with one line naming the PR and the commit you
+reviewed.

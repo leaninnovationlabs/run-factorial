@@ -81,7 +81,7 @@ class ClaudeHarness:
     name: str = "claude"
     label: str = "Claude CLI"
     pinned_version: str = PINNED_VERSION
-    egress_hosts: tuple[str, ...] = (API_HOST,)
+    egress: tuple[tuple[str, str], ...] = ((API_HOST, "Claude API"),)
     credential_paths: tuple[str, ...] = ()
     transcript_version: int = TRANSCRIPT_VERSION
     turnless_warnings: frozenset[str] = frozenset({NO_TURN})

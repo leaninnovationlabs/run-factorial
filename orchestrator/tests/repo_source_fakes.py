@@ -55,6 +55,9 @@ class FakeContents(RepoContents):
 
     def __init__(self, files: FileMap, *, default_branch: str = "main") -> None:
         self.files = files
+        #: Files that are not text, beside `files`; blobs by their own sha, for symlink targets.
+        self.raw: dict[tuple[str, str, str], bytes] = {}
+        self.blobs: dict[str, bytes] = {}
         self._branch = default_branch
         self._cache: FileMap = {}
         self._dir_cache: dict[tuple[str, str, str], tuple[DirEntry, ...]] = {}
@@ -97,6 +100,15 @@ class FakeContents(RepoContents):
         self._cache[key] = self.files[key]
         return self._cache[key]
 
+    async def read_bytes(self, repo: str, path: str, sha: str) -> bytes:
+        value = self.raw.get((repo, path, sha))
+        return value if value is not None else (await self.read_text(repo, path, sha)).encode()
+
+    async def read_blob(self, repo: str, sha: str) -> bytes:
+        if sha not in self.blobs:
+            raise ContentsNotFound(f"{repo} has no blob {sha[:7]}")
+        return self.blobs[sha]
+
     async def list_dir(self, repo: str, path: str, sha: str) -> Sequence[DirEntry]:
         """Absent-is-empty and memoized, exactly like the real one — which is what makes it
         usable as the "does this folder exist" probe `resolve_dir` needs.
@@ -109,10 +121,14 @@ class FakeContents(RepoContents):
             return self._dir_cache[key]
         self.dir_fetches.append(key)
         prefix = f"{path.rstrip('/')}/"
+        children: dict[str, str] = {}
+        for r, p, s in (*self.files, *self.raw):
+            if r == repo and s == sha and p.startswith(prefix):
+                name, nested, _ = p[len(prefix) :].partition("/")
+                children[name] = "dir" if nested else "file"
         entries = tuple(
-            DirEntry(name=p.rsplit("/", 1)[-1], path=p, type="file")
-            for (r, p, s) in self.files
-            if r == repo and s == sha and p.startswith(prefix) and "/" not in p[len(prefix) :]
+            DirEntry(name=name, path=f"{prefix}{name}", type=kind)
+            for name, kind in sorted(children.items())
         )
         self._dir_cache[key] = entries
         return entries

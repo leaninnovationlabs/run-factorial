@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from datetime import timedelta
 from typing import Final
 
+from orchestrator.adapters.labels import LABEL_BLOCKED
 from orchestrator.config import (
     ActionStep,
     AgentStep,
@@ -22,11 +23,8 @@ from orchestrator.db.models import (
 )
 from orchestrator.events import EventType
 from orchestrator.factorial import AgentResolutionError
-from orchestrator.github import (
-    LABEL_BLOCKED,
-)
-from orchestrator.worker.inputs import release_run_credential
 from orchestrator.worker.rework import conflict_window
+from orchestrator.worker.run_credentials import release_run_credentials
 from orchestrator.worker.tick_context import _apply_outcome, _ordinal, _retry_policy, _Tick
 from runtime.contract import (
     SpawnError,
@@ -45,8 +43,14 @@ from runtime.contract import (
 # `__cause__` (PyJWT means the key will not sign, `httpx` means the network) and raises
 # `AppCredentialError`, a `RuntimeError` subclass. The same path converts a 401/404 on the mint
 # route specifically — wrong App key or wrong installation id — and a 401 or 404 on the
-# installation lookup — wrong key, or the App not installed on the owner. A `RequestError` from
-# any other cause, and 403/5xx on those routes, stay retryable.
+# installation lookup — wrong key, or the App not installed on the owner. For the deployment's
+# own App (mode `factorial`) it also converts a 422 on the mint (a repository the installation
+# does not hold, or a permission it does not grant) and a 401/404 on the installation read; and
+# the client raises `RepositoryNotProven`, a subclass, for a repository the project did not prove
+# or a token that covers another, before or after GitHub is asked. A project's own copy of the
+# deployment's App is refused a repository off the App owner's account (`NotTheAppOwners`), and a
+# 401/404 on the `GET /app` that names that owner is the key's. A `RequestError` from any
+# other cause, and 403/5xx on those routes, stay retryable.
 
 
 #: Config/App-setup problems a retry can never fix, caught at the two boundaries that can raise
@@ -182,7 +186,7 @@ async def _fail_run(
     run.status = status
     run.failure_reason = failure_reason
     run.ended_at = tick.now
-    await release_run_credential(tick, run.id)
+    await release_run_credentials(tick, run.id)
     await tick.emit(
         event_type,
         run=run,

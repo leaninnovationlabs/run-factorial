@@ -69,8 +69,6 @@ def test_every_default_port_takes_a_project_alone() -> None:
     for port in (
         deps.config_source,
         deps.commit_writer,
-        deps.issue_writer,
         deps.github,
-        deps.repo_reader,
     ):
         inspect.signature(port).bind(Project())

@@ -37,6 +37,13 @@ KNOWN_PLACEHOLDERS: Final[frozenset[str]] = frozenset(
     }
 )
 
+#: The ticket's values an agent's `instructions.md` may name, from the tracker's key grammar.
+#: Separate from `KNOWN_PLACEHOLDERS`: a prompt is prose a pinned snapshot already holds, so any
+#: other brace in it is the author's own text.
+PROMPT_PLACEHOLDERS: Final[frozenset[str]] = frozenset(
+    {"ticket_display", "pr_title_prefix", "pr_closing_line"}
+)
+
 ROLE_PREFIX: Final = "roles."
 
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)?)\}")
@@ -57,6 +64,12 @@ def placeholders(template: str) -> tuple[str, ...]:
 def expand(template: str, values: Mapping[str, str]) -> str:
     """Substitute known placeholders; leave unknown ones exactly as written."""
     return _PLACEHOLDER.sub(lambda m: values.get(m.group(1), m.group(0)), template)
+
+
+def expand_prompt(text: str, values: Mapping[str, str]) -> str:
+    """Substitute `PROMPT_PLACEHOLDERS` alone, whatever else `values` holds, so a prompt
+    written before them reads exactly as it did."""
+    return expand(text, {name: values[name] for name in PROMPT_PLACEHOLDERS if name in values})
 
 
 def globbed(template: str) -> str:

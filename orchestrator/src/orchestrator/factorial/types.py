@@ -10,7 +10,8 @@ second substrate land without touching the resolver.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 from orchestrator.config import AgentManifest, McpServerManifest
 
@@ -22,11 +23,14 @@ class ResolvedSkill:
     name: str
     content: str  # the SKILL.md text, frontmatter included
     scope: str  # "local" (this agent's skills/) | "shared" (the .factorial-level skills/)
+    #: `references/` beside SKILL.md: path under that folder -> bytes. Untrusted repo data.
+    references: Mapping[str, bytes] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
 class ResolvedMcpServer:
-    """One `mcp/<name>.yaml`, parsed at the agent's pinned sha.
+    """One server from `.mcp.json` (or a legacy `mcp/<name>.yaml`), parsed at the agent's
+    pinned sha.
 
     Structure rather than text, so the parsed manifest travels whole: the worker translates it
     onto the runtime contract, after the project's operator allowlist has cleared it (§7.5).
@@ -34,7 +38,8 @@ class ResolvedMcpServer:
 
     name: str
     manifest: McpServerManifest
-    scope: str  # "local" (this agent's mcp/) | "shared" (the .factorial-level mcp/)
+    #: "repo" (`.mcp.json`), or a legacy pin's "local" (the agent's mcp/) | "shared".
+    scope: str
 
 
 @dataclass(frozen=True, slots=True)

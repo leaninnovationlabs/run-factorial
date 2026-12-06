@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
+  type Ref,
   useState,
 } from "react";
 import logoUrl from "../../../logo.svg";
@@ -23,12 +24,17 @@ export function DockPanel({
   onResize,
   actions,
   footer,
+  panelRef,
+  overlay,
   children,
 }: {
   width: number;
   onResize: (width: number) => void;
   actions: ReactNode;
   footer: ReactNode;
+  panelRef?: Ref<HTMLElement>;
+  /** Drawn over the whole panel, its edge included. */
+  overlay?: ReactNode;
   children: ReactNode;
 }) {
   const [dragged, setDragged] = useState<number | null>(null);
@@ -59,6 +65,7 @@ export function DockPanel({
 
   return (
     <aside
+      ref={panelRef}
       data-assistant-dock
       aria-label="Factorial Assistant"
       style={{ width: shown }}
@@ -84,6 +91,7 @@ export function DockPanel({
       </header>
       <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
       <footer className="border-t border-default px-3 py-3">{footer}</footer>
+      {overlay}
     </aside>
   );
 }

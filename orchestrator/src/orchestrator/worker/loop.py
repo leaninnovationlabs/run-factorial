@@ -46,6 +46,7 @@ from typing import Final
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.keys import KEY_MAX_CHARS
 from orchestrator.backoff import ConnectionBackoff
 from orchestrator.db.models import (
     Event,
@@ -57,7 +58,7 @@ from orchestrator.db.models import (
 from orchestrator.db.session import SessionScope, session_scope
 from orchestrator.events import WAKE_CHANNEL, WAKE_LISTENER, EventType, append
 from orchestrator.events.listener import listen_forever
-from orchestrator.github.client import is_rate_limited
+from orchestrator.github.client import ConnectionRefused, is_rate_limited
 from orchestrator.logs import bind
 from orchestrator.settings import Settings, get_settings
 from orchestrator.worker.admission import (
@@ -94,6 +95,9 @@ DEFAULT_CONCURRENCY = 8
 #: body. `events.writer` rejects credential-shaped keys but nothing caps a value's length.
 _MAX_ERROR_CHARS = 500
 
+#: Tickets a refused connection holds, so the hold is said once and its end once more.
+_refused: set[int] = set()
+
 #: Refresh passes at once, beside the fleet tick's own `DEFAULT_CONCURRENCY`.
 REFRESH_CONCURRENCY = 2
 #: How long a refresh keeps asking for a lease another pass holds. Longer than the API waits
@@ -108,8 +112,6 @@ ADMISSION_CONCURRENCY = 2
 #: whose pass lists every open issue: one tenant's signed flood must not grow the queue
 #: (decision 83).
 ADMISSION_QUEUE_PER_PROJECT = 20
-#: A delivery's issue number is the sender's text.
-_MAX_ISSUE_DIGITS = 12
 
 #: First wait before reconnecting a lost `LISTEN`; it doubles up to the poll interval.
 _LISTEN_RETRY_SECONDS = 1.0
@@ -230,6 +232,9 @@ async def _reconcile_leased(
                             launches=launches,
                         )
                         _clear_failures(ticket)
+                        if ticket_id in _refused:
+                            _refused.discard(ticket_id)
+                            logger.info("ticket id=%s is connected again and resumes", ticket_id)
             finally:
                 # Once the transaction has ended its run is committed or gone, and the count
                 # sees what is true.
@@ -238,7 +243,15 @@ async def _reconcile_leased(
                 # before the release below, so no other pass launches while it does.
                 await launches.settle(scope)
         except Exception as exc:
-            if is_rate_limited(exc):
+            if isinstance(exc, ConnectionRefused):
+                if ticket_id not in _refused:
+                    _refused.add(ticket_id)
+                    logger.warning(
+                        "ticket id=%s is held until its project is connected again: %s",
+                        ticket_id,
+                        exc,
+                    )
+            elif is_rate_limited(exc):
                 logger.warning("reconciling ticket id=%s waits for its forge: %s", ticket_id, exc)
             else:
                 logger.exception("reconciling ticket id=%s failed", ticket_id)
@@ -298,9 +311,14 @@ async def _record_failure(
     overlap on the same ticket would otherwise both read `limit - 1` and both quarantine it.
     """
     ticket = await session.get(Ticket, ticket_id, with_for_update=True)
-    if ticket is None or ticket.quarantined_at is not None or is_rate_limited(exc):
-        # A backoff is the connection's, not the ticket's: counted, one tenant's spent token
-        # would quarantine every ticket it holds.
+    if (
+        ticket is None
+        or ticket.quarantined_at is not None
+        or is_rate_limited(exc)
+        or isinstance(exc, ConnectionRefused)
+    ):
+        # A backoff or a refused connection is the connection's, not the ticket's: counted, one
+        # tenant's fault would quarantine every ticket it holds, and only a Requeue undoes that.
         return None
     if isinstance(exc, SubstrateUnavailable):
         # Not the ticket's fault and not counted; said once per outage, not once per tick. An
@@ -366,9 +384,8 @@ async def _announce_quarantine(
             bindings = await deps.bindings_for(session, project)
             if bindings is None:
                 return
-            projector = bindings.projector(project.github_repo)
-            await projector.comment(
-                int(ticket.external_key),
+            await bindings.ticket_writes().comment(
+                ticket.external_key,
                 "Factorial stopped working on this ticket after "
                 f"{ticket.consecutive_failures} failed attempts in a row. Last error: `{error}`. "
                 "Press Requeue ticket on the dashboard to try again.",
@@ -412,7 +429,7 @@ async def run_forever(
     handlers = _install_signals(stopping) if install_signal_handlers else ()
     # After the handlers: a SIGTERM during its wait stops the worker once it returns.
     try:
-        await _log_spawn_refusals(hosts)
+        await _log_spawn_refusals(hosts, deps.host_refusal)
     except Exception:
         logger.exception("the startup spawn-refusal probe failed")
     # A task copies the context it was created in, so each keeps its `task` field for life.
@@ -461,6 +478,11 @@ async def run_forever(
                     retain=timedelta(days=resolved.runtime.e2b.retain_days),
                 )
             )
+    with bind(task="plans"):
+        plan_tasks = [
+            asyncio.create_task(task)
+            for task in deps.plans.worker_tasks(resolved, scope, stopping)
+        ]
     logger.info(
         "worker %s started: interval=%.0fs gap=%.0fs batch=%d",
         resolved.worker.name,
@@ -501,6 +523,7 @@ async def run_forever(
         await asyncio.gather(admitter, refresher, inspecting, return_exceptions=True)
         if reaping is not None:
             await asyncio.gather(reaping, return_exceptions=True)
+        await asyncio.gather(*plan_tasks, return_exceptions=True)
         _remove_signals(handlers)
         logger.info("worker %s stopped", resolved.worker.name)
 
@@ -574,8 +597,14 @@ def _sweep_credentials(hosts: Sequence[RuntimeAdapter]) -> int:
     return deleted
 
 
-async def _log_spawn_refusals(hosts: Sequence[RuntimeAdapter]) -> None:
-    """Ask each host kind once at boot, so CLI drift shows before the first ticket refuses."""
+async def _log_spawn_refusals(
+    hosts: Sequence[RuntimeAdapter], host_refusal: str | None
+) -> None:
+    """Ask each host kind once at boot, so CLI drift shows before the first ticket refuses. Where
+    the deployment refuses the host itself, that is the answer for all of them."""
+    if host_refusal is not None:
+        logger.warning("every spawn on a host runtime is refused: %s", host_refusal)
+        return
     answers = await asyncio.gather(
         *(adapter.spawn_refusal() for adapter in hosts), return_exceptions=True
     )
@@ -590,6 +619,8 @@ async def _log_spawn_refusals(hosts: Sequence[RuntimeAdapter]) -> None:
                 type(adapter).__name__,
                 why,
             )
+
+
 async def _sweep_run_credentials(scope: SessionScope, deps: ReconcileDeps) -> None:
     """Revoke per-run forge credentials left by terminal runs while preserving live sessions.
 
@@ -660,8 +691,12 @@ def _requested_ticket(payload: str) -> tuple[int, datetime] | None:
     return (ticket_id, at) if at.tzinfo is not None else None
 
 
-def _requested_admission(payload: str) -> tuple[int, int] | None:
-    """The project and issue number a wake asks admission about (`events.wake_admission`)."""
+def _requested_admission(payload: str) -> tuple[int, str] | None:
+    """The project and ticket key a wake asks admission about (`events.wake_admission`).
+
+    Any short printable key is taken: the wake is a hint, and admission reads the key through
+    the project's own tracker, which refuses one it cannot read.
+    """
     try:
         body = json.loads(payload)
     except ValueError:
@@ -672,33 +707,35 @@ def _requested_admission(payload: str) -> tuple[int, int] | None:
     # `type(...) is int`: a bool is an int too.
     if type(project_id) is not int or not isinstance(issue, str):
         return None
-    if not (issue.isascii() and issue.isdigit() and len(issue) <= _MAX_ISSUE_DIGITS):
+    if not (0 < len(issue) <= KEY_MAX_CHARS and issue.isprintable()):
         return None
-    return project_id, int(issue)
+    if any(char.isspace() for char in issue):
+        return None
+    return project_id, issue
 
 
 class _Admissions:
     """Issues asked about and not yet taken up, per project, oldest first."""
 
     def __init__(self) -> None:
-        self.pending: dict[int, dict[int, None]] = {}
+        self.pending: dict[int, dict[str, None]] = {}
         self.arrived = asyncio.Event()
 
-    def add(self, project_id: int, number: int) -> bool:
+    def add(self, project_id: int, key: str) -> bool:
         """False when the project's queue is full and the request is dropped."""
         waiting = self.pending.setdefault(project_id, {})
-        if number not in waiting and len(waiting) >= ADMISSION_QUEUE_PER_PROJECT:
-            logger.debug("project id=%s's admission queue is full; dropped #%s", project_id, number)
+        if key not in waiting and len(waiting) >= ADMISSION_QUEUE_PER_PROJECT:
+            logger.debug("project id=%s's admission queue is full; dropped %r", project_id, key)
             return False
-        waiting[number] = None
+        waiting[key] = None
         self.arrived.set()
         return True
 
-    def take(self, project_id: int, number: int) -> bool:
+    def take(self, project_id: int, key: str) -> bool:
         waiting = self.pending.get(project_id)
-        if waiting is None or number not in waiting:
+        if waiting is None or key not in waiting:
             return False
-        del waiting[number]
+        del waiting[key]
         if not waiting:
             del self.pending[project_id]
         return True
@@ -719,22 +756,22 @@ async def _serve_admissions(
     just missed. On stop it takes up nothing new and waits for the checks in flight.
     """
     slots = asyncio.Semaphore(ADMISSION_CONCURRENCY)
-    serving: dict[tuple[int, int], asyncio.Task[None]] = {}
+    serving: dict[tuple[int, str], asyncio.Task[None]] = {}
 
-    async def serve(project_id: int, number: int) -> None:
+    async def serve(project_id: int, key: str) -> None:
         try:
             while not stopping.is_set():
                 async with slots:
-                    if stopping.is_set() or not admissions.take(project_id, number):
+                    if stopping.is_set() or not admissions.take(project_id, key):
                         break
                     try:
-                        await _admit_reported(project_id, number, deps, refreshes, scope=scope)
+                        await _admit_reported(project_id, key, deps, refreshes, scope=scope)
                     except Exception:
                         logger.exception(
-                            "admitting issue #%s of project id=%s failed", number, project_id
+                            "admitting issue %r of project id=%s failed", key, project_id
                         )
         finally:
-            serving.pop((project_id, number), None)
+            serving.pop((project_id, key), None)
 
     while True:
         await _wait(admissions.arrived, stopping, interval=None)
@@ -742,15 +779,15 @@ async def _serve_admissions(
             break
         admissions.arrived.clear()
         for project_id, waiting in list(admissions.pending.items()):
-            for number in list(waiting):
-                if (project_id, number) not in serving:
-                    serving[project_id, number] = asyncio.create_task(serve(project_id, number))
+            for key in list(waiting):
+                if (project_id, key) not in serving:
+                    serving[project_id, key] = asyncio.create_task(serve(project_id, key))
     await asyncio.gather(*serving.values(), return_exceptions=True)
 
 
 async def _admit_reported(
     project_id: int,
-    number: int,
+    key: str,
     deps: ReconcileDeps,
     refreshes: _Refreshes,
     *,
@@ -759,7 +796,7 @@ async def _admit_reported(
     """Admit the issue if it is ready, and start what it admits at once: without the refresh, its
     first step would wait for a fleet pass, gap and all."""
     with github_once_per_tick():
-        admitted = await admit_issue(scope, deps, project_id, number)
+        admitted = await admit_issue(scope, deps, project_id, key)
     if not admitted:
         return
     async with scope() as session:

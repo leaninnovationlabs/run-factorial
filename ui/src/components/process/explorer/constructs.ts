@@ -11,15 +11,18 @@
 import type { Glyph } from "../../ui";
 import { LANE_KEY } from "../laneName";
 import { SAFE_NAME, UNSAFE_NAME } from "./createdFiles";
-import { lanePath } from "./tree";
+import { laneOf, lanePath } from "./tree";
 
 export type ConstructKind = "agent" | "skill" | "mcp" | "process";
 
 export interface Construct {
   kind: ConstructKind;
-  /** The owner of a skill or MCP server that belongs to one agent. */
+  /** The owner of a skill that belongs to one agent. */
   agent?: string;
 }
+
+/** Every MCP server lives in this one file, under `mcpServers` (`loader.py`'s `MCP_JSON_FILE`). */
+export const MCP_JSON = ".mcp.json";
 
 /** Kind to file name inside that shell to body, as `GET /process-templates` serves them. */
 export type Shells = Record<string, Record<string, string>>;
@@ -68,18 +71,11 @@ export function constructsFor(folder: string, configDir: string): Construct[] {
   const [top, agent, sub] = segments;
   if (top === "agents") {
     if (agent === undefined) return [{ kind: "agent" }];
-    if (sub === undefined) {
-      return [
-        { kind: "mcp", agent },
-        { kind: "skill", agent },
-      ];
-    }
-    if (sub === "skills") return [{ kind: "skill", agent }];
-    return sub === "mcp" && segments.length === 3 ? [{ kind: "mcp", agent }] : [];
+    if (sub === undefined || sub === "skills") return [{ kind: "skill", agent }];
+    return [];
   }
   if (top === "skills") return [{ kind: "skill" }];
   if (segments.length > 1) return [];
-  if (top === "mcp") return [{ kind: "mcp" }];
   return top === "processes" ? [{ kind: "process" }] : [];
 }
 
@@ -88,15 +84,37 @@ export function constructFolder(construct: Construct, configDir: string): string
   const { kind, agent } = construct;
   if (kind === "agent") return `${configDir}/agents`;
   if (kind === "process") return `${configDir}/processes`;
-  const owner = agent ? `${configDir}/agents/${agent}` : configDir;
-  return `${owner}/${kind === "skill" ? "skills" : "mcp"}`;
+  if (kind === "mcp") return configDir;
+  return `${agent ? `${configDir}/agents/${agent}` : configDir}/skills`;
 }
 
 /** Where a construct lands: a folder of its own, or one file. */
 function target(construct: Construct, configDir: string, name: string): string {
   const folder = constructFolder(construct, configDir);
   if (construct.kind === "process") return lanePath(configDir, name);
-  return construct.kind === "mcp" ? `${folder}/${name}.yaml` : `${folder}/${name}`;
+  return construct.kind === "mcp" ? `${folder}/${MCP_JSON}` : `${folder}/${name}`;
+}
+
+/** `existing` with the shell's entry for `name` added under `mcpServers`; null when `existing`
+ *  is not a JSON object, or already names `name`. */
+export function withMcpEntry(existing: string, shellBody: string, name: string): string | null {
+  let current: unknown;
+  let added: unknown;
+  try {
+    current = JSON.parse(existing);
+    added = JSON.parse(shellBody.replaceAll(MARKER, name));
+  } catch {
+    return null;
+  }
+  if (!isObject(current) || !isObject(added) || !isObject(added.mcpServers)) return null;
+  const servers = current.mcpServers ?? {};
+  if (!isObject(servers) || name in servers) return null;
+  const next = { ...current, mcpServers: { ...servers, [name]: added.mcpServers[name] } };
+  return `${JSON.stringify(next, null, 2)}\n`;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Full path to body, the name filled in throughout; the first is the file to open. Empty when
@@ -119,6 +137,31 @@ export function constructFiles(
     (a, b) => Number(b === MANIFEST) - Number(a === MANIFEST) || a.localeCompare(b),
   );
   return Object.fromEntries(names.map((file) => [`${at}/${file}`, fill(shell[file] ?? "")]));
+}
+
+/** The construct and name whose shell would hold `path`, the inverse of `target`; null for a
+ *  path no construct makes. Whether the shell has that file is `constructFiles`' to say. */
+export function constructOf(
+  path: string,
+  configDir: string,
+): { construct: Construct; name: string } | null {
+  const lane = laneOf(configDir, path);
+  if (lane !== null) return { construct: { kind: "process" }, name: lane };
+  if (!path.startsWith(`${configDir}/`)) return null;
+  const parts = path.slice(configDir.length + 1).split("/");
+  const owned = parts[0] === "agents" && parts.length > 3 ? parts[1] : undefined;
+  const rest = owned === undefined ? parts : parts.slice(2);
+  const [top, name, file] = rest;
+  const construct = (kind: ConstructKind): Construct =>
+    owned === undefined ? { kind } : { kind, agent: owned };
+  if (!name) return null;
+  if (top === "agents" && owned === undefined && rest.length === 3) {
+    return { construct: { kind: "agent" }, name };
+  }
+  if (top === "skills" && rest.length === 3 && file === "SKILL.md") {
+    return { construct: construct("skill"), name };
+  }
+  return null;
 }
 
 function ruleProblem(kind: ConstructKind, name: string): string | null {
@@ -149,6 +192,9 @@ export function constructNameProblem(
 ): string | null {
   const rule = ruleProblem(construct.kind, name);
   if (rule) return rule;
+  // One file holds every server, so the path says nothing about the name: adding to the file
+  // checks it.
+  if (construct.kind === "mcp") return null;
   const at = target(construct, configDir, name);
   const within = (path: string) => path === at || path.startsWith(`${at}/`);
   // Before `taken`, which lists the catalog's offers too: a template is ticked, not created.

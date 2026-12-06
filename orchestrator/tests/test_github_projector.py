@@ -1,5 +1,6 @@
-"""`GitHubProjector.merge_pr`: which of GitHub's answers is a refusal the gate waits on, and which
-is an outage the tick fails on."""
+"""`GitHubProjector`: the issue writes take the ticket key as text and hand githubkit a number, a
+pull request comment takes the issue-comment endpoint, and `merge_pr` tells a refusal the gate
+waits on from an outage the tick fails on."""
 
 from __future__ import annotations
 
@@ -35,8 +36,60 @@ class _Client:
         return SimpleNamespace(parsed_data=SimpleNamespace(sha=self.answer))
 
 
-def _projector(client: _Client) -> GitHubProjector:
+class _IssueClient:
+    def __init__(self) -> None:
+        self.numbers: list[object] = []
+
+    async def api(self, _repo: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            rest=SimpleNamespace(
+                issues=SimpleNamespace(
+                    async_set_labels=self._record,
+                    async_update=self._record,
+                    async_create_comment=self._record,
+                )
+            )
+        )
+
+    async def _record(self, owner: str, repo: str, number: object, **_: Any) -> None:
+        self.numbers.append(number)
+
+
+class _CommentClient:
+    def __init__(self) -> None:
+        self.comments: list[tuple[str, str, object, str]] = []
+
+    async def api(self, _repo: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            rest=SimpleNamespace(issues=SimpleNamespace(async_create_comment=self._comment))
+        )
+
+    async def _comment(self, owner: str, repo: str, number: object, *, body: str) -> None:
+        self.comments.append((owner, repo, number, body))
+
+
+def _projector(client: _Client | _IssueClient | _CommentClient) -> GitHubProjector:
     return GitHubProjector(client, "acme/widgets")  # pyright: ignore[reportArgumentType]
+
+
+async def test_issue_writes_hand_githubkit_the_key_as_a_number() -> None:
+    client = _IssueClient()
+    projector = _projector(client)
+
+    await projector.set_labels("40", ["factorial:build"])
+    await projector.set_assignees("40", ["teammate"])
+    await projector.comment("40", "Spec ready for review.")
+    await projector.close("40")
+
+    assert client.numbers == [40, 40, 40, 40]
+
+
+async def test_a_pull_request_comment_goes_through_the_issue_comment_endpoint() -> None:
+    client = _CommentClient()
+
+    await _projector(client).comment_pr(101, "Changes requested")
+
+    assert client.comments == [("acme", "widgets", 101, "Changes requested")]
 
 
 async def test_a_merge_is_conditioned_on_the_sha_it_is_given() -> None:

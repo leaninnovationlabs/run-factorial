@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from orchestrator.config import ApproverPermission
+from orchestrator.adapters.people import People
+from orchestrator.config import ApproverPermission, Gate
+from orchestrator.db.models import Ticket
 from orchestrator.github.state import RepoPermission
 from orchestrator.worker.reviewers import (
     GateReviewers,
@@ -10,8 +12,10 @@ from orchestrator.worker.reviewers import (
     PermissionOf,
     Qualification,
     Weighed,
+    gate_reviewers,
     qualify,
 )
+from orchestrator.worker.templates import ticket_values
 
 APP = "factorial[bot]"
 
@@ -125,3 +129,36 @@ async def test_a_named_reviewer_a_bot_and_the_app_cost_no_lookup() -> None:
         ignored={"ci[bot]": Ignored("bot"), APP: Ignored("app")},
     )
     assert asked == []
+
+
+def _owned_by(owner: str) -> GateReviewers:
+    """A gate only `{ticket_owner}` decides, on a ticket whose tracker maps `alice` to `acc-1`."""
+    gate = Gate.model_validate(
+        {
+            "type": "pr_approval",
+            "pr": {"head": "spec/*", "base": "main"},
+            "approvers": ["{ticket_owner}"],
+            "onApprove": {"merge": True},
+        }
+    )
+    ticket = Ticket(external_key="REF-1", owner_at_admission=owner)
+    people = People({"alice": "acc-1"}, identity=False)
+    return gate_reviewers(
+        gate, {}, ticket_values(ticket, repo="acme/app", people=people), bot_login=APP
+    )
+
+
+async def test_the_owner_decides_a_gate_by_their_code_host_login() -> None:
+    """Review authors are code-host logins, so the owner's tracker user is translated, and the
+    tracker's spelling of them reviewing on the code host is nobody named."""
+    assert await qualify(
+        _owned_by("acc-1"), ["acc-1", "Alice"], bots=(), permission_of=_never
+    ) == Weighed(counted={"Alice": Qualification("named")}, ignored={"acc-1": Ignored("not_named")})
+
+
+async def test_an_owner_with_no_login_leaves_the_gate_to_nobody_not_to_anybody() -> None:
+    reviewers = _owned_by("acc-9")
+    assert not reviewers.open
+    assert await qualify(
+        reviewers, ["acc-9", "alice"], bots=(), permission_of=_never
+    ) == Weighed(ignored={"acc-9": Ignored("not_named"), "alice": Ignored("not_named")})

@@ -27,8 +27,7 @@ const agent = (name: string): AgentDetail => ({
   max_turns: 40,
   skills_local: [],
   skills_shared: [],
-  mcp_local: [],
-  mcp_shared: [],
+  mcp: [],
   secrets: [],
   permissions: null,
 });

@@ -159,7 +159,7 @@ def test_the_assistant_runs_as_its_own_user_reading_none_of_the_shared_secrets()
         for line in init.splitlines()
         if "/run/factorial-assistant/.env" in line and "grep" in line
     ]
-    assert "FACTORIAL_GITHUB__" not in copy
+    assert "FACTORIAL_GITHUB" not in copy
 
 
 def test_the_assistant_s_env_holds_no_master_key(tmp_path: Path) -> None:
@@ -177,6 +177,10 @@ def test_the_assistant_s_env_holds_no_master_key(tmp_path: Path) -> None:
         "export FACTORIAL_MASTER_KEY_ID='kid-1'\n"
         "FACTORIAL_DATABASE_URL='postgresql+asyncpg://u:p@db/f'\n"
         "FACTORIAL_ASSISTANT__CONCURRENCY='2'\n"
+        "FACTORIAL_GITHUB_APP__PRIVATE_KEY='LS0t'\n"
+        "FACTORIAL_GITHUB_APP__SLUG='run-factorial'\n"
+        "FACTORIAL_GITHUB_APP__WEBHOOK_SECRET='whsec'\n"
+        "FACTORIAL_GITHUB_APP__CLIENT_SECRET='secret'\n"
     )
     subprocess.run(
         [
@@ -617,6 +621,23 @@ def test_init_reads_the_settings_from_the_environment_when_the_master_key_is_the
     ]
 
 
+def test_init_moves_the_deployment_app_s_settings_out_of_the_environment(tmp_path: Path) -> None:
+    """`FACTORIAL_GITHUB_APP__*` is not the retired `FACTORIAL_GITHUB__*`: it reaches `/app/.env`,
+    and no service's environment keeps it."""
+    contenv, secrets = tmp_path / "contenv", tmp_path / "secrets"
+    contenv.mkdir()
+    (contenv / "FACTORIAL_MASTER_KEY").write_text("a2V5")
+    (contenv / "FACTORIAL_GITHUB_APP__PRIVATE_KEY").write_text("LS0tLS1CRUdJTg==")
+
+    _init_moves_the_settings(contenv, secrets)
+
+    assert list(contenv.iterdir()) == []
+    assert (secrets / "factorial.env").read_text().splitlines() == [
+        "FACTORIAL_GITHUB_APP__PRIVATE_KEY='LS0tLS1CRUdJTg=='",
+        "FACTORIAL_MASTER_KEY='a2V5'",
+    ]
+
+
 def test_init_stops_at_a_master_key_passed_beside_the_mounted_settings(tmp_path: Path) -> None:
     """`docker run -e FACTORIAL_MASTER_KEY=...` beside the mount sent init to replace the mounted
     file, and the start stopped on "Device or resource busy", which names no cause. Each setting
@@ -764,8 +785,11 @@ def test_the_image_gives_codex_cli_its_run_area() -> None:
 
 def test_nothing_the_image_ships_links_to_the_private_repository() -> None:
     """The repository is private, so a link into it is a 404 to everyone who pulled the public
-    image: in the dashboard, an API message, an MCP resource or a file the scaffold writes."""
-    private = re.compile(r"github\.com/leaninnovationlabs/|leaninnovationlabs/factorial\b")
+    image: in the dashboard, an API message, an MCP resource or a file the scaffold writes. The
+    public mirror, run-factorial, is the one repository of the organization a link may name."""
+    private = re.compile(
+        r"github\.com/leaninnovationlabs/(?!run-factorial\b)|leaninnovationlabs/factorial\b"
+    )
     shipped = [
         REPO_ROOT / "orchestrator" / "src",
         REPO_ROOT / "runtime" / "src",

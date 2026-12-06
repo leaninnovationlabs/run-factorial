@@ -228,6 +228,8 @@ class FakeSandbox:
         self.network = options.network
         self.networks: list[NetworkPolicy] = [options.network]
         self.files: dict[str, tuple[bytes, str]] = {}
+        #: Every write in order, where `files` keeps only the last per path.
+        self.writes: list[tuple[str, bytes]] = []
         self.commands: list[Command] = []
         self.state = "running"
         self._pid = 100
@@ -414,6 +416,7 @@ class FakeSandbox:
     async def write_many(self, files: Mapping[str, bytes], *, user: str = "root") -> None:
         self._check()
         self.files.update({path: (content, user) for path, content in files.items()})
+        self.writes.extend(files.items())
 
     async def update_network(self, network: NetworkPolicy) -> None:
         self._check()

@@ -133,6 +133,7 @@ __all__ = [
     "ticket_timeline",
     "time_split",
     "unmerged_spend",
+    "week_start",
     "week_summaries",
 ]
 
@@ -219,6 +220,10 @@ class TicketRow:
     #: several processes per project, a step name no longer says which process it belongs to.
     process_key: str
     attempts: int
+    #: Attempt number at `current_step`, counted from the ticket's last restart, or None before
+    #: its first run there — see `_current_attempt`. Over 1 is a retry, which `attempts` cannot
+    #: say: it is over 1 for every ticket that has merely advanced a step.
+    attempt: int | None
     #: Usage summed over the ticket's attempts — the per-attempt figures `step_run` carries, added
     #: up. Zero for a ticket that has not run, never None: the row draws a figure either way, and
     #: "nothing spent" is what a reader wants to see rather than a gap.
@@ -499,6 +504,21 @@ def _ticket_sum(column: Any) -> Any:
     )
 
 
+def _current_attempt() -> Any:
+    """The attempts at the ticket's current step since its last restart or redo, NULL before the
+    first: attempt numbers keep counting across both. The board and the ticket list read the one
+    subquery, so a ticket is Retrying on both or on neither."""
+    return (
+        select(func.nullif(func.count(StepRun.id), 0))
+        .where(
+            StepRun.ticket_id == Ticket.id,
+            StepRun.step_name == Ticket.current_step,
+            current_runs(Ticket.generation),
+        )
+        .scalar_subquery()
+    )
+
+
 def _ticket_rows_stmt() -> Select[Any]:
     """The ticket table's columns, unfiltered and unordered. `project_tickets` and
     `select_tickets` narrow this one statement, so a ticket list and the dashboard's table cannot
@@ -529,6 +549,7 @@ def _ticket_rows_stmt() -> Select[Any]:
         Ticket.closed_at,
         Ticket.quarantined_at,
         Ticket.updated_at,
+        _current_attempt().label("attempt"),
     )
     # An inner join: `process_version_id` is NOT NULL with a foreign key, so a ticket without its
     # snapshot is a constraint violation rather than a row this table has to render around.
@@ -557,6 +578,7 @@ def _ticket_row(r: Any) -> TicketRow:
         closed_at=r[17],
         quarantined_at=r[18],
         updated_at=r[19],
+        attempt=None if r[20] is None else int(r[20]),
     )
 
 
@@ -591,10 +613,11 @@ BlockedOn = Literal[
 ]
 
 #: What releases each kind of blocked ticket: an MCP tool name, or for a gate the human step no
-#: tool may take (design.md §7.3). A rollover resumes itself on the same tick.
+#: tool may take (design.md §7.3), where `{pull}` and `{host}` are the project's own. A rollover
+#: resumes itself on the same tick.
 NEXT_ACTION: dict[BlockedOn, str | None] = {
     "quarantined": "factorial_ticket_requeue",
-    "gate": "Review the pull request on GitHub.",
+    "gate": "Review the {pull} on {host}.",
     "escalated": "factorial_ticket_unblock",
     "interrupted": "factorial_ticket_resume",
     "waiting": "factorial_ticket_resume",
@@ -815,7 +838,8 @@ class RunHistoryRow:
     output_tokens: int | None
     cost_usd: Decimal | None
     cost_source: str | None
-    #: Who forced a SUCCEEDED run past its failed conditions (decision 78), else None.
+    #: Who forced a SUCCEEDED run past its failed conditions, or an APPROVED gate past its
+    #: review (decision 78), else None.
     forced_by: str | None
     #: When a redo set the run aside (decision 76): history, not where the ticket stands.
     superseded_at: datetime | None = None
@@ -834,7 +858,7 @@ async def step_run_history(
 ) -> list[RunHistoryRow]:
     """Newest first, by id: `after_id` is the last id of the previous page, so a run created
     while a client pages never repeats or shifts a page. `since` bounds `started_at`. A forced
-    run is not `succeeded`."""
+    run is not `succeeded`, nor a forced gate `approved`."""
     duration = func.extract("epoch", StepRun.ended_at - StepRun.started_at)
     stmt: Select[Any] = (
         select(
@@ -867,7 +891,7 @@ async def step_run_history(
         stmt = stmt.where(StepRun.ticket_id == ticket_id)
     if status is not None:
         stmt = stmt.where(StepRun.status == status)
-    if status == StepRunStatus.SUCCEEDED:
+    if status in (StepRunStatus.SUCCEEDED, StepRunStatus.APPROVED):
         stmt = stmt.where(StepRun.forced_by.is_(None))
     if since is not None:
         stmt = stmt.where(StepRun.started_at >= since)
@@ -987,10 +1011,16 @@ class SandboxWait:
     runtime: str
     #: The organization's runtime of that slug, or None once it is gone.
     runtime_id: int | None
+    #: When the weekly hours reset, for `compute`.
+    resets_at: datetime | None
 
 
 async def sandbox_waits(
-    session: AsyncSession, *, ticket_id: int | None = None, organization_id: int | None = None
+    session: AsyncSession,
+    *,
+    ticket_id: int | None = None,
+    organization_id: int | None = None,
+    now: datetime | None = None,
 ) -> dict[int, SandboxWait]:
     """The tickets waiting for a sandbox now, by ticket id: one query for one ticket or for a
     whole organization's board.
@@ -998,8 +1028,9 @@ async def sandbox_waits(
     The newest `sandbox_limit_waiting` alone does not say so: the start may have happened since.
     It holds while the ticket is still open on that event's step, the step was not entered again
     after it, and the attempt it names has no run of the current generation (a run row is the
-    start).
+    start). A wait for hours ends at its reset, before the worker asks again.
     """
+    now = now or datetime.now(UTC)
     held = aliased(Event)
     newer = aliased(Event)
     entered = aliased(Event)
@@ -1043,16 +1074,26 @@ async def sandbox_waits(
         stmt = stmt.where(Ticket.id == ticket_id)
     if organization_id is not None:
         stmt = stmt.where(Project.organization_id == organization_id)
-    return {
+    waits = {
         int(ticket): SandboxWait(
             scope=str(details["scope"]),
             limit=int(details["limit"]),
             running=int(details["running"]),
             runtime=str(details["runtime"]),
             runtime_id=runtime_id,
+            resets_at=_moment(details.get("resets_at")),
         )
         for ticket, details, runtime_id in await session.execute(stmt)
     }
+    return {
+        ticket: wait
+        for ticket, wait in waits.items()
+        if wait.resets_at is None or wait.resets_at > now
+    }
+
+
+def _moment(value: object) -> datetime | None:
+    return datetime.fromisoformat(value) if isinstance(value, str) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1108,18 +1149,7 @@ async def factory_overview(
     lane.
     """
     cutoff = datetime.now(UTC) - timedelta(days=done_days)
-    # The attempts at the current step since the last restart or redo: attempt numbers keep
-    # counting across both.
-    attempt = (
-        select(func.nullif(func.count(StepRun.id), 0))
-        .where(
-            StepRun.ticket_id == Ticket.id,
-            StepRun.step_name == Ticket.current_step,
-            current_runs(Ticket.generation),
-        )
-        .scalar_subquery()
-        .label("attempt")
-    )
+    attempt = _current_attempt().label("attempt")
     seconds = (
         select(
             func.coalesce(func.sum(func.extract("epoch", StepRun.ended_at - StepRun.started_at)), 0)
@@ -1354,6 +1384,14 @@ class DeliveryMetrics:
     spend: WindowSpend
 
 
+def week_start(now: datetime) -> datetime:
+    """Monday 00:00 UTC of `now`'s week."""
+    today = now.astimezone(UTC)
+    return datetime(today.year, today.month, today.day, tzinfo=UTC) - timedelta(
+        days=today.weekday()
+    )
+
+
 def _week_starts(since: datetime, until: datetime) -> list[date]:
     first = since.astimezone(UTC).date()
     first -= timedelta(days=first.weekday())
@@ -1552,6 +1590,8 @@ async def step_medians(
                 and_(
                     StepRun.kind == StepKind.HUMAN_GATE,
                     StepRun.status.in_(_GATE_DECISIONS),
+                    # A forced gate moved on without any review, so its wait is no reviewer's.
+                    StepRun.forced_by.is_(None),
                     _not_sent_back(),
                 ),
                 and_(StepRun.kind != StepKind.HUMAN_GATE, StepRun.status.in_(_RUN_ENDINGS)),
@@ -1802,6 +1842,205 @@ async def open_ticket_count(session: AsyncSession, project_id: int) -> int:
         )
     )
     return int(count or 0)
+
+
+# ------------------------------------------------------------------------ projects page
+# One row per project of an organization, in a fixed number of statements however many projects
+# there are: the page lists them all, and a call per project is the N round trips decision 27
+# rules out.
+
+#: The weeks of done tickets the page draws as bars, the current one last.
+USAGE_WEEKS: Final = 8
+
+
+@dataclass(frozen=True, slots=True)
+class WeekDone:
+    """Distinct tickets done in one UTC week starting Monday."""
+
+    week_start: date
+    done: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectUsage:
+    """What one project has delivered and spent over its whole life; see `projects_usage`."""
+
+    project_id: int
+    #: Distinct tickets with a `ticket_done` event.
+    done: int
+    #: `done` over the weeks since the first admission. None under a day and before any ticket,
+    #: where a weekly rate is noise.
+    velocity_per_week: float | None
+    #: `USAGE_WEEKS` weeks, oldest first, a quiet week at zero.
+    done_by_week: list[WeekDone]
+    cost_usd: Decimal
+    #: See `TicketRow.cost_estimated`.
+    cost_estimated: bool
+    #: Where the latest run sits in time (`_run_at`); None before the first.
+    last_run_at: datetime | None
+
+
+async def projects_usage(
+    session: AsyncSession, organization_id: int, *, as_of: datetime
+) -> list[ProjectUsage]:
+    """`ProjectUsage` for every project of the organization, in id order.
+
+    The figures are the dashboard's under `span=all`, so a project's card and its dashboard
+    cannot disagree: done and velocity follow `period_figures` from the first admission to
+    `as_of`, and spend is `project_spend`'s sum. Counted here rather than added up from the
+    overview, which drops a closed ticket after a week.
+    """
+    in_org = Project.organization_id == organization_id
+    project_ids = (
+        await session.scalars(select(Project.id).where(in_org).order_by(Project.id))
+    ).all()
+    first_admitted: dict[int, datetime] = {
+        int(project_id): first
+        for project_id, first in (
+            await session.execute(
+                select(Ticket.project_id, func.min(Ticket.admitted_at))
+                .join(Project, Project.id == Ticket.project_id)
+                .where(in_org)
+                .group_by(Ticket.project_id)
+            )
+        ).all()
+    }
+    spend: dict[int, tuple[Decimal, bool, datetime | None]] = {
+        int(project_id): (Decimal(cost), bool(estimated), last)
+        for project_id, cost, estimated, last in (
+            await session.execute(
+                select(
+                    Ticket.project_id,
+                    func.coalesce(func.sum(StepRun.cost_usd), 0),
+                    _any_estimated(),
+                    func.max(_run_at()),
+                )
+                .select_from(StepRun)
+                .join(Ticket, Ticket.id == StepRun.ticket_id)
+                .join(Project, Project.id == Ticket.project_id)
+                .where(in_org)
+                .group_by(Ticket.project_id)
+            )
+        ).all()
+    }
+    # `is_one_of` writes a literal, so both statements ride the partial `event_closure_idx`.
+    done_events = (
+        select(Event.project_id, func.count(func.distinct(Event.ticket_id)))
+        .join(Project, Project.id == Event.project_id)
+        .where(in_org, is_one_of((EventType.TICKET_DONE,)))
+    )
+    done: dict[int, int] = {
+        int(project_id): int(count)
+        for project_id, count in (
+            await session.execute(done_events.group_by(Event.project_id))
+        ).all()
+    }
+    weeks = _week_starts(as_of - timedelta(weeks=USAGE_WEEKS - 1), as_of)
+    first_week = datetime(weeks[0].year, weeks[0].month, weeks[0].day, tzinfo=UTC)
+    week = func.date_trunc("week", func.timezone("UTC", Event.created_at)).label("week")
+    weekly: dict[tuple[int, date], int] = {
+        (int(project_id), start.date()): int(count)
+        for project_id, count, start in (
+            await session.execute(
+                done_events.add_columns(week)
+                .where(Event.created_at >= first_week)
+                .group_by(Event.project_id, week)
+            )
+        ).all()
+    }
+
+    rows: list[ProjectUsage] = []
+    for project_id in project_ids:
+        cost, estimated, last_run_at = spend.get(project_id, (Decimal(0), False, None))
+        first = first_admitted.get(project_id)
+        tickets_done = done.get(project_id, 0)
+        length = None if first is None else as_of - first
+        rows.append(
+            ProjectUsage(
+                project_id=project_id,
+                done=tickets_done,
+                velocity_per_week=(
+                    None
+                    if length is None or length < timedelta(days=1)
+                    else tickets_done / (length / timedelta(weeks=1))
+                ),
+                done_by_week=[
+                    WeekDone(week_start=start, done=weekly.get((project_id, start), 0))
+                    for start in weeks
+                ],
+                cost_usd=cost,
+                cost_estimated=estimated,
+                last_run_at=last_run_at,
+            )
+        )
+    return rows
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectCost:
+    """One project's agent spend over a span; see `project_costs`."""
+
+    project_id: int
+    name: str
+    cost_usd: Decimal
+    cost_estimated: bool
+    #: Agent runs in the span, priced or not.
+    runs: int
+    #: Agent runs that used tokens and carry no cost; a start that failed before any is not one.
+    unpriced_runs: int
+    last_run_at: datetime | None
+
+
+async def project_costs(
+    session: AsyncSession,
+    organization_id: int,
+    *,
+    since: datetime | None,
+    managed_model: bool | None = None,
+) -> list[ProjectCost]:
+    """`ProjectCost` for every project of the organization, in id order, runs counted by the span
+    rule (`_in_span`), on the managed Claude key (`managed_model=True`), off it (`False`) or on
+    any. Under `since=None` and any key the sums are `projects_usage`'s."""
+    on_key = (
+        true()
+        if managed_model is None
+        else StepRun.model_key == "managed"
+        if managed_model
+        else StepRun.model_key.is_distinct_from("managed")
+    )
+    rows = await session.execute(
+        select(
+            Project.id,
+            Project.name,
+            func.coalesce(func.sum(StepRun.cost_usd), 0),
+            _any_estimated(),
+            func.count(StepRun.id).filter(StepRun.kind == StepKind.AGENT),
+            func.count(StepRun.id).filter(
+                StepRun.kind == StepKind.AGENT,
+                StepRun.cost_usd.is_(None),
+                _run_tokens() > 0,
+            ),
+            func.max(_run_at()),
+        )
+        .select_from(Project)
+        .outerjoin(Ticket, Ticket.project_id == Project.id)
+        .outerjoin(StepRun, and_(StepRun.ticket_id == Ticket.id, _in_span(since), on_key))
+        .where(Project.organization_id == organization_id)
+        .group_by(Project.id, Project.name)
+        .order_by(Project.id)
+    )
+    return [
+        ProjectCost(
+            project_id=int(project_id),
+            name=name,
+            cost_usd=Decimal(cost),
+            cost_estimated=bool(estimated),
+            runs=int(runs),
+            unpriced_runs=int(unpriced),
+            last_run_at=last,
+        )
+        for project_id, name, cost, estimated, runs, unpriced, last in rows.all()
+    ]
 
 
 @dataclass(frozen=True, slots=True)

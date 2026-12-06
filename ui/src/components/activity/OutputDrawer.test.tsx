@@ -9,6 +9,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
+import { keys } from "../../api/keys";
 import { holding } from "../../api/organization.fixture";
 import type { StepRun } from "../../api/types";
 import { AuthProvider } from "../../auth";
@@ -90,7 +91,7 @@ const drawerOf = (
     reviewGate,
     changesOpen,
     segment = null,
-    forge,
+    forge = forgeHost(null, {}),
   }: Shown = {},
 ) => (
   <QueryClientProvider client={qc}>
@@ -194,6 +195,57 @@ describe("OutputDrawer", () => {
       expect(transcriptSwitch(drawer)?.getAttribute("aria-checked")).toBe("false");
     },
   );
+
+  it("opens on the transcript when the terminal cannot attach, and keeps the view after", async () => {
+    const answer = vi.mocked(api.getRunTerminal).getMockImplementation();
+    let attachable = false;
+    vi.mocked(api.getRunTerminal).mockImplementation(
+      async (id) =>
+        ({
+          ...(await answer?.(id)),
+          attachable,
+          settled: true,
+        }) as Awaited<ReturnType<typeof api.getRunTerminal>>,
+    );
+    const drawer = await open(build("succeeded"));
+    await settle();
+    expect(transcriptSwitch(drawer)?.getAttribute("aria-checked")).toBe("true");
+
+    attachable = true;
+    await click(transcriptSwitch(drawer));
+    await click(transcriptSwitch(drawer));
+    await settle();
+    expect(transcriptSwitch(drawer)?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("waits for a settled answer and the permissions before it picks the view", async () => {
+    const answer = vi.mocked(api.getRunTerminal).getMockImplementation();
+    let attachable = false;
+    vi.mocked(api.getRunTerminal).mockImplementation(
+      async (id) =>
+        ({
+          ...(await answer?.(id)),
+          attachable,
+          settled: false,
+        }) as Awaited<ReturnType<typeof api.getRunTerminal>>,
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.spyOn(api, "getOrganization").mockReturnValue(new Promise(() => {}));
+    view = await mount(drawerOf(qc, build("running")));
+    await settle();
+    const drawer = dialog();
+    expect(transcriptSwitch(drawer)?.getAttribute("aria-checked")).toBe("false");
+
+    holding(qc);
+    await settle();
+    expect(transcriptSwitch(drawer)?.getAttribute("aria-checked")).toBe("false");
+
+    attachable = true;
+    await qc.refetchQueries({ queryKey: keys.runTerminal(2) });
+    await settle();
+    expect(transcriptSwitch(drawer)?.getAttribute("aria-checked")).toBe("false");
+    expect(terminalShown(drawer)).toBe(true);
+  });
 
   it("opens a step with a preview on its terminal and its preview", async () => {
     const drawer = await open(build("succeeded"), { hasPreview: true });
@@ -403,13 +455,13 @@ describe("OutputDrawer", () => {
         name: "GitLab",
         origin: "https://gitlab.example.com",
         pull_noun: "MR",
-        issue_path: "/-/issues/{key}",
         pull_path: "/-/merge_requests/{number}",
         tree_path: "/-/tree/{branch}",
         commit_path: "/-/commit/{sha}",
       },
     });
-    await click(transcriptSwitch(drawer) as HTMLButtonElement);
+    // A step with no agent has no terminal, so it opens on its events.
+    expect(transcriptSwitch(drawer)?.getAttribute("aria-checked")).toBe("true");
     const link = [...drawer.querySelectorAll("a")].find((a) => a.textContent?.includes("#42"));
     expect(link?.getAttribute("href")).toBe(
       "https://gitlab.example.com/acme/app/-/merge_requests/42",

@@ -46,6 +46,8 @@ from orchestrator.assistant.vocabulary import (
     takes_images,
 )
 from orchestrator.db.models import ChatConversation
+from orchestrator.plans import load_plans
+from orchestrator.settings import Settings
 
 __all__ = ["router"]
 
@@ -58,6 +60,10 @@ _TEST_PROMPT: Final = "Reply with the single word OK."
 _SETTINGS_CHANGED: Final = (
     "The assistant's settings changed after this page read them. Reload the page."
 )
+
+
+def _lent(settings: Settings) -> bool:
+    return settings.model.managed.anthropic_api_key is not None
 
 
 def _from_dashboard(request: Request, settings: SettingsDep) -> None:
@@ -74,13 +80,17 @@ async def get_assistant_ready(
 ) -> AssistantReadyOut:
     response.headers.update(_NO_STORE)
     current = await svc.load_assistant_settings(
-        session, organization.id, offers=settings.assistant_offers
+        session, organization.id, offers=settings.assistant_offers, managed_key=_lent(settings)
     )
     credential = AssistantCredentialOut.model_validate(
         await svc.credential_state(session, organization.id, current)
     )
     refusal = await svc.assistant_not_ready(
-        session, organization.id, current, multi_org=settings.multi_org.enabled
+        session,
+        organization.id,
+        current,
+        multi_org=settings.multi_org.enabled,
+        managed_key=_lent(settings),
     )
     return AssistantReadyOut(
         enabled=current.enabled,
@@ -99,7 +109,9 @@ async def get_assistant(
 ) -> AssistantSettingsOut:
     response.headers.update(_NO_STORE)
     offers = settings.assistant_offers
-    current = await svc.load_assistant_settings(session, organization.id, offers=offers)
+    current = await svc.load_assistant_settings(
+        session, organization.id, offers=offers, managed_key=_lent(settings)
+    )
     stored = await svc.stored_credentials(session, organization.id)
     health = await svc.load_assistant_status(session)
     saved = assistant_offer(current.backend, current.auth_mode)
@@ -125,7 +137,11 @@ async def get_assistant(
         backends=backends,
         offered=sorted(offers),
         ready_to_send=await svc.assistant_ready_to_send(
-            session, organization.id, current, multi_org=settings.multi_org.enabled
+            session,
+            organization.id,
+            current,
+            multi_org=settings.multi_org.enabled,
+            managed_key=_lent(settings),
         ),
         status=None if health is None else svc.backend_status(health, current.backend),
     )
@@ -145,7 +161,9 @@ async def put_assistant(
     if svc.host_bedrock_refused(body, multi_org=settings.multi_org.enabled):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, svc.HOST_BEDROCK_REFUSED)
     offers = settings.assistant_offers
-    saved = await svc.load_assistant_settings(session, organization.id, offers=offers)
+    saved = await svc.load_assistant_settings(
+        session, organization.id, offers=offers, managed_key=_lent(settings)
+    )
     if (reason := svc.offer_refused(saved, body, offers)) is not None:
         field = (
             "auth_mode"
@@ -188,7 +206,7 @@ async def put_credential(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "This backend and sign-in store no credential."
         )
     current = await svc.load_assistant_settings(
-        session, organization.id, offers=settings.assistant_offers
+        session, organization.id, offers=settings.assistant_offers, managed_key=_lent(settings)
     )
     if (current.backend, current.auth_mode) != (backend, auth_mode):
         return JSONResponse(
@@ -232,7 +250,7 @@ async def test_assistant(
     """One real turn through the same gate a send meets, in a conversation the Drawer's list
     never shows. A refusal rolls the conversation back with it."""
     assistant = await svc.load_assistant_settings(
-        session, organization.id, offers=settings.assistant_offers
+        session, organization.id, offers=settings.assistant_offers, managed_key=_lent(settings)
     )
     conversation = ChatConversation(
         organization_id=organization.id,
@@ -251,6 +269,8 @@ async def test_assistant(
             text=_TEST_PROMPT,
             page=None,
             multi_org=settings.multi_org.enabled,
+            managed=settings.model.managed,
+            plans=load_plans(settings),
         )
     except SendRefused as refusal:
         await session.rollback()

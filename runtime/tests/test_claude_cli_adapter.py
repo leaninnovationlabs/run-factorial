@@ -358,6 +358,14 @@ async def test_build_prompt_states_the_workspace_and_fences_untrusted_input() ->
     assert "## ticket_body\n```\nAdd a widget endpoint.\n```" in prompt
 
 
+def test_a_pattern_branch_tells_the_agent_to_resolve_it_before_any_command() -> None:
+    prompt = build_prompt(make_spec())
+    assert "git ls-remote --heads origin 'spec/12-*'" in prompt
+    assert "--head" in prompt and "spec/12-*" in prompt
+    assert "use that name as your branch everywhere" in prompt
+    assert "fill `{slug}` with a short slug" in prompt
+
+
 async def test_build_prompt_tells_the_run_which_files_the_dashboard_shows() -> None:
     shown = (ShownFile(path="specs/12-{slug}/summary.html", label="Summary"),)
     prompt = build_prompt(make_spec(shown_files=shown))

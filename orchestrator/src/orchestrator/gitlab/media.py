@@ -17,6 +17,7 @@ from urllib.parse import urljoin
 
 import httpx
 
+from orchestrator.forge.hosts import HostLookupFailed, HostRefused, check_fetch_url
 from orchestrator.github.media import (
     NOT_AN_IMAGE,
     UNEXPECTED_REDIRECT,
@@ -30,7 +31,6 @@ from orchestrator.github.media import (
     sniff,
 )
 from orchestrator.gitlab.client import GitLabClient
-from orchestrator.gitlab.hosts import HostLookupFailed, HostRefused, check_fetch_url
 from orchestrator.gitlab.urls import gitlab_origin
 from orchestrator.settings import normalized_origin
 

@@ -2,7 +2,7 @@
 /** The composer: Enter sends, Shift+Enter writes on, Stop takes Send's place while a turn lasts,
  *  and a line above the field only where the thread's typing dots would hide what is wrong. */
 
-import { act } from "react";
+import { act, createRef } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ApiError } from "../../api/client";
 import type { ChatTurn } from "../../api/types";
@@ -205,6 +205,44 @@ describe("Composer", () => {
     await pick(input, [new File(["ok"], "worker.log", { type: "text/plain" })]);
     expect(fileChips(root)).toEqual(["worker.log"]);
     expect(root.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  async function dropped(files: File[], acceptsImages = true) {
+    const attachRef = createRef<(files: File[]) => void>();
+    view = await mount(
+      <Composer
+        turn={null}
+        isBlocked={false}
+        error={null}
+        acceptsImages={acceptsImages}
+        attachRef={attachRef}
+        onSend={onSend}
+        onStop={onStop}
+      />,
+    );
+    await act(async () => attachRef.current?.(files));
+    await settle();
+    return view.container;
+  }
+  const png = (name: string) => new File([new Uint8Array([1])], name, { type: "image/png" });
+
+  test("a_dropped_file_attaches_through_attachRef", async () => {
+    const root = await dropped([png("shot.png")]);
+    expect(fileChips(root)).toEqual(["shot.png"]);
+  });
+
+  test("six_dropped_files_keep_four_and_say_why", async () => {
+    const root = await dropped(["a", "b", "c", "d", "e", "f"].map((name) => png(`${name}.png`)));
+    expect(fileChips(root)).toEqual(["a.png", "b.png", "c.png", "d.png"]);
+    expect(root.querySelector('[role="alert"]')?.textContent).toBe(
+      "A message can hold four files.",
+    );
+  });
+
+  test("acceptsImages_false_refuses_a_dropped_image", async () => {
+    const root = await dropped([png("shot.png")], false);
+    expect(fileChips(root)).toEqual([]);
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain("takes no images");
   });
 
   test("in a frame beside the page it is one row with a short prompt and no line under it", async () => {

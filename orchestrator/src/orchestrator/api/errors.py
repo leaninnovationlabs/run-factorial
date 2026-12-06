@@ -24,7 +24,7 @@ BACKOFF_RETRY_SECONDS: Final = 30
 
 
 async def service_error_handler(request: Request, exc: ServiceError) -> JSONResponse:
-    content: dict[str, str | list[str]] = {"detail": located(exc)}
+    content: dict[str, str | list[str] | dict[str, list[str]]] = {"detail": located(exc)}
     if exc.path:
         content["path"] = exc.path
     if exc.code is not None:
@@ -32,7 +32,7 @@ async def service_error_handler(request: Request, exc: ServiceError) -> JSONResp
     if exc.hint:
         content["hint"] = exc.hint
     if exc.missing_runtimes:
-        content["missing_runtimes"] = list(exc.missing_runtimes)
+        content["missing_runtimes"] = exc.missing_runtimes
     return JSONResponse(status_code=exc.status, content=content)
 
 

@@ -33,11 +33,12 @@ from sqlalchemy import select
 from orchestrator.access import Permission
 from orchestrator.access.accounts import needs_verification, session_ended
 from orchestrator.access.decision import allowed_on_run, caller_named
+from orchestrator.adapters.registry import project_forge
 from orchestrator.api.deps import PageBlobsDep, SessionDep, SettingsDep
 from orchestrator.api.page_formats import RENDER_TAG, NotText, RenderTooLarge, render
 from orchestrator.api.services.outputs import servable_blobs
 from orchestrator.api.sessions import SESSION_COOKIE, verified_session, verify_page_link
-from orchestrator.db.models import Project, StepRun, Ticket, TicketSource, TicketSourceKind
+from orchestrator.db.models import Project, StepRun, Ticket
 from orchestrator.github.contents import ContentsNotFound
 from orchestrator.settings import Settings
 from runtime.contract import PAGE_MAX_BYTES
@@ -158,12 +159,7 @@ async def get_page(
             .where(Ticket.id == run.ticket_id)
         )
     ).scalar_one()
-    ticket_source_id = (
-        await session.execute(select(Ticket.ticket_source_id).where(Ticket.id == run.ticket_id))
-    ).scalar_one()
-    source = await session.get(TicketSource, ticket_source_id)
-    kind = source.kind if source is not None else TicketSourceKind.GITHUB
-    if kind == TicketSourceKind.GITLAB:
+    if await project_forge(session, project) == "gitlab":
         from orchestrator.gitlab.contents import GitLabContents
         from orchestrator.gitlab.project_client import client_for_project
 

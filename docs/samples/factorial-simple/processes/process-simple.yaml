@@ -87,6 +87,11 @@ defaults:
         Factorial stopped at {step} after {attempt} attempt(s): {failure_summary}.
         Fix the cause, then remove `factorial:blocked` to retry.
 
+vars: # each branch and the base are written once and inlined everywhere below
+  base: main
+  spec_branch: "spec/{ticket}"
+  impl_branch: "impl/{ticket}"
+
 entry:
   when:
     all:
@@ -103,8 +108,8 @@ steps:
     next: spec_review_gate
     workspace:
       repo: "{repo}"
-      base: main
-      branch: "spec/{ticket}-{slug}" # {slug} is chosen by the agent at runtime
+      base: "{base}"
+      branch: "{spec_branch}-{slug}" # {slug} is chosen by the agent at runtime
     preconditions:
       all:
         - ticket_has_assignee()
@@ -116,11 +121,11 @@ steps:
       comment: "Plan agent starting (attempt {attempt}). It turns the ticket into a reviewable contract."
     postconditions:
       all:
-        - branch_exists("spec/{ticket}-*")
-        - file_exists("specs/{ticket}-*/spec.md", "spec/{ticket}-*")
-        - pr_open("spec/{ticket}-*", "main")
+        - branch_exists("{spec_branch}-*")
+        - file_exists("specs/{ticket}-*/spec.md", "{spec_branch}-*")
+        - pr_open("{spec_branch}-*", "{base}")
         # Optional, and off here. Uncomment to make the run also wait for a person to press
-        # Approve in the dashboard, at the commit the spec ends on, before the gate below opens.
+        # Approve Output in the dashboard, at the commit the spec ends on, before the gate below opens.
         # - request_approval()
     onSuccess:
       ticketLabel: "factorial:spec-review"
@@ -148,7 +153,7 @@ steps:
     next: build
     gate:
       type: pr_approval
-      pr: { head: "spec/{ticket}-*", base: "main" }
+      pr: { head: "{spec_branch}-*", base: "{base}" }
       approvers: ["{roles.spec_reviewers}"]
       approverPermission: write
       waiting:
@@ -177,13 +182,13 @@ steps:
     next: test
     workspace:
       repo: "{repo}"
-      base: main # the spec merged at spec_review_gate, so the build starts from main
-      branch: "impl/{ticket}-{slug}"
+      base: "{base}" # the spec merged at spec_review_gate, so the build starts from main
+      branch: "{impl_branch}-{slug}"
     preconditions:
       all:
         # Observe another step's finished work. Never guard a step against its own earlier
         # attempts (`not: branch_exists(...)`): a rework could then never start.
-        - pr_merged("spec/{ticket}-*", "main")
+        - pr_merged("{spec_branch}-*", "{base}")
     inputs:
       - ticket_body
       - file: "specs/{ticket}-*/spec.md"
@@ -192,8 +197,8 @@ steps:
       comment: "Build agent starting (attempt {attempt}). It implements the approved spec."
     postconditions:
       all:
-        - branch_exists("impl/{ticket}-*")
-        - pr_open("impl/{ticket}-*", "main")
+        - branch_exists("{impl_branch}-*")
+        - pr_open("{impl_branch}-*", "{base}")
     onSuccess:
       ticketLabel: "factorial:testing"
       comment: "Implementation ready for testing: {pr_url}"
@@ -221,18 +226,18 @@ steps:
       repo: "{repo}"
       # The agent finds the implementation pull request itself. `branch` still matters: {pr_url}
       # resolves against it, so it names the build step's branch although this step pushes none.
-      base: main
-      branch: "impl/{ticket}-{slug}"
+      base: "{base}"
+      branch: "{impl_branch}-{slug}"
     preconditions:
       all:
-        - pr_open("impl/{ticket}-*", "main")
+        - pr_open("{impl_branch}-*", "{base}")
     onStart:
       comment: "Test agent starting (attempt {attempt}). It runs the suite against the implementation."
     postconditions:
       all:
         # The verdict comment is the acceptance gate: proof the test agent ran. Its PASS or FAIL
         # text is not checked.
-        - pr_comment_contains("impl/{ticket}-*", "## Test Verdict")
+        - pr_comment_contains("{impl_branch}-*", "## Test Verdict")
     onSuccess:
       ticketLabel: "factorial:code-review"
       assign: ["{roles.code_reviewers}"]
@@ -245,7 +250,7 @@ steps:
     next: done
     gate:
       type: pr_approval
-      pr: { head: "impl/{ticket}-*", base: "main" }
+      pr: { head: "{impl_branch}-*", base: "{base}" }
       approvers: ["{roles.code_reviewers}"]
       approverPermission: write
       waiting:

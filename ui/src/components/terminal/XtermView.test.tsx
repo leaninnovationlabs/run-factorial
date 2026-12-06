@@ -6,6 +6,7 @@
  * and mounts the view, to check when its handle says a history is drawn.
  */
 
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import { act, createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +15,7 @@ import XtermView, {
   clearInOrder,
   dropReports,
   Gestures,
+  openTerminalLink,
   swallowedModes,
   whenSettled,
   widenEmoji,
@@ -245,5 +247,64 @@ describe("clearInOrder", () => {
     expect(into.buffer.active.cursorX).toBe(3);
     // A sequence cut short is dropped, never finished: a finished query would be answered.
     expect(answers).toEqual([]);
+  });
+});
+
+describe("openTerminalLink", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("opens https in a new tab", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    openTerminalLink("https://github.com/o/r/pull/1");
+    expect(open).toHaveBeenCalledWith("https://github.com/o/r/pull/1", "_blank", "noopener");
+  });
+
+  it("ignores javascript:, file:, data: and malformed URIs", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    for (const uri of [
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "data:text/html,x",
+      "not a url",
+      "",
+    ]) {
+      openTerminalLink(uri);
+    }
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("is what the terminal's web-links addon and link handler call", async () => {
+    Object.defineProperty(document, "fonts", {
+      value: { load: () => Promise.resolve([]) },
+      configurable: true,
+    });
+    const terminals: Terminal[] = [];
+    const real = Terminal.prototype.loadAddon;
+    const load = vi.spyOn(Terminal.prototype, "loadAddon").mockImplementation(function (
+      this: Terminal,
+      addon,
+    ) {
+      terminals.push(this);
+      return real.call(this, addon);
+    });
+    const view = await mount(
+      <XtermView
+        typing="off"
+        onData={() => {}}
+        onResize={() => {}}
+        onReady={() => {}}
+        onLeave={() => {}}
+      />,
+    );
+    expect(load.mock.calls.some(([addon]) => addon instanceof WebLinksAddon)).toBe(true);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    terminals[0]?.options.linkHandler?.activate(new MouseEvent("click"), "https://a.example/x", {
+      start: { x: 1, y: 1 },
+      end: { x: 2, y: 1 },
+    });
+    expect(open).toHaveBeenCalledWith("https://a.example/x", "_blank", "noopener");
+    await view.unmount();
   });
 });

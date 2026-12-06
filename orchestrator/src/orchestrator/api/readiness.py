@@ -9,18 +9,31 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from githubkit.exception import RequestFailed
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.adapters.display import GITHUB_DISPLAY, HostDisplay, protection_command
-from orchestrator.adapters.registry import display_of
+from orchestrator.adapters.bindings import TrackerPort
+from orchestrator.adapters.display import HostDisplay, protection_command
+from orchestrator.adapters.labels import (
+    LABEL_BLOCKED,
+    LABEL_DONE,
+    LABEL_EXIT,
+    LABEL_INTERRUPTED,
+    LABEL_WAITING,
+    LabelRule,
+    step_from_label,
+    step_label,
+)
+from orchestrator.adapters.people import People
+from orchestrator.adapters.registry import TrackerEntry, display_of
 from orchestrator.api.deps import (
     GITHUB_NOT_CONNECTED,
     GITLAB_NOT_CONFIGURED,
@@ -49,7 +62,7 @@ from orchestrator.config import (
     placeholders,
 )
 from orchestrator.config.conditions import iter_calls
-from orchestrator.config.lint import condition_sites
+from orchestrator.config.lint import condition_sites, principal_sites
 from orchestrator.db.models import (
     Agent,
     ProcessVersion,
@@ -74,29 +87,24 @@ from orchestrator.factorial.runtimes import (
     credential_name_for,
     is_subscription,
     isolation_of,
+    model_key_of,
     requires_stored_credential,
     sandbox_key_of,
     template_of,
 )
 from orchestrator.factorial.sandbox_team import managed_gap, sandbox_team
-from orchestrator.github import (
-    GH_TOKEN_KEY,
-    LABEL_BLOCKED,
-    LABEL_DONE,
-    LABEL_EXIT,
-    LABEL_INTERRUPTED,
-    LABEL_WAITING,
-    BranchProtection,
-    ConfigBranchRules,
-    step_from_label,
-    step_label,
+from orchestrator.github import GH_TOKEN_KEY, BranchProtection, ConfigBranchRules
+from orchestrator.github.client import (
+    AppNotInstalled,
+    InstallationAccess,
+    NotTheAppOwners,
+    RepositoryNotProven,
 )
-from orchestrator.github.client import AppNotInstalled, InstallationAccess
-from orchestrator.github.connection import has_connection
+from orchestrator.github.connection import github_bag, has_connection, shared_app_missing
 from orchestrator.github.state import AsyncKeyedMemo
 from orchestrator.predicates.globs import matches_ref
 from orchestrator.secrets import store
-from orchestrator.settings import ManagedSandbox
+from orchestrator.settings import ManagedSandbox, is_loopback_host
 from orchestrator.worker.selection import process_label
 
 __all__ = [
@@ -125,6 +133,12 @@ __all__ = [
     "runtime_items",
     "secret_gap",
     "shared_protection",
+    "tracker_item",
+    "tracker_label_item",
+    "tracker_unanswered",
+    "tracker_users_item",
+    "tracker_webhook_item",
+    "tracker_webhook_url",
     "unknown_head_detail",
 ]
 
@@ -193,6 +207,10 @@ class GitHubStanding:
     failed_at: datetime | None
     #: False when GitHub has no address to deliver to, so the webhook is not needed.
     webhook_reachable: bool = True
+    #: The project is on the deployment's own App, whose webhook is not the project's to set.
+    shared_app: bool = False
+    #: That App is not set up on this deployment.
+    shared_app_missing: bool = False
 
 
 async def github_standing(
@@ -210,6 +228,8 @@ async def github_standing(
         verified_at=source.webhook_verified_at if source else None,
         failed_at=source.webhook_failed_at if source else None,
         webhook_reachable=webhook_reachable,
+        shared_app=github_bag(project).get("mode") == "factorial",
+        shared_app_missing=shared_app_missing(project),
     )
 
 
@@ -222,15 +242,32 @@ def _github_items(standing: GitHubStanding) -> list[ReadinessItem]:
             detail=(
                 None
                 if standing.connected
+                else "This deployment's Factorial GitHub App is not set up. Its operator must set "
+                "it up."
+                if standing.shared_app_missing
+                else "Choose the repository again on Git source."
+                if standing.shared_app
                 else "No GitHub connection. Connect this project to GitHub with an App or a "
-                "token on Ticket source."
+                "token on Git source."
             ),
         )
     ]
     if not standing.connected:
         return items
     failed, verified = standing.failed_at, standing.verified_at
-    if not standing.webhook_reachable:
+    if standing.shared_app:
+        # One webhook serves every such project and no project can correct it, so none is judged
+        # by it: the stamps may also be an earlier mode's.
+        items.append(
+            ReadinessItem(
+                key="github_webhook",
+                state="ok",
+                summary="managed by this deployment",
+                detail="This project has no webhook to set up. Factorial also checks GitHub "
+                "every 30 seconds.",
+            )
+        )
+    elif not standing.webhook_reachable:
         items.append(
             ReadinessItem(
                 key="github_webhook",
@@ -263,6 +300,52 @@ def _github_items(standing: GitHubStanding) -> list[ReadinessItem]:
             )
         )
     return items
+
+
+def tracker_webhook_url(base: str, project_id: int, entry: TrackerEntry) -> str:
+    """Where the tracker posts its deliveries for the project; empty for a tracker with no
+    webhook of its own, or a deployment whose public address is a loopback one."""
+    if entry.webhook is None or is_loopback_host(urlsplit(base).hostname or ""):
+        return ""
+    return f"{base}/webhooks/trackers/{entry.kind}/projects/{project_id}"
+
+
+def tracker_webhook_item(
+    source: TicketSource | None, entry: TrackerEntry | None, *, webhook_url: str
+) -> ReadinessItem | None:
+    """Whether the deliveries of a tracker off the code host verify. None for a code host, whose
+    webhook has its own row, and for a tracker with no webhook. Never `blocked`: polling reads
+    the tracker without one, and a delivery is a wake only."""
+    if entry is None or entry.code_host or entry.webhook is None:
+        return None
+    name = entry.name
+    if not webhook_url:
+        return ReadinessItem(
+            key="tracker_webhook",
+            state="ok",
+            summary="not needed",
+            detail=f"{name} can't reach this address, so leave its webhook off. Factorial "
+            f"checks {name} on every pass.",
+        )
+    verified = source.tracker_webhook_verified_at if source is not None else None
+    failed = source.tracker_webhook_failed_at if source is not None else None
+    if failed is not None and (verified is None or failed > verified):
+        return ReadinessItem(
+            key="tracker_webhook",
+            state="warn",
+            summary="the last delivery failed verification",
+            detail=f"The webhook's secret in {name} must be the one saved in this project's "
+            f"{name} connection. Save the connection again, or change the secret in {name}.",
+        )
+    if verified is None:
+        return ReadinessItem(
+            key="tracker_webhook",
+            state="warn",
+            summary="no delivery yet",
+            detail=f"Register {webhook_url} as the tracker's webhook, with the secret saved in "
+            f"its connection. Until then Factorial checks {name} on every pass.",
+        )
+    return ReadinessItem(key="tracker_webhook", state="ok", summary="verified")
 
 
 def core_items(
@@ -491,6 +574,7 @@ async def secret_gap(
         stored = (
             True
             if not requires_stored_credential(runtime.type)
+            or model_key_of(runtime.details) == "managed"
             else name in await store.list_names_for_runtime(session, runtime.id)
         )
         gap.runtime_provided.append(
@@ -587,6 +671,7 @@ async def runtime_items(
     settings: Mapping[str, object],
     *,
     managed: ManagedSandbox,
+    managed_starts: int,
 ) -> list[ReadinessItem]:
     """Whether the Runtime each lane names can still run its agents — one row per lane that names
     one, attributed to that lane. No row at all for a lane that names none: the deployment
@@ -611,7 +696,9 @@ async def runtime_items(
         if slug is None:
             continue
         items.append(
-            await _runtime_item(session, key, slug, runtimes.get(slug), settings, managed)
+            await _runtime_item(
+                session, key, slug, runtimes.get(slug), settings, managed, managed_starts
+            )
         )
     return items
 
@@ -623,6 +710,7 @@ async def _runtime_item(
     row: Runtime | None,
     settings: Mapping[str, object],
     managed: ManagedSandbox,
+    managed_starts: int,
 ) -> ReadinessItem:
     """One lane's Runtime verdict. `process` names the lane on every row — see `runtime_items`."""
     if row is None:
@@ -630,11 +718,12 @@ async def _runtime_item(
             key="runtime",
             process=process_key,
             runtime_slug=slug,
+            missing_runtime=slug,
             state="blocked",
             summary=f"{slug} · no longer exists",
             detail=f"Process {process_key!r} names runtime {slug!r}, which no longer exists. "
-            "Create it again on the Runtime page with the same slug, or sync a version of that "
-            "process that names another. Tickets in other processes are unaffected.",
+            "Pick another runtime, or create it again on the Runtimes page with the same slug. "
+            "Tickets in other processes are unaffected.",
         )
     if row.type in NOT_IMPLEMENTED_TYPES:
         return ReadinessItem(
@@ -683,20 +772,20 @@ async def _runtime_item(
                 state="blocked",
                 summary=f"{slug} · "
                 + (
-                    "Factorial-managed key not available"
+                    "Factorial Managed Key not available"
                     if team.api_key is None
-                    else "not covered by the Factorial-managed key"
+                    else "not covered by the Factorial Managed Key"
                 ),
                 detail=f"{gap} Until then, process {process_key!r} cannot run.",
             )
-        if managed.limit_for(row.organization_slug) == 0:
+        if managed_starts == 0:
             return ReadinessItem(
                 key="runtime",
                 process=process_key,
                 runtime_slug=slug,
                 state="blocked",
-                summary=f"{slug} · Factorial-managed key not available",
-                detail="The Factorial-managed key is not available to this organization. Store "
+                summary=f"{slug} · Factorial Managed Key not available",
+                detail="The Factorial Managed Key is not available to this organization. Store "
                 f"the runtime's own sandbox key. Until then, process {process_key!r} cannot run.",
             )
     elif isolation == "e2b" and (missing := _e2b_workspace_gap(row, held)):
@@ -719,6 +808,16 @@ async def _runtime_item(
             summary=f"{slug} · host role",
             detail=f"Runtime {slug!r} mints its Bedrock bearer from the host's AWS role, so "
             f"process {process_key!r} does not need a stored vendor key.",
+        )
+    if model_key_of(row.details) == "managed":
+        return ReadinessItem(
+            key="runtime",
+            process=process_key,
+            runtime_slug=slug,
+            state="ok",
+            summary=f"{slug} · Factorial Claude key",
+            detail=f"Runtime {slug!r} uses the Factorial Claude key, so process {process_key!r} "
+            "does not need a stored Anthropic key.",
         )
     name = credential_name_for(row.type)
     if name not in held:
@@ -903,10 +1002,18 @@ async def _app_access_item(reader: AccessReader) -> ReadinessItem:
         {
             repo: isinstance(got, InstallationAccess) and got.repo_reachable
             for repo, got in found.items()
-            if isinstance(got, InstallationAccess | AppNotInstalled)
+            if isinstance(got, InstallationAccess | AppNotInstalled | RepositoryNotProven)
         }
     )
     for repo, got in found.items():
+        if isinstance(got, RepositoryNotProven | NotTheAppOwners):
+            return ReadinessItem(
+                key="app_access",
+                state="blocked",
+                summary=f"{repo} is not in reach",
+                detail=as_sentence(str(got)),
+                checks=checks,
+            )
         if isinstance(got, AppNotInstalled):
             return ReadinessItem(
                 key="app_access",
@@ -979,7 +1086,7 @@ async def _token_access_item(reader: AccessReader) -> ReadinessItem:
                 key="app_access",
                 state="blocked",
                 summary="GitHub rejected this project's access token",
-                detail="Save a new token on Ticket source.",
+                detail="Save a new token on Git source.",
             )
     checks = _repo_checks(
         {repo: code < 300 for repo, code in statuses.items() if code < 300 or code == 404}
@@ -1020,7 +1127,8 @@ def behind_access(
     verdict: a config branch "missing", a protection read GitHub "did not answer". None of those
     is what is wrong, so each row says it was not checked and why, and the cause is said once,
     on `app_access`. The detail is dropped so the warnings list carries that cause once. Only
-    the intake repo out of reach leaves them alone: they read the project's repo.
+    the intake repo out of reach leaves them alone: they read the project's repo, and the labels
+    row, which reads the intake repo, then says its own failure.
     """
     if access.state != "blocked" or any(
         check.key == project.github_repo and check.passed for check in access.checks
@@ -1114,7 +1222,7 @@ def _label_palette(config: ProcessConfig) -> dict[str, tuple[str, str]]:
     if LABEL_WAITING in palette:
         palette[LABEL_WAITING] = (
             _PARKED,
-            "Agent waiting for an answer. Remove this label or press Resume to continue.",
+            "Agent waiting for an answer. Remove this label or press Open session to continue.",
         )
     return palette
 
@@ -1136,17 +1244,22 @@ def _protection_remedy(
 
 async def label_item(
     read_labels: LabelReader | None,
-    project: Project,
+    ref: str,
     configs: Mapping[str, ProcessConfig],
     *,
-    host: HostDisplay = GITHUB_DISPLAY,
+    host: HostDisplay,
+    rule: LabelRule,
+    said: Callable[[Exception], str] = _brief,
 ) -> ReadinessItem:
-    """Whether the repo defines every label the process reads or writes (bootstrap step 6).
+    """Whether the tracker can hold, and `ref` defines, every label the process reads or writes
+    (bootstrap step 6).
 
     Never `blocked`: whether GitHub's set-labels call auto-creates a missing label is unverified,
-    so a missing label is not provably fatal. Checked against `project.github_repo`, the repo the
-    projector writes to. Same degrade contract as `secret_gap` — any failure resolves to
-    `unknown` with a "not checked" detail, never an exception and never a false cross.
+    so a missing label is not provably fatal. Checked at `ref`, the tracker's reference, where
+    the projector writes them. A label `rule` refuses is said before anything is read: nobody
+    can create it, and a write of it fails. Same degrade contract as `secret_gap` — any failure
+    resolves to `unknown` with a "not checked" detail, never an exception and never a false
+    cross; `said` words the failure.
     """
     if not configs:
         return ReadinessItem(
@@ -1154,6 +1267,23 @@ async def label_item(
         )
     try:
         expected = set(all_label_palettes(configs))
+        refused = {
+            name: why for name in sorted(expected) if (why := rule.refuses(name)) is not None
+        }
+        if refused:
+            return ReadinessItem(
+                key="labels",
+                state="warn",
+                summary=f"{len(refused)} the tracker cannot hold",
+                detail="Label(s) "
+                + ", ".join(f"{name} ({why})" for name, why in refused.items())
+                + f" cannot exist in {ref}, so Factorial cannot put them on a ticket. Rename "
+                "the step, process or label each one comes from.",
+            )
+        if rule.defined_on_use:
+            return ReadinessItem(
+                key="labels", state="ok", summary="defined when a ticket first carries them"
+            )
         if read_labels is None:
             hand = host.labels_hand
             return ReadinessItem(
@@ -1162,17 +1292,22 @@ async def label_item(
                 summary="not checked",
                 detail=f"Ticket labels not checked. {host.unconfigured} {hand}",
             )
-        missing = sorted(expected - await read_labels(project.github_repo))
+        missing = sorted(expected - await read_labels(ref))
         if missing:
             return ReadinessItem(
                 key="labels",
                 state="warn",
                 summary=f"{len(missing)} missing",
-                detail=f"Label(s) {', '.join(missing)} do not exist in {project.github_repo}. "
+                detail=f"Label(s) {', '.join(missing)} do not exist in {ref}. "
                 "Factorial adds most of them to issues itself, and a person puts a "
-                f"{process_label('<name>')} label on an issue to choose its process. GitHub "
-                "offers only labels that already exist, so a missing one cannot be chosen. Create "
-                "the missing labels below, or by hand.",
+                f"{process_label('<name>')} label on an issue to choose its process. "
+                + (
+                    "GitHub offers only labels that already exist, so a missing one cannot be "
+                    "chosen. "
+                    if host.github_app
+                    else ""
+                )
+                + "Create the missing labels below, or by hand.",
             )
         return ReadinessItem(key="labels", state="ok", summary="all defined in the repo")
     except Exception as exc:  # a probe degrades, never takes down the readiness read
@@ -1180,8 +1315,88 @@ async def label_item(
             key="labels",
             state="unknown",
             summary="not checked",
-            detail=f"Ticket labels not checked ({_brief(exc)}).",
+            detail=f"Ticket labels not checked ({said(exc)}).",
         )
+
+
+#: How long a tracker that is not the code host has to answer one readiness read.
+TRACKER_TIMEOUT_SECONDS: Final = 10.0
+
+
+def tracker_unanswered(entry: TrackerEntry, exc: Exception) -> str:
+    """Why `entry`'s tracker gave no answer, in words of Factorial's own. An exception from a
+    tracker's client can quote its request, credential included, so its text is never shown."""
+    if isinstance(exc, TimeoutError):
+        return f"{entry.name} did not answer within {TRACKER_TIMEOUT_SECONDS:g} seconds"
+    try:
+        failure = entry.failure(exc)
+    except Exception:  # the adapter's classifier; a readiness read never fails on it
+        failure = None
+    if failure is not None and failure.status is not None:
+        return f"{entry.name} answered {failure.status}"
+    return f"{entry.name} failed with {type(exc).__name__}"
+
+
+async def tracker_item(
+    tracker: TrackerPort | None, ref: str, *, entry: TrackerEntry | None, kind: str
+) -> ReadinessItem:
+    """The connection of a tracker that is not the code host, as its own `check` reads it at
+    `ref`. `tracker` is None when `entry` is (not installed) or when the project has no
+    connection to it. A live row, so it never gates activation (`blockers`). A check that fails
+    or outlasts `TRACKER_TIMEOUT_SECONDS` is `warn`, worded by `tracker_unanswered`."""
+    if entry is None:
+        return ReadinessItem(
+            key="tracker",
+            state="blocked",
+            summary="not installed",
+            detail=f"No tracker named {kind} is installed on this deployment.",
+        )
+    if tracker is None:
+        return ReadinessItem(
+            key="tracker",
+            state="blocked",
+            summary="not connected",
+            detail=f"This project has no {entry.name} connection.",
+        )
+    try:
+        found = await asyncio.wait_for(tracker.check(ref), TRACKER_TIMEOUT_SECONDS)
+    except Exception as exc:
+        return ReadinessItem(
+            key="tracker",
+            state="warn",
+            summary="check failed",
+            detail=f"{tracker_unanswered(entry, exc)}.",
+        )
+    return ReadinessItem(
+        key="tracker", state=found.state, summary=found.summary, detail=found.detail
+    )
+
+
+async def tracker_label_item(
+    tracker: TrackerPort | None,
+    ref: str,
+    configs: Mapping[str, ProcessConfig],
+    *,
+    host: HostDisplay,
+    entry: TrackerEntry | None,
+) -> ReadinessItem:
+    """`label_item` read through a tracker that is not the code host, under its own rule and
+    `tracker_item`'s bound and words. Without one the `tracker` row says why, so this row says
+    only that it was not checked."""
+    if tracker is None or entry is None:
+        return ReadinessItem(key="labels", state="unknown", summary="not checked")
+
+    async def read(at: str) -> frozenset[str]:
+        return await asyncio.wait_for(tracker.labels(at), TRACKER_TIMEOUT_SECONDS)
+
+    return await label_item(
+        read,
+        ref,
+        configs,
+        host=host,
+        rule=tracker.label_rule,
+        said=lambda exc: tracker_unanswered(entry, exc),
+    )
 
 
 #: Another install's seed is known only to that install's database.
@@ -1218,7 +1433,7 @@ async def config_branch_items(
     source: RepoConfigSource | None,
     project: Project,
     *,
-    host: HostDisplay = GITHUB_DISPLAY,
+    host: HostDisplay,
 ) -> tuple[ReadinessItem, ReadinessItem]:
     """The `factorial` branch config is read from, as two rows off one read. `config_branch`:
     whether it exists on a commit the sync guard accepts, which the Process config page owns
@@ -1233,7 +1448,9 @@ async def config_branch_items(
             key="config_branch",
             state="unknown",
             summary="not checked",
-            detail=f"{GITHUB_NOT_CONNECTED} See {APP_DOCS}.",
+            detail=(
+                f"{GITHUB_NOT_CONNECTED} See {APP_DOCS}." if host.github_app else host.unconfigured
+            ),
         )
         return unread, unread.model_copy(update={"key": "config_branch_rules"})
     try:
@@ -1376,7 +1593,7 @@ def _config_rule_checks(
                 else ""
             ),
             passed=not blocking,
-            link=f"https://github.com/{repo}/settings/rules" if blocking else None,
+            link=f"{host.origin}/{repo}/settings/rules" if blocking else None,
         ),
     ]
 
@@ -1387,7 +1604,7 @@ def _config_rule_checks(
 _PROTECTION_ORDER: Final = ("required", "advisory", "ignored")
 
 
-def _protection_unread(exc: Exception, repo: str) -> str:
+def _protection_unread(exc: Exception, repo: str, host: HostDisplay) -> str:
     """Why branch protection could not be read, in words an operator can act on. The usual cause
     is a 403: the App holds no `administration: read` by default. GitHub's own text says nothing
     actionable, so it goes to the log and never onto a row."""
@@ -1397,7 +1614,7 @@ def _protection_unread(exc: Exception, repo: str) -> str:
             "which is not granted by default."
         )
     logger.warning("%s: branch protection read failed", repo, exc_info=True)
-    return "GitHub did not answer the branch protection read."
+    return f"{host.name} did not answer the branch protection read."
 
 
 def _strictest_protection(configs: Mapping[str, ProcessConfig]) -> str:
@@ -1405,11 +1622,18 @@ def _strictest_protection(configs: Mapping[str, ProcessConfig]) -> str:
     return next((level for level in _PROTECTION_ORDER if level in levels), "advisory")
 
 
-def probe_keys(configs: Mapping[str, ProcessConfig]) -> list[ReadinessKey]:
+def probe_keys(
+    configs: Mapping[str, ProcessConfig], *, tracker_elsewhere: bool = False
+) -> list[ReadinessKey]:
     """The repo-side rows `GET /readiness` will answer with, in its order. Which rows exist is
-    decided by the config alone, so the first paint can hold a place for every one of them and
-    the page never grows a row when the probes land."""
-    keys: list[ReadinessKey] = ["app_access", "config_branch", "config_branch_rules", "labels"]
+    decided by the config and the tracker's kind alone, so the first paint can hold a place for
+    every one of them and the page never grows a row when the probes land. A tracker that is
+    not the code host answers its own two rows after `app_access`."""
+    keys: list[ReadinessKey] = (
+        ["app_access", "tracker", "labels", "config_branch", "config_branch_rules"]
+        if tracker_elsewhere
+        else ["app_access", "config_branch", "config_branch_rules", "labels"]
+    )
     if _strictest_protection(configs) != "ignored":
         keys.append("branch_protection")
     if any(_uses_ci_green(config) for config in configs.values()):
@@ -1424,7 +1648,7 @@ async def protection_item(
     project: Project,
     configs: Mapping[str, ProcessConfig],
     *,
-    host: HostDisplay = GITHUB_DISPLAY,
+    host: HostDisplay,
 ) -> ReadinessItem | None:
     """Whether the default branch is protected — the control that actually stops a bad merge.
 
@@ -1472,7 +1696,7 @@ async def protection_item(
             state="warn" if required else "unknown",
             summary="required, but not verifiable" if required else "not checked",
             detail="Branch protection not checked. "
-            + _protection_unread(exc, project.github_repo)
+            + _protection_unread(exc, project.github_repo, host)
             + (
                 " This process sets policy.branchProtection: required, so nothing verifies the "
                 "protection it requires."
@@ -1598,7 +1822,7 @@ async def ci_workflows_item(
     project: Project,
     configs: Mapping[str, ProcessConfig],
     *,
-    host: HostDisplay = GITHUB_DISPLAY,
+    host: HostDisplay,
 ) -> ReadinessItem | None:
     """Whether the repo defines any GitHub Actions workflows — shown only when the process
     gates on `ci_green`, whose verdict can never hold without check runs.
@@ -1676,7 +1900,7 @@ async def gate_approvers_item(
     project: Project,
     configs: Mapping[str, ProcessConfig],
     *,
-    host: HostDisplay = GITHUB_DISPLAY,
+    host: HostDisplay,
 ) -> ReadinessItem | None:
     """Whether a gate a repository role may decide merges into a branch that also requires a
     code-owner review (design.md §7.12).
@@ -1702,7 +1926,8 @@ async def gate_approvers_item(
             key="gate_approvers",
             state="unknown",
             summary="not checked",
-            detail="Gate approvers not checked. " + _protection_unread(exc, project.github_repo),
+            detail="Gate approvers not checked. "
+            + _protection_unread(exc, project.github_repo, host),
         )
     gates = _permission_merge_gates(configs, rule.branch)
     if not (rule.protected and rule.requires_codeowners and gates):
@@ -1718,6 +1943,38 @@ async def gate_approvers_item(
         + " then refuses the merge, and the gate waits and comments until a code "
         "owner approves. "
         + host.gate_approvers_fix,
+    )
+
+
+def tracker_users_item(
+    people: People, configs: Mapping[str, ProcessConfig]
+) -> ReadinessItem | None:
+    """Whether each login the processes name in `roles`, `assign` and `approvers` has a user on
+    the project's tracker. None for a tracker that is the code host, whose users are its own.
+
+    Literal logins only: `{ticket_owner}` and a role reference resolve per ticket. A login with
+    no tracker user is never assigned and approves nothing, so this is `warn`, never `blocked`.
+    """
+    if people.identity:
+        return None
+    missing: dict[str, str] = {}
+    for config in configs.values():
+        for _, name in principal_sites(config):
+            if not placeholders(name) and people.tracker_user(name) is None:
+                missing.setdefault(name.casefold(), name)
+    if not missing:
+        return ReadinessItem(
+            key="tracker_users", state="ok", summary="every login has a tracker user"
+        )
+    names = sorted(missing.values(), key=str.casefold)
+    return ReadinessItem(
+        key="tracker_users",
+        state="warn",
+        summary=f"{len(names)} login{'' if len(names) == 1 else 's'} with no tracker user",
+        detail=f"The processes name {', '.join(names)}, with no tracker user in this project. "
+        "Factorial never assigns a ticket to a login with no tracker user, and that login "
+        "approves no gate. Add a tracker user for each one.",
+        missing_logins=names,
     )
 
 

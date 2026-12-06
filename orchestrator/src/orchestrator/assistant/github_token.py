@@ -25,7 +25,6 @@ import logging
 from collections.abc import Awaitable, Callable, Generator, Hashable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from typing import Any, Final, Literal
 
 import httpx
@@ -34,14 +33,14 @@ from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.deps import ApiGitHub, RepoReader
+from orchestrator.adapters.registry import is_code_host
+from orchestrator.api.deps import ApiGitHub
 from orchestrator.api.services.errors import Unavailable
-from orchestrator.db.models import Project, TicketSource, TicketSourceKind
+from orchestrator.db.models import Project, TicketSource
 from orchestrator.factorial import RepoConfigSource
 from orchestrator.github.client import GitHubClient
-from orchestrator.github.connection import project_bot_login
+from orchestrator.github.connection import github_bag, project_bot_login
 from orchestrator.github.contents import RepoContents
-from orchestrator.github.observer import GitHubStateSource
 from orchestrator.gitlab.client import GitLabClient
 from orchestrator.mcp_server.context import McpDeps, Sessions
 from orchestrator.settings import APP_PREFIX, GitLabSettings, Settings
@@ -107,7 +106,8 @@ def factory_repos_from_rows(
     repos: set[str] = set()
     for github_repo, kind, external_ref in rows:
         repos.add(github_repo)
-        if kind in (TicketSourceKind.GITHUB, TicketSourceKind.GITLAB) and external_ref:
+        # Only a code-host ticket source's reference is a repository.
+        if kind is not None and is_code_host(kind) and external_ref:
             repos.add(external_ref)
     return frozenset(repos)
 
@@ -148,6 +148,13 @@ class ReadTokenCache:
             if entry.forge == "github" and entry.expires_at > now and wanted in entry.repos:
                 return entry
         return None
+
+    @property
+    def app_bot_login(self) -> str:
+        """The deployment App's, the one login any GitHub entry names."""
+        return next(
+            (e.bot_login for e in self._entries if e.forge == "github" and e.bot_login), ""
+        )
 
     def gitlab_entry(self, project_id: int) -> ReadEntry | None:
         now = self._clock()
@@ -342,7 +349,8 @@ def tool_deps(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> McpDeps:
     """The ports the assistant's tools run on: GitHub and GitLab reads on the cached entries,
-    and no writer, so nothing in this process can write to either. `transport` is the GitLab
+    with `writes` off and no config writer, so a write tool refuses in this process before it
+    calls either host. The read-only credentials are the backstop. `transport` is the GitLab
     clients', for a test."""
 
     def api_token() -> str:
@@ -356,13 +364,15 @@ def tool_deps(
     async def github(project: Project) -> ApiGitHub | None:
         if not cache.held:
             return None
-        return ApiGitHub(client=client, contents=contents, bot_login=project_bot_login(project))
+        login = (
+            cache.app_bot_login
+            if github_bag(project).get("mode") == "factorial"
+            else project_bot_login(project)
+        )
+        return ApiGitHub(client=client, contents=contents, bot_login=login)
 
     async def config_source(_: Project) -> RepoConfigSource | None:
         return RepoConfigSource(contents) if cache.held else None
-
-    async def repo_reader(_: Project) -> RepoReader | None:
-        return partial(GitHubStateSource, client) if cache.held else None
 
     async def gitlab(project: Project) -> GitLabClient | None:
         entry = cache.gitlab_entry(project.id)
@@ -382,11 +392,10 @@ def tool_deps(
     return McpDeps(
         settings=settings,
         sessions=sessions,
-        issue_writer=nothing,
+        writes=False,
         commit_writer=nothing,
         github=github,
         config_source=config_source,
-        repo_reader=repo_reader,
         github_missing=NO_TOKEN,
         gitlab=gitlab,
         gitlab_missing=NO_GITLAB,

@@ -100,6 +100,35 @@ async def test_ticket_comments_is_empty_for_an_unassigned_ticket(
     assert _inputs(world)["ticket_comments"] == ""
 
 
+async def test_each_digest_knows_the_owner_by_the_name_its_host_gives(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """On a tracker that is not the code host the owner has two names: the tracker user on the
+    ticket, and the code-host login it maps to on a pull request. Each digest trusts only its
+    own host's name, so the other spelling is a third party there."""
+    world = await _build_world(
+        maker,
+        config=_process_with_comment_inputs("proc"),
+        owner_at_admission="acc-op",
+        assignees=("acc-op",),
+        bot_login=BOT_LOGIN,
+    )
+    await world.track_elsewhere({"operator": "acc-op"})
+    world.github.add_issue_comment("acc-op", "from the owner on the ticket")
+    world.github.add_issue_comment("operator", "the login, on the ticket")
+    world.github.deliver_spec(world.issue_number)
+    world.github.add_pr_comment(101, "operator", "from the owner on the pull request")
+    world.github.add_pr_comment(101, "acc-op", "the tracker user, on the pull request")
+
+    await run_tick(world)
+
+    inputs = _inputs(world)
+    assert "from the owner on the ticket" in inputs["ticket_comments"]
+    assert "the login, on the ticket" not in inputs["ticket_comments"]
+    assert "from the owner on the pull request" in inputs["pr_review_comments"]
+    assert "the tracker user, on the pull request" not in inputs["pr_review_comments"]
+
+
 async def test_pr_review_comments_resolves_the_steps_own_relevant_pr(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from orchestrator.github.files_pr import ConfigBranchExists
-from orchestrator.gitlab.files_commit import commit_config_files, seed_config_branch
+from orchestrator.gitlab.files_commit import (
+    _EMPTY_README,
+    commit_config_files,
+    seed_config_branch,
+)
 
 
 class _Client:
@@ -128,7 +132,7 @@ class _SeedClient:
         return {"id": "b" * 40}
 
 
-async def test_seed_reuses_the_default_head_when_config_is_already_there() -> None:
+async def test_seed_writes_a_readme_on_the_new_branch_though_main_has_config() -> None:
     client = _SeedClient()
     recorded: list[str] = []
 
@@ -139,22 +143,29 @@ async def test_seed_reuses_the_default_head_when_config_is_already_there() -> No
         client,  # type: ignore[arg-type]
         "group/app",
         "factorial",
-        (".factorial", ".adlc"),
+        ".factorial",
         record,
     )
 
-    assert sha == "a" * 40
-    assert recorded == ["a" * 40]
-    created = (
-        "POST",
-        "/projects/group%2Fapp/repository/branches",
-        {"branch": "factorial", "ref": "a" * 40},
+    assert sha == "b" * 40
+    assert recorded == ["b" * 40]
+    create = next(call for call in client.calls if call[0] == "POST")
+    assert isinstance(create[2], dict)
+    assert create[2]["start_branch"] == "main"
+    assert create[2]["branch"] == "factorial"
+    assert create[2]["actions"] == [
+        {"action": "create", "file_path": ".factorial/README.md", "content": _EMPTY_README}
+    ]
+
+
+async def test_seed_drops_the_inherited_config_so_the_branch_holds_only_the_readme() -> None:
+    client = _SeedClient(
+        trees=[
+            {"path": ".factorial/README.md", "type": "blob"},
+            {"path": ".factorial/processes", "type": "tree"},
+            {"path": ".factorial/processes/process-p.yaml", "type": "blob"},
+        ]
     )
-    assert created in [(method, path, payload) for method, path, payload in client.calls]
-
-
-async def test_seed_empty_writes_a_readme_on_the_new_branch() -> None:
-    client = _SeedClient(trees=[])
     recorded: list[str] = []
 
     async def record(sha: str) -> None:
@@ -164,17 +175,24 @@ async def test_seed_empty_writes_a_readme_on_the_new_branch() -> None:
         client,  # type: ignore[arg-type]
         "group/app",
         "factorial",
-        (".factorial", ".adlc"),
+        ".factorial",
         record,
-        empty=True,
     )
 
-    assert sha == "c" * 40
-    assert recorded == ["c" * 40]
-    create = next(call for call in client.calls if call[0] == "POST" and "README.md" in call[1])
-    assert isinstance(create[2], dict)
-    assert create[2]["start_branch"] == "main"
-    assert create[2]["branch"] == "factorial"
+    posts = [call for call in client.calls if call[0] == "POST"]
+    assert len(posts) == 1
+    assert posts[0][1] == "/projects/group%2Fapp/repository/commits"
+    body = posts[0][2]
+    assert isinstance(body, dict)
+    assert body["branch"] == "factorial"
+    assert body["start_branch"] == "main"
+    actions = {(a["action"], a["file_path"]) for a in body["actions"]}
+    assert actions == {
+        ("update", ".factorial/README.md"),
+        ("delete", ".factorial/processes/process-p.yaml"),
+    }
+    assert sha == "b" * 40
+    assert recorded == ["b" * 40]
 
 
 async def test_seed_refuses_an_existing_branch() -> None:
@@ -184,7 +202,7 @@ async def test_seed_refuses_an_existing_branch() -> None:
             client,  # type: ignore[arg-type]
             "group/app",
             "factorial",
-            (".factorial",),
+            ".factorial",
             _noop,
         )
     except ConfigBranchExists:

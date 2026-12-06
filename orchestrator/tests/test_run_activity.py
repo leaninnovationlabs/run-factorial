@@ -155,6 +155,36 @@ async def test_a_path_outside_the_workspace_stays_absolute() -> None:
     assert activity.turns[0].tools[0].target == "/Users/x/other-repo/app.ts"
 
 
+async def test_a_long_command_target_is_kept_whole() -> None:
+    command = "git log --oneline " + "x" * 400
+    activity = await parse_activity(_stream(_assistant(_tool("Bash", {"command": command}))))
+
+    assert activity.turns[0].tools[0].target == command
+
+
+async def test_a_long_non_command_input_is_still_clipped() -> None:
+    body = "x" * 400
+    activity = await parse_activity(_stream(_assistant(_tool("Grep", {"pattern": body}))))
+
+    target = activity.turns[0].tools[0].target
+    assert target is not None and len(target) == 160
+
+
+async def test_a_skill_call_shows_its_skill_name() -> None:
+    activity = await parse_activity(
+        _stream(_assistant(_tool("Skill", {"skill": "superpowers:brainstorming"})))
+    )
+
+    assert activity.turns[0].tools[0].target == "superpowers:brainstorming"
+
+
+async def test_a_long_codex_error_milestone_is_clipped() -> None:
+    line = json.dumps({"type": "error", "message": "boom " * 200})
+    activity = await parse_activity(_stream(line))
+
+    assert len(activity.milestones[0]) == len("error: ") + 160
+
+
 async def test_model_prose_is_truncated_rather_than_forwarded_whole() -> None:
     """`text` and `thinking` cannot be field-restricted the way a tool input can, so the only
     control left is length. This pins that the control exists."""

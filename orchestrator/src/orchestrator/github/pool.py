@@ -28,11 +28,11 @@ class GitHubPool:
     async def for_project(self, session: AsyncSession, project: Project) -> GitHubClient | None:
         connection = await connection_for_project(session, project)
         if connection is None:
-            self._forget(project.id)
+            await self._forget(project.id)
             return None
         fingerprint = connection.fingerprint
         if self._fingerprints.get(project.id) != fingerprint:
-            self._forget(project.id)
+            await self._forget(project.id)
             self._fingerprints[project.id] = fingerprint
         client = self._clients.get(fingerprint)
         if client is None:
@@ -47,12 +47,14 @@ class GitHubPool:
             found = self._contents[client] = RepoContents(client)
         return found
 
-    def _forget(self, project_id: int) -> None:
+    async def _forget(self, project_id: int) -> None:
         old = self._fingerprints.pop(project_id, None)
         if old is not None and old not in self._fingerprints.values():
             client = self._clients.pop(old, None)
             if client is not None:
                 self._contents.pop(client, None)
+                # Its run tokens leave with it, and nothing else could revoke them.
+                await client.release_run_tokens_except(None, frozenset())
 
 
 @lru_cache(maxsize=1)

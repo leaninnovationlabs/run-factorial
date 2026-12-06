@@ -7,7 +7,8 @@
  * with `Last-Event-ID` so nothing is missed and nothing is drawn twice. Only a stream that sent
  * something (an item, a turn, a heartbeat) counts as having held: one that opens and closes at
  * once backs off like a failure. A conversation the API will not show this reader (404, 401,
- * 403) is not asked for again: the stream says it is `gone`.
+ * 403) is not asked for again: the stream says it is `gone`. `refresh` reads the items again, for
+ * a row whose rewrite the stream has not brought.
  *
  * An item is one row however often it is rewritten: the copy with the highest `rev` wins. The
  * items keep the order they were made in (their `id`), not their `rev`, which moves on every
@@ -15,7 +16,7 @@
  * conversation.
  */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "../../api/client";
 import type { ChatItem, ChatTurn } from "../../api/types";
 import { parseSse } from "./sse";
@@ -30,14 +31,17 @@ export type Stream = {
   gone: boolean;
   /** The conversation has been read: until then, no items does not mean nothing was said. */
   loaded: boolean;
+  refresh: () => void;
 };
 
+type Held = Omit<Stream, "refresh">;
+
 /** A conversation that has been read and holds nothing: the one a new chat would be. */
-export function isBlank(stream: Stream): boolean {
+export function isBlank(stream: Held): boolean {
   return stream.loaded && stream.items.length === 0 && !isLive(stream.turn);
 }
 
-const NOTHING: Stream = { items: [], turn: null, connected: false, gone: false, loaded: false };
+const NOTHING: Held = { items: [], turn: null, connected: false, gone: false, loaded: false };
 
 const REFUSED = new Set([401, 403, 404]);
 
@@ -73,10 +77,11 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export function useConversationStream(conversationId: number | null): Stream {
-  const [state, setState] = useState<{ id: number | null; stream: Stream }>({
+  const [state, setState] = useState<{ id: number | null; stream: Held }>({
     id: conversationId,
     stream: NOTHING,
   });
+  const reread = useRef(() => {});
 
   useEffect(() => {
     setState({ id: conversationId, stream: NOTHING });
@@ -85,7 +90,7 @@ export function useConversationStream(conversationId: number | null): Stream {
     const { signal } = stop;
     let highest = 0;
 
-    const update = (change: (stream: Stream) => Stream) =>
+    const update = (change: (stream: Held) => Held) =>
       setState((current) =>
         current.id === conversationId
           ? { id: current.id, stream: change(current.stream) }
@@ -146,9 +151,21 @@ export function useConversationStream(conversationId: number | null): Stream {
       }
     }
 
+    reread.current = () =>
+      void api.getAssistantItems(conversationId).then(
+        (seed) => {
+          if (!signal.aborted) take(seed.items);
+        },
+        () => {},
+      );
     follow(conversationId);
-    return () => stop.abort();
+    return () => {
+      stop.abort();
+      reread.current = () => {};
+    };
   }, [conversationId]);
 
-  return state.id === conversationId ? state.stream : NOTHING;
+  const refresh = useCallback(() => reread.current(), []);
+  const held = state.id === conversationId ? state.stream : NOTHING;
+  return useMemo(() => ({ ...held, refresh }), [held, refresh]);
 }

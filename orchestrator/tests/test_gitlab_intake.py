@@ -11,12 +11,17 @@ from orchestrator.api.services.errors import Conflict
 from orchestrator.db.models import TicketSourceKind
 
 
-class _Writer:
-    async def labels(self, repo: str) -> frozenset[str]:
+class _Tracker:
+    async def labels(self, ref: str) -> frozenset[str]:
         return frozenset()
 
-    async def assignable(self, repo: str, login: str) -> bool:
+    async def assignable(self, ref: str, user: str) -> bool:
         return True
+
+
+def _bindings(ref: str) -> SimpleNamespace:
+    """What `_preflight` reads of a project's bindings: its tracker, and where its tickets are."""
+    return SimpleNamespace(tracker=_Tracker(), tracker_ref=ref)
 
 
 async def test_preflight_accepts_a_gitlab_ticket_source(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -35,7 +40,7 @@ async def test_preflight_accepts_a_gitlab_ticket_source(monkeypatch: pytest.Monk
     with pytest.raises(RuntimeError, match="past-source-check"):
         await intake._preflight(
             None,  # type: ignore[arg-type]
-            _Writer(),  # type: ignore[arg-type]
+            _bindings("group/app"),  # type: ignore[arg-type]
             project,  # type: ignore[arg-type]
             title="Fix it",
             body="please",
@@ -54,10 +59,10 @@ async def test_preflight_still_refuses_a_project_with_no_ticket_source(
 
     monkeypatch.setattr(intake, "ticket_source", fake_source)
 
-    with pytest.raises(Conflict, match="no GitHub ticket source"):
+    with pytest.raises(Conflict, match="has no ticket source"):
         await intake._preflight(
             None,  # type: ignore[arg-type]
-            _Writer(),  # type: ignore[arg-type]
+            _bindings("acme/app"),  # type: ignore[arg-type]
             project,  # type: ignore[arg-type]
             title="Fix it",
             body="please",

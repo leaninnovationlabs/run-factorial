@@ -72,6 +72,7 @@ export type Entry = {
 
 /** The ticket row, overridable so a test can put the same page in another state. */
 export type TicketOver = Partial<{
+  external_key: string;
   current_step: string;
   status: string;
   step_runs: unknown[];
@@ -226,7 +227,7 @@ export function seeded(
     qc.setQueryData(keys.ticketIssue(TICKET_ID), {
       ticket_id: TICKET_ID,
       repo: "northwind/harbor-invoices",
-      number: 204,
+      key: "204",
       title: "Remit-to address is dropped on re-issued invoices",
       body: "",
       state: issueState,

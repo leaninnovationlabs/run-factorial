@@ -27,6 +27,7 @@ from orchestrator.assistant.config import AssistantSettings
 from orchestrator.assistant.vocabulary import (
     BACKENDS,
     HOST_ROLE_MODE,
+    MANAGED_MODE,
     SLOT_PREFIX,
     assistant_offer,
     credential_slot,
@@ -35,11 +36,14 @@ from orchestrator.assistant.vocabulary import (
 from orchestrator.db.base import JsonDict
 from orchestrator.db.models import AppSetting, OrganizationSetting
 from orchestrator.factorial.bedrock_token import BedrockMintError, mint_bearer
+from orchestrator.plans import Plans
 from orchestrator.secrets import store
+from orchestrator.settings import ManagedModel
 
 __all__ = [
     "ASSISTANT_OFF",
     "HOST_BEDROCK_REFUSED",
+    "MANAGED_KEY_GONE",
     "NO_CREDENTIAL",
     "SETTING_KEY",
     "STATUS_KEY",
@@ -54,6 +58,8 @@ __all__ = [
     "host_bedrock_refused",
     "load_assistant_settings",
     "load_assistant_status",
+    "managed_access_refused",
+    "managed_credit_refused",
     "model_refused",
     "offer_refused",
     "save_assistant_settings",
@@ -139,12 +145,17 @@ class CredentialState:
 
 
 async def load_assistant_settings(
-    session: AsyncSession, organization_id: int, *, offers: frozenset[str] | None = None
+    session: AsyncSession,
+    organization_id: int,
+    *,
+    managed_key: bool,
+    offers: frozenset[str] | None = None,
 ) -> AssistantSettings:
-    """The organization's saved document. With `offers`, an organization that saved nothing
-    starts on an offered sign-in, so the page never marks one it did not choose as gone. Every
-    settings route passes it so they agree on that sign-in; a turn's path need not, because an
-    organization that saved nothing is not enabled."""
+    """The organization's saved document. An organization that saved nothing and stored no
+    credential starts enabled on the managed key when the deployment lends one (`managed_key`),
+    so every caller that reads a turn's sign-in must pass it. Otherwise, with `offers`, an
+    organization that saved nothing starts on an offered sign-in, so the page never marks one it
+    did not choose as gone."""
     value = (
         await session.execute(
             select(OrganizationSetting.value).where(
@@ -155,6 +166,13 @@ async def load_assistant_settings(
     ).scalar_one_or_none()
     if value is not None:
         return AssistantSettings.model_validate(value)
+    if managed_key and not await stored_credentials(session, organization_id):
+        return AssistantSettings(
+            enabled=True,
+            backend="claude_sdk",
+            auth_mode=MANAGED_MODE,
+            model=BACKENDS["claude_sdk"].default_models[MANAGED_MODE],
+        )
     default = AssistantSettings()
     if offers and assistant_offer(default.backend, default.auth_mode) not in offers:
         return _first_offered(offers)
@@ -275,6 +293,10 @@ async def credential_state(
 ASSISTANT_OFF: Final = (
     "The assistant is off. Select Enabled under Availability in Assistant settings, then save."
 )
+MANAGED_KEY_GONE: Final = (
+    "This Factorial install no longer lends its Claude key. Choose another sign-in under "
+    "Connection in Assistant settings."
+)
 NO_CREDENTIAL: Final = (
     "The assistant has no credential stored. Store one under Connection in Assistant settings."
 )
@@ -288,7 +310,12 @@ def _cannot_mint(region: str) -> str:
 
 
 async def assistant_not_ready(
-    session: AsyncSession, organization_id: int, settings: AssistantSettings, *, multi_org: bool
+    session: AsyncSession,
+    organization_id: int,
+    settings: AssistantSettings,
+    *,
+    multi_org: bool,
+    managed_key: bool = False,
 ) -> str | None:
     """Why a message or Settings test may not queue a turn, or None when it may: enabled, and a
     credential the turn can use — stored, or Bedrock minted from the factory host role at send
@@ -300,13 +327,66 @@ async def assistant_not_ready(
     if settings.auth_mode == HOST_ROLE_MODE:
         ok = await _host_can_mint(settings.bedrock_region)
         return None if ok else _cannot_mint(settings.bedrock_region)
+    if settings.auth_mode == MANAGED_MODE:
+        return None if managed_key else MANAGED_KEY_GONE
     stored = (await credential_state(session, organization_id, settings)).set
     return None if stored else NO_CREDENTIAL
 
 
 async def assistant_ready_to_send(
-    session: AsyncSession, organization_id: int, settings: AssistantSettings, *, multi_org: bool
+    session: AsyncSession,
+    organization_id: int,
+    settings: AssistantSettings,
+    *,
+    multi_org: bool,
+    managed_key: bool = False,
 ) -> bool:
+    reason = await assistant_not_ready(
+        session, organization_id, settings, multi_org=multi_org, managed_key=managed_key
+    )
+    return reason is None
+
+
+async def managed_access_refused(
+    session: AsyncSession,
+    organization_id: int,
+    settings: AssistantSettings,
+    model: ManagedModel,
+    plans: Plans,
+    *,
+    now: datetime,
+) -> str | None:
+    """Why a turn on the managed key may not queue: the organization's plan lets it start
+    nothing, as a run waits on the same test."""
+    if settings.auth_mode != MANAGED_MODE or model.anthropic_api_key is None:
+        return None
+    if not await plans.without_access(session, organization_id, now=now):
+        return None
     return (
-        await assistant_not_ready(session, organization_id, settings, multi_org=multi_org)
-    ) is None
+        "This organization has no active trial or subscription, so the assistant can't use the "
+        "Factorial Managed Key. An owner can subscribe, or choose your own key under Connection "
+        "in Assistant settings."
+    )
+
+
+async def managed_credit_refused(
+    session: AsyncSession,
+    organization_id: int,
+    settings: AssistantSettings,
+    model: ManagedModel,
+    plans: Plans,
+    *,
+    now: datetime,
+) -> str | None:
+    """Why a turn on the managed key may not queue: the month's model credit is used. The daily
+    chat budgets still apply on top."""
+    if settings.auth_mode != MANAGED_MODE or model.anthropic_api_key is None:
+        return None
+    credit = await plans.credit_exhausted(session, organization_id, model, now=now)
+    if credit is None:
+        return None
+    return (
+        f"This organization used its ${credit.limit_usd:.2f} model credit on the Factorial "
+        f"Managed Key for the month. It resets {credit.resets_at:%Y-%m-%d} 00:00 UTC. To continue "
+        "now, choose your own key under Connection in Assistant settings."
+    )

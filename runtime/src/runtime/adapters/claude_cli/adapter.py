@@ -34,6 +34,7 @@ from runtime.adapters._cli.checkout import (
     prepare_worktree,
 )
 from runtime.adapters._cli.environment import git_env, refuse_attachments, refuse_blind
+from runtime.adapters._cli.forge import forge_env
 from runtime.adapters._cli.host_session import HostSession, new_run_id
 from runtime.adapters._cli.inspect import HostInspect
 from runtime.adapters._cli.paths import (
@@ -144,7 +145,8 @@ class ClaudeCliAdapter(HostSession, HostInspect):
                 "workspace: a runtime-served preview needs a cloud sandbox runtime",
                 reason=SpawnReason.CONFIG,
             )
-        secrets = run_spec.resolved_secrets()  # the one sanctioned unwrap (contract.py)
+        # the one sanctioned unwrap (contract.py)
+        secrets = {**run_spec.resolved_secrets(), **forge_env(run_spec.forge)}
         # Read before anything is created, from the store only (auth.py).
         self._tui.credential(secrets, self._auth_mode)
         # Rendered before anything is created: a missing `{secrets.KEY}` is a config problem, and
@@ -201,6 +203,7 @@ class ClaudeCliAdapter(HostSession, HostInspect):
         checkout is something the agent can commit into the target repo by accident."""
         (run_dir / SYSTEM_PROMPT_FILE).write_text(spec.prompts.system, "utf-8")
         for skill in spec.skills:
-            folder = config_dir / "skills" / skill.name
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / "SKILL.md").write_text(skill.content, "utf-8")
+            for rel, data in skill.files().items():
+                path = config_dir / "skills" / skill.name / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)

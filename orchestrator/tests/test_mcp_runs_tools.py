@@ -175,3 +175,33 @@ async def test_a_forced_run_carries_who_forced_it_and_is_not_listed_as_succeeded
     by_id = {run["step_run_id"]: run for run in every["runs"]}
     assert by_id[forced.id]["forced_by"] == "op@example.com"
     assert by_id[accepted.id]["forced_by"] is None
+
+
+async def test_a_forced_gate_is_not_listed_as_approved(
+    maker: async_sessionmaker[AsyncSession], world: World
+) -> None:
+    start = datetime.now(UTC) - timedelta(hours=2)
+    async with maker() as session:
+        _, token = await seed_mcp_token(session)
+        approved = _run(world, "spec_gate", started=start, cost="0")
+        forced = _run(
+            world,
+            "code_gate",
+            started=start + timedelta(hours=1),
+            cost="0",
+            forced_by="op@example.com",
+        )
+        for gate in (approved, forced):
+            gate.kind, gate.status = StepKind.HUMAN_GATE, StepRunStatus.APPROVED
+        session.add_all([approved, forced])
+        await session.commit()
+    app = build_mcp_app(mcp_settings(), maker)
+
+    async with mcp_client(app, token) as client:
+        listed = _data(
+            await client.call_tool(
+                "factorial_runs_list", {"ticket": f"id:{world.ticket_id}", "status": "approved"}
+            )
+        )
+
+    assert [run["step_run_id"] for run in listed["runs"]] == [approved.id]

@@ -13,6 +13,7 @@ from orchestrator.db.models import StepKind, StepRun, StepRunStatus
 from orchestrator.events import EventType, append
 from orchestrator.events.outputs import (
     SelectedFile,
+    chosen_record,
     files_on_branch,
     outputs_observation,
     select_files,
@@ -93,6 +94,14 @@ def test_a_declared_file_the_step_did_not_produce_is_missing() -> None:
 
     assert (plan.status, plan.path, plan.blob) == ("missing", None, None)
     assert plan.reason == "The attempt left no specs/12-widget/plan.md on spec/12-widget."
+
+
+def test_a_file_no_push_has_written_yet_is_pending_in_a_progress_record() -> None:
+    observed = _observed(_file("specs/12-widget/spec.md")) | {"progress": True}
+
+    spec, plan = select_files([SPEC, PLAN], observed, ticket="12")
+
+    assert (spec.status, plan.status, plan.reason) == ("published", "pending", None)
 
 
 def test_a_declared_file_removed_by_the_step_is_missing_with_a_reason() -> None:
@@ -401,3 +410,14 @@ async def test_the_latest_observation_of_a_run_is_its_record(async_session: Asyn
     seen = await outputs_observation(async_session, run)
 
     assert seen is not None and seen["status"] == "observed"
+
+
+def test_the_end_record_wins_and_a_bare_failed_end_gives_way_to_progress() -> None:
+    end, progress = _observed(_file("a.md")), _observed(_file("b.md"))
+    failed = {"status": "lookup_failed", "reason": "superseded"}
+
+    assert chosen_record(end, progress) == end
+    assert chosen_record(None, progress) == progress | {"progress": True}
+    assert chosen_record(failed, progress) == progress
+    assert chosen_record(failed, None) == failed
+    assert chosen_record(None, None) is None

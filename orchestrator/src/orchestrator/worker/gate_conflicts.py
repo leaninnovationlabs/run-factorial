@@ -42,6 +42,8 @@ class ConflictRefusal(StrEnum):
     #: No open pull request: none matches, or the one that does closed without a merge.
     NO_PULL_REQUEST = "no_pull_request"
     ALREADY_MERGED = "already_merged"
+    #: A person's Force complete moved the ticket past the gate with the pull request unmerged.
+    FORCED = "forced"
     MERGEABLE = "mergeable"
     #: The request names a gate run that a newer run of the gate has replaced.
     NEWER_ATTEMPT = "newer_attempt"
@@ -237,11 +239,14 @@ async def _refuse(
     )
 
 
-async def refuse_pending_as_merged(tick: _Tick, step: GateStep, run: StepRun) -> None:
-    """Answer every request still pending on an approved run: the gate never ticks again once it
-    advances, so nothing else would."""
+async def refuse_pending(
+    tick: _Tick, step: GateStep, run: StepRun, reason: ConflictRefusal
+) -> None:
+    """Answer every request still pending on a run the gate is leaving, with `reason`: the gate
+    never ticks again once it advances, so nothing else would. `ALREADY_MERGED` for an approval
+    that merged, `FORCED` for a Force complete, which merges nothing."""
     while (request := await pending_conflict_fix(tick.session, tick.ticket.id, run.id)) is not None:
-        await _refuse(tick, step, run, request, ConflictRefusal.ALREADY_MERGED)
+        await _refuse(tick, step, run, request, reason)
 
 
 async def handle_conflict(

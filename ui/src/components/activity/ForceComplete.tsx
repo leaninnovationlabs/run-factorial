@@ -24,8 +24,18 @@ import { COMPLETION_REFUSALS } from "./words";
  * When they do not hold, the person may continue with warning, having read every failure: the
  * second request names them, and the loop forces the step only when no other failure has
  * appeared since. A rework that has not moved the pull request its gate rejected is never forced.
+ *
+ * A gate has no expected results to check, so a press forces it at once: the dialog asks first,
+ * and never merges.
  */
-export function ForceComplete({ run, ticketId, withheld, next, onOpenChange }: ForceCompleteProps) {
+export function ForceComplete({
+  run,
+  ticketId,
+  withheld,
+  next,
+  prOpen,
+  onOpenChange,
+}: ForceCompleteProps) {
   const [open, setOpen] = useState(false);
   const setOpenTo = (isOpen: boolean) => {
     setOpen(isOpen);
@@ -66,6 +76,8 @@ export function ForceComplete({ run, ticketId, withheld, next, onOpenChange }: F
           attempt={run.attempt}
           ticketId={ticketId}
           next={next ?? null}
+          gate={run.kind === "human_gate"}
+          prOpen={prOpen ?? false}
           onClose={() => setOpenTo(false)}
         />
       )}
@@ -79,6 +91,8 @@ function ForceCompleteDialog({
   attempt,
   ticketId,
   next,
+  gate,
+  prOpen,
   onClose,
 }: {
   stepRunId: number;
@@ -86,18 +100,21 @@ function ForceCompleteDialog({
   attempt: number;
   ticketId: number;
   next: NextNeeds | null;
+  gate: boolean;
+  prOpen: boolean;
   onClose: () => void;
 }) {
+  const [confirmed, setConfirmed] = useState(!gate);
   const request = useRequestCompletion(ticketId);
   const { mutate } = request;
   // Once per opening, whatever the effect does on a remount: a second request for the same run
   // only reads as `pending`, but it is a second wake of the loop for nothing.
   const asked = useRef(false);
   useEffect(() => {
-    if (asked.current) return;
+    if (asked.current || !confirmed) return;
     asked.current = true;
     mutate({ stepRunId });
-  }, [mutate, stepRunId]);
+  }, [mutate, stepRunId, confirmed]);
   const requestId = request.data?.request_id ?? null;
   const answer = useCompletionAnswer(stepRunId, requestId, request.data?.outcome === "pending");
   const result = answer.data ?? request.data;
@@ -114,7 +131,16 @@ function ForceCompleteDialog({
       initialFocusRef={close}
       onClose={onClose}
       footer={
-        overridable ? (
+        !confirmed ? (
+          <>
+            <Button ref={close} onClick={onClose}>
+              Cancel
+            </Button>
+            <Button appearance="warning" onClick={() => setConfirmed(true)}>
+              Force complete
+            </Button>
+          </>
+        ) : overridable ? (
           <>
             <Button ref={close} onClick={onClose}>
               Cancel
@@ -138,7 +164,12 @@ function ForceCompleteDialog({
       }
     >
       <ErrorMessage error={request.error ?? answer.error} />
-      {result ? (
+      {!confirmed ? (
+        <p>
+          The ticket moves on without a review.
+          {prOpen && " The pull request stays open. The next step starts without it merged."}
+        </p>
+      ) : result ? (
         <Answer result={result} attempt={attempt} next={next}>
           {overridable && (
             <Checkbox

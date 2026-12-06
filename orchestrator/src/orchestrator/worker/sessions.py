@@ -81,6 +81,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import Row, func, select
 from sqlalchemy.orm import aliased
 
+from orchestrator.adapters.labels import LABEL_INTERRUPTED, LABEL_WAITING
 from orchestrator.config import AgentStep
 from orchestrator.config.conditions import awaits_review
 from orchestrator.db.models import Event, StepRun, StepRunStatus, TicketStatus
@@ -94,15 +95,18 @@ from orchestrator.events.terminals import (
     typed_since,
     waits_for_a_person,
 )
-from orchestrator.github import LABEL_INTERRUPTED, LABEL_WAITING
 from orchestrator.predicates import Unmet
 from orchestrator.predicates.globs import sole_ref
 from orchestrator.terminal.protocol import AUDIT_MAX
 from orchestrator.worker.acceptance import ci_checks, postconditions_met
 from orchestrator.worker.failures import _fail_run
-from orchestrator.worker.inputs import release_run_credential
-from orchestrator.worker.outputs import observe_outputs, observe_waiting_outputs
+from orchestrator.worker.outputs import (
+    observe_outputs,
+    observe_running_outputs,
+    observe_waiting_outputs,
+)
 from orchestrator.worker.pricing import record_usage
+from orchestrator.worker.run_credentials import release_run_credentials
 from orchestrator.worker.templates import _glob
 from orchestrator.worker.tick_context import _Tick, _timeout
 from runtime.contract import (
@@ -289,7 +293,7 @@ async def _park_idle(
     """
     assert run.runtime_run_id is not None
     await adapter.interrupt(run.runtime_run_id, reason=ParkReason.IDLE)
-    await release_run_credential(tick, run.id)
+    await release_run_credentials(tick, run.id)
     run.status = StepRunStatus.INTERRUPTED
     run.ended_at = tick.now
     run.failure_reason = "parked idle, waiting on a human; the workspace is kept for a resume"
@@ -325,13 +329,14 @@ async def _park_idle(
     if not finishing and unmet:
         why += f"\n\nStill missing: {'; '.join(unmet.said)}."
     to = (
-        f"accept the work, read it, then press Approve {_ticket_link(tick)}. To ask for changes"
+        f"accept the work, read it, then press Approve Output {_ticket_link(tick)}. "
+        "To ask for changes"
         if approve
         else "resume it"
     )
     way_on = (
         f"The session and its workspace are kept. To {to}, answer here and remove the "
-        f"`{LABEL_WAITING}` label, or press Resume {_terminal_link(tick, run)}. The agent "
+        f"`{LABEL_WAITING}` label, or press Open session {_terminal_link(tick, run)}. The agent "
         f"reads the comments posted since it {'stopped' if approve else 'asked'}."
     )
     tick.plan.comments.append(
@@ -369,7 +374,7 @@ def _ticket_page(tick: _Tick) -> str | None:
 
 
 def _terminal_link(tick: _Tick, run: StepRun) -> str:
-    """Where Resume is: the run's terminal on the dashboard."""
+    """Where Open session is: the run's terminal on the dashboard."""
     page = _ticket_page(tick)
     if page is None:
         return "on the run's terminal in the dashboard"
@@ -539,6 +544,10 @@ async def _roll_over(
 
     assert run.runtime_run_id is not None
     prior = run.status
+    refused = await tick.deps.host_refusal_for(tick.session, run)
+    if refused is not None and not interrupted:
+        # Stopped, it could never be resumed: running host sessions are left to run.
+        return True
     if not interrupted:
         await adapter.interrupt(run.runtime_run_id, reason=ParkReason.ROLLOVER)
     await tick.emit(
@@ -564,25 +573,33 @@ async def _roll_over(
         announce=False,
     )
     if why is not None:
-        await _park_unrenewed(tick, step, run, resume_refusal_words(why))
+        await _park_unrenewed(
+            tick, step, run, resume_refusal_words(why.why), resumable=refused is None
+        )
         return False
     run.status = prior
     return True
 
 
-async def _park_unrenewed(tick: _Tick, step: AgentStep, run: StepRun, why: str) -> None:
+async def _park_unrenewed(
+    tick: _Tick, step: AgentStep, run: StepRun, why: str, *, resumable: bool = True
+) -> None:
     """A rollover that stopped the session and could not start it again, `why` in words."""
-    await release_run_credential(tick, run.id)
+    await release_run_credentials(tick, run.id)
     run.status = StepRunStatus.INTERRUPTED
     run.ended_at = tick.now
     run.failure_reason = "parked to renew its token, and could not be resumed"
     tick.ticket.status = TicketStatus.BLOCKED
     tick.plan.label = LABEL_INTERRUPTED
-    tick.plan.comments.append(
-        f"`{step.name}` (attempt {run.attempt}) is paused. Its session was stopped to renew "
-        f"its one-hour GitHub token and could not be resumed: {why}\n\n"
+    release = (
         f"The session and its workspace are kept. Remove the `{LABEL_INTERRUPTED}` label to "
         "resume it."
+        if resumable
+        else "The session and its workspace are kept, but it cannot be resumed here."
+    )
+    tick.plan.comments.append(
+        f"`{step.name}` (attempt {run.attempt}) is paused. Its session was stopped to renew "
+        f"its credentials and could not be resumed: {why}\n\n{release}"
     )
 
 
@@ -628,7 +645,7 @@ async def _parked_at_ceiling(
     assert run.runtime_run_id is not None
     if not interrupted:
         await adapter.interrupt(run.runtime_run_id, reason=ParkReason.CEILING)
-    await release_run_credential(tick, run.id)
+    await release_run_credentials(tick, run.id)
     run.status = StepRunStatus.INTERRUPTED
     run.ended_at = tick.now
     run.failure_reason = "parked at its session ceiling; the workspace is kept for a resume"
@@ -648,9 +665,10 @@ async def _parked_at_ceiling(
         f"`{step.name}` (attempt {run.attempt}) is paused. Its session has run for "
         f"{_spoken(ceiling)} since it started or was last resumed from the dashboard. That is the "
         "longest Factorial lets one session run without a person.\n\n"
-        f"The session and its workspace are kept. Press Resume {_terminal_link(tick, run)} to "
-        f"resume it for another {_spoken(ceiling)}. Removing the `{LABEL_INTERRUPTED}` label does "
-        "not resume it."
+        "The session and its workspace are kept. "
+        f"Press Open session {_terminal_link(tick, run)} to resume it "
+        f"for another {_spoken(ceiling)}. Removing the `{LABEL_INTERRUPTED}` label does not "
+        "resume it."
     )
     return True
 
@@ -819,7 +837,7 @@ async def _park_exited(tick: _Tick, step: AgentStep, run: StepRun, unmet: Unmet)
     Interrupt would. It is already stopped, so nothing is sent to the substrate."""
     assert run.runtime_run_id is not None
     at_prompt = run.status == StepRunStatus.IDLE
-    await release_run_credential(tick, run.id)
+    await release_run_credentials(tick, run.id)
     run.status = StepRunStatus.INTERRUPTED
     run.ended_at = tick.now
     run.failure_reason = (
@@ -841,8 +859,8 @@ async def _park_exited(tick: _Tick, step: AgentStep, run: StepRun, unmet: Unmet)
         f"`{step.name}` (attempt {run.attempt}) is paused: a person ended its session from the "
         f"terminal before it was accepted (still missing: {'; '.join(unmet.said)}).\n\n"
         f"The session and its workspace are kept. To resume it, remove the `{LABEL_INTERRUPTED}` "
-        f"label or press Resume {_terminal_link(tick, run)}. The agent reads the comments posted "
-        "since the session last started working."
+        f"label or press Open session {_terminal_link(tick, run)}. "
+        "The agent reads the comments posted since the session last started working."
     )
 
 
@@ -890,6 +908,7 @@ async def _poll_session(
         renewed = await _renewed_if_due(
             tick, step, run, adapter, state, _MID_TURN, turn=_ROLLOVER_TURN, at_prompt=False
         )
+        await observe_running_outputs(tick, step, run)
         return status if renewed else None
     if state is None or state.idle_since is None:
         return status
@@ -976,7 +995,7 @@ async def _poll_session(
             **(unmet.details() if unmet else {}),
         )
     if awaits_review(step.postconditions):
-        # The person reads the files while it waits, before they press Approve.
+        # The person reads the files while it waits, before they press Approve Output.
         await observe_waiting_outputs(tick, step, run)
     if question_parks_now(state.question_expires_at, gateway_typed, state.idle_since):
         # The CLI answers the question itself at the expiry, likely before the next tick.

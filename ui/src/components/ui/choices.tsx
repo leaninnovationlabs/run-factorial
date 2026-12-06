@@ -101,7 +101,7 @@ export function RadioGroup({
       <div
         className={
           tile
-            ? "grid grid-cols-[repeat(auto-fit,minmax(14rem,1fr))] gap-3"
+            ? "grid grid-cols-[repeat(auto-fit,minmax(12rem,1fr))] gap-3"
             : isInline
               ? "flex flex-wrap gap-x-6 gap-y-2"
               : "space-y-2"

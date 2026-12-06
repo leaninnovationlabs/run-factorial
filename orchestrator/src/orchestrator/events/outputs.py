@@ -1,6 +1,8 @@
 """A run's declared files (tech-stack decision 71) as the log recorded them: the latest
-`run_outputs_observed` per run IS that run's footprint, and `select_files` picks from it what the
-step's pinned `preview.files` declares, in declaration order.
+`run_outputs_observed` per run IS that run's footprint, else, while it has none, its latest
+`run_outputs_progress` (`chosen_record`), and `select_files` picks from it what the step's pinned
+`preview.files` declares, in declaration order. In a progress record a declared file no push has
+written yet is `pending`, not `missing`.
 
 One pure function serves the API's answer and the page route's check (`api/services/outputs.py`),
 so a file the dashboard lists is exactly a file `/pages/{id}` will serve. A recorded file the
@@ -22,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.config import PreviewFile, expand
@@ -36,6 +39,7 @@ from runtime.contract import PATTERN_MAX_MATCHES
 __all__ = [
     "FileStatus",
     "SelectedFile",
+    "chosen_record",
     "files_on_branch",
     "heads_by_name",
     "outputs_observation",
@@ -70,12 +74,33 @@ class SelectedFile:
 
 
 async def outputs_observation(session: AsyncSession, run: StepRun) -> dict[str, Any] | None:
-    """The details of the run's latest record, or None before the worker has looked."""
-    return (
+    """The record the run's files read from (`chosen_record`), or None before the worker looked."""
+    end, progress = (
         await session.execute(
-            latest_run_event(run.ticket_id, run.id, [EventType.RUN_OUTPUTS_OBSERVED], Event.details)
+            select(
+                *(
+                    latest_run_event(run.ticket_id, run.id, [kind], Event.details).scalar_subquery()
+                    for kind in (EventType.RUN_OUTPUTS_OBSERVED, EventType.RUN_OUTPUTS_PROGRESS)
+                )
+            )
         )
-    ).scalar_one_or_none()
+    ).one()
+    return chosen_record(end, progress)
+
+
+def chosen_record(
+    end: Mapping[str, Any] | None, progress: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """The end record, else the progress record marked `progress: true`. An end that could not
+    be read and holds no files, such as a superseded run's, gives way to the progress record's
+    files: they are what the run was last seen to push."""
+    if end is not None and not (
+        progress is not None and end.get("status") == "lookup_failed" and not end.get("files")
+    ):
+        return dict(end)
+    if progress is None:
+        return None
+    return {**progress, "progress": True} if end is None else dict(progress)
 
 
 async def spawn_heads(session: AsyncSession, run: StepRun) -> dict[str, str]:
@@ -188,9 +213,12 @@ def _select_pattern(
 def _none_matched(
     item: PreviewFile, pattern: str, observed: Mapping[str, Any], folder: str
 ) -> SelectedFile:
-    if observed.get("cut_off"):
+    if observed.get("progress"):
+        status: FileStatus = "pending"
+        reason = None
+    elif observed.get("cut_off"):
         # Past GitHub's limit the worker may not have seen them: not proof the step wrote none.
-        status: FileStatus = "lookup_failed"
+        status = "lookup_failed"
         reason = (
             "This attempt changed more than 300 files, so a file matching "
             f"{pattern} may not be listed."
@@ -246,6 +274,8 @@ def _select(item: PreviewFile, observed: Mapping[str, Any] | None, ticket: str) 
     slug = observed.get("slug")
     pattern = expand(item.path, {"ticket": ticket, "slug": slug if isinstance(slug, str) else "*"})
     hits = [f for f in observed.get("files") or () if matches_path(pattern, f.get("path", ""))]
+    if observed.get("progress") and not any(f.get("blob") or f.get("changed") for f in hits):
+        return entry("pending")
     if not hits and observed.get("cut_off"):
         # Past GitHub's limit the worker may not have seen it: not proof the step did not write it.
         reason = "This attempt changed more than 300 files, so this file may not be listed."

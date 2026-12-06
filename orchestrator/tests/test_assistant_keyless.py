@@ -23,7 +23,8 @@ from starlette.routing import Mount
 
 from orchestrator.api.deps import get_db_session, gitlab_proxy_http_dependency
 from orchestrator.api.routes import assistant as assistant_routes
-from orchestrator.assistant.__main__ import drop_master_key
+from orchestrator.assistant import __main__ as assistant_main
+from orchestrator.assistant.__main__ import drop_github_app, drop_master_key
 from orchestrator.assistant.config import AssistantSettings
 from orchestrator.assistant.github_token import (
     GITLAB_PROXY_PATH,
@@ -116,6 +117,55 @@ def test_an_assistant_without_a_master_key_starts(fresh_settings: pytest.MonkeyP
     drop_master_key()
 
     assert get_settings().master_key.get_secret_value() == ""
+
+
+def _hand_it_the_app(env: pytest.MonkeyPatch) -> None:
+    for name in ("APP_ID", "SLUG", "WEBHOOK_SECRET", "CLIENT_ID", "CLIENT_SECRET"):
+        env.setenv(f"FACTORIAL_GITHUB_APP__{name}", "1")
+    env.setenv("FACTORIAL_GITHUB_APP__PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----")
+    env.setenv("FACTORIAL_RUNTIME__OFFERED", "claude_api@e2b")
+
+
+def test_in_the_image_the_deployment_s_github_app_stops_the_assistant(
+    fresh_settings: pytest.MonkeyPatch,
+) -> None:
+    _hand_it_the_app(fresh_settings)
+    fresh_settings.setenv("FACTORIAL_ASSISTANT__OWN_USER", "true")
+
+    with pytest.raises(SystemExit, match="FACTORIAL_GITHUB_APP__PRIVATE_KEY"):
+        drop_github_app()
+
+
+def test_on_a_laptop_the_assistant_blanks_the_deployment_s_github_app(
+    fresh_settings: pytest.MonkeyPatch,
+) -> None:
+    _hand_it_the_app(fresh_settings)
+    assert get_settings().github_app.configured
+
+    drop_github_app()
+
+    app = get_settings().github_app
+    assert not app.configured
+    assert not app.webhook_secret.get_secret_value() and not app.client_secret.get_secret_value()
+
+
+def test_the_assistant_drops_both_before_it_serves(fresh_settings: pytest.MonkeyPatch) -> None:
+    _hand_it_the_app(fresh_settings)
+    fresh_settings.setenv("FACTORIAL_MASTER_KEY", KEY)
+    served: list[bool] = []
+
+    def run(coroutine: Any) -> None:
+        coroutine.close()
+        settings = get_settings()
+        served.append(
+            settings.github_app.configured or bool(settings.master_key.get_secret_value())
+        )
+
+    fresh_settings.setattr(assistant_main.asyncio, "run", run)
+    fresh_settings.setattr(assistant_main, "configure_logging", lambda _: None)
+    assistant_main.main()
+
+    assert served == [False]
 
 
 @dataclass(frozen=True)

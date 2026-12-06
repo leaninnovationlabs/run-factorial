@@ -9,7 +9,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "../../api/keys";
 import { ADMIN_PERMISSIONS, holding } from "../../api/organization.fixture";
-import type { DefaultBranchConfig, ProcessTemplate, ProjectDetail, Runtime } from "../../api/types";
+import type { ProcessTemplate, ProjectDetail, Runtime } from "../../api/types";
 import { byText, choose, click, type Mounted, mount, settle } from "../../testDom";
 import { ConfigGallery, type GalleryChoice, type GalleryMode } from "./ConfigGallery";
 
@@ -37,13 +37,6 @@ const PAIR: ProcessTemplate = {
     { key: "hotfix", yaml: "name: hotfix\n", content: CONTENT, agents: [] },
   ],
 };
-const FROM_MAIN: DefaultBranchConfig = {
-  branch: "main",
-  sha: "9".repeat(40),
-  config_dir: ".factorial",
-  lanes: [{ key: "standard", content: CONTENT, agents: [] }],
-  error: null,
-};
 const project = (lanes: string[] = [], permitted: string[] = []) =>
   ({
     id: PROJECT_ID,
@@ -69,7 +62,6 @@ async function render(
     mode?: GalleryMode;
     lanes?: string[];
     templates?: ProcessTemplate[] | "error";
-    fromMain?: DefaultBranchConfig | null | "error" | "pending";
     runtimes?: Runtime[] | "error";
     permitted?: string[];
     permissions?: string[];
@@ -81,11 +73,7 @@ async function render(
   // states are reached.
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () =>
-      options.fromMain === "pending"
-        ? new Promise<Response>(() => {})
-        : new Response(JSON.stringify({ detail: "boom" }), { status: 502 }),
-    ),
+    vi.fn(async () => new Response(JSON.stringify({ detail: "boom" }), { status: 502 })),
   );
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client = qc;
@@ -93,13 +81,6 @@ async function render(
   if (options.runtimes !== "error") qc.setQueryData(keys.runtimes, options.runtimes ?? [CLAUDE]);
   if (options.templates !== "error") {
     qc.setQueryData(keys.processTemplates, { templates: options.templates ?? [SIMPLE] });
-  }
-  if (
-    options.fromMain !== "error" &&
-    options.fromMain !== "pending" &&
-    options.fromMain !== undefined
-  ) {
-    qc.setQueryData(keys.defaultBranchConfig(PROJECT_ID), options.fromMain);
   }
   view = await mount(
     <QueryClientProvider client={qc}>
@@ -134,13 +115,12 @@ const reasonOf = (button: Element | null) =>
     .join(" ");
 
 describe("ConfigGallery", () => {
-  it("fills four slots: From main, the templates, then vacant slots no one can use", async () => {
-    await render({ fromMain: FROM_MAIN });
+  it("fills four slots: the templates, then vacant slots no one can use", async () => {
+    await render();
     expect(cards().map((card) => card.textContent)).toEqual([
-      expect.stringContaining("From main"),
       expect.stringContaining("Simple lane"),
     ]);
-    expect(vacant()).toHaveLength(2);
+    expect(vacant()).toHaveLength(3);
     for (const slot of vacant()) {
       expect(slot.tagName).toBe("DIV");
       expect(slot.getAttribute("aria-hidden")).toBe("true");
@@ -148,24 +128,6 @@ describe("ConfigGallery", () => {
       expect(slot.getAttribute("role")).toBeNull();
       expect(slot.querySelector("button")).toBeNull();
     }
-  });
-
-  it("holds the From card's slot, saying so, while main's folder is still being read", async () => {
-    await render({ fromMain: "pending" });
-    expect(document.body.textContent).toContain("Loading the default branch");
-    expect(cards()).toHaveLength(1);
-    expect(vacant()).toHaveLength(2);
-  });
-
-  it("offers no From card when adding a lane", async () => {
-    await render({ mode: "new-lane", fromMain: FROM_MAIN });
-    expect(cards()).toHaveLength(1);
-    expect(vacant()).toHaveLength(3);
-  });
-
-  it("offers no From card when main has no config folder", async () => {
-    await render({ fromMain: null });
-    expect(cards()).toHaveLength(1);
   });
 
   it("heads itself Import Process, and imports the one template picked", async () => {
@@ -183,8 +145,7 @@ describe("ConfigGallery", () => {
     expect(onImport).toHaveBeenCalledWith({
       kind: "template",
       title: "Simple lane",
-      lanes: [{ name: "simple-2", yaml: "name: simple\n" }],
-      runtime: "claude-api",
+      lanes: [{ name: "simple-2", content: "name: simple-2\nruntime: claude-api\n" }],
       permit: [],
     });
   });
@@ -230,21 +191,11 @@ describe("ConfigGallery", () => {
       kind: "template",
       title: "Feature and hotfix",
       lanes: [
-        { name: "feature", yaml: "name: feature\n" },
-        { name: "hotfix-2", yaml: "name: hotfix\n" },
+        { name: "feature", content: "name: feature\nruntime: claude-api\n" },
+        { name: "hotfix-2", content: "name: hotfix-2\nruntime: claude-api\n" },
       ],
-      runtime: "claude-api",
       permit: [],
     });
-  });
-
-  it("copies main's folder, even when it does not parse", async () => {
-    const onImport = vi.fn();
-    await render({ fromMain: { ...FROM_MAIN, lanes: [], error: "process.yaml: bad" }, onImport });
-    expect(cards()[0]?.textContent).toContain("process.yaml: bad");
-    await click(cards()[0]);
-    await click(byText(document.body, "button", "Import main's config"));
-    expect(onImport).toHaveBeenCalledWith({ kind: "default-branch" });
   });
 
   it("asks for a runtime beside Import once a template is picked, naming each by name and slug", async () => {
@@ -274,7 +225,12 @@ describe("ConfigGallery", () => {
     expect(importButton()?.hasAttribute("aria-disabled")).toBe(false);
     await click(importButton());
     expect(onImport).toHaveBeenCalledWith(
-      expect.objectContaining({ runtime: "claude-api", permit: [] }),
+      expect.objectContaining({
+        lanes: [
+          expect.objectContaining({ content: expect.stringContaining("runtime: claude-api") }),
+        ],
+        permit: [],
+      }),
     );
   });
 
@@ -289,7 +245,12 @@ describe("ConfigGallery", () => {
     );
     await click(byText(document.body, "button", "Permit claude-on-e2b and import"));
     expect(onImport).toHaveBeenCalledWith(
-      expect.objectContaining({ runtime: "claude-on-e2b", permit: ["claude-on-e2b"] }),
+      expect.objectContaining({
+        lanes: [
+          expect.objectContaining({ content: expect.stringContaining("runtime: claude-on-e2b") }),
+        ],
+        permit: ["claude-on-e2b"],
+      }),
     );
   });
 
@@ -337,7 +298,12 @@ describe("ConfigGallery", () => {
     expect(runtimeSelect()?.value).toBe("claude-on-e2b");
     await click(importButton());
     expect(onImport).toHaveBeenCalledWith(
-      expect.objectContaining({ runtime: "claude-on-e2b", permit: [] }),
+      expect.objectContaining({
+        lanes: [
+          expect.objectContaining({ content: expect.stringContaining("runtime: claude-on-e2b") }),
+        ],
+        permit: [],
+      }),
     );
   });
 
@@ -389,27 +355,9 @@ describe("ConfigGallery", () => {
     );
   });
 
-  it("copies main's folder without asking for a runtime: its files carry their own", async () => {
-    const onImport = vi.fn();
-    await render({ runtimes: [], fromMain: FROM_MAIN, onImport });
-    await click(cards()[0]);
-    expect(runtimeSelect()).toBeNull();
-    const copy = byText(document.body, "button", "Import main's config");
-    expect(copy?.hasAttribute("aria-disabled")).toBe(false);
-    await click(copy);
-    expect(onImport).toHaveBeenCalledWith({ kind: "default-branch" });
-  });
-
   it("says the templates failed to load rather than drawing four empty slots", async () => {
-    await render({ templates: "error", fromMain: null });
+    await render({ templates: "error" });
     expect(document.body.textContent).toContain("boom");
     expect(vacant()).toHaveLength(0);
-  });
-
-  it("keeps the templates usable when main's preview fails", async () => {
-    await render({ fromMain: "error" });
-    expect(document.body.textContent).toContain("boom");
-    expect(cards()).toHaveLength(1);
-    expect(cards()[0]?.textContent).toContain("Simple lane");
   });
 });

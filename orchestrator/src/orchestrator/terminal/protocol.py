@@ -117,7 +117,7 @@ class CloseCode(IntEnum):
     NO_TERMINAL = 4404
     #: This viewer fell behind its queue. Reconnect at once; tmux redraws on attach.
     TOO_SLOW = 4408
-    #: Parked with no open session: offer Resume session or Open session. No reconnect.
+    #: Parked with no open session: offer the one Open session button. No reconnect.
     PARKED = 4409
     #: The run already has `MAX_VIEWERS` viewers. No reconnect.
     CROWDED = 4429

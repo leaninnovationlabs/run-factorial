@@ -170,7 +170,10 @@ class CodexHarness:
     name: str = "codex"
     label: str = "Codex CLI"
     pinned_version: str = PINNED_VERSION
-    egress_hosts: tuple[str, ...] = (API_HOST, *SUBSCRIPTION_HOSTS)
+    egress: tuple[tuple[str, str], ...] = (
+        (API_HOST, "OpenAI API"),
+        *((host, "ChatGPT sign-in") for host in SUBSCRIPTION_HOSTS),
+    )
     credential_paths: tuple[str, ...] = (AUTH_PATH,)
     transcript_version: int = TRANSCRIPT_VERSION
     turnless_warnings: frozenset[str] = frozenset({NO_TURN, NO_USAGE})

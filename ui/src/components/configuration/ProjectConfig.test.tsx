@@ -34,6 +34,7 @@ function project(overrides: Partial<ProjectDetail>): ProjectDetail {
     declared_secrets: [],
     runtime_provided_secrets: [],
     secret_deliveries: [],
+    allowed_egress: [],
     blockers: [],
     warnings: [],
     readiness: [],
@@ -80,7 +81,7 @@ describe("the secrets section", () => {
     expect(html).not.toContain('data-secret-state="missing"');
   });
 
-  it("shows the GitLab token instead of the minted GitHub token when that is the ticket source", () => {
+  it("shows the GitLab token instead of the minted GitHub token on a GitLab project", () => {
     const html = render(
       project({
         ticket_source: {
@@ -97,11 +98,11 @@ describe("the secrets section", () => {
       }),
     );
     expect(html).toContain("GITLAB_TOKEN");
-    expect(html).toContain("The ticket source, on the");
+    expect(html).toContain("The GitLab connection, on the");
     // Removing it would cut the project off from GitLab, so it is changed on its own page.
     expect(html).not.toContain('data-remove="GITLAB_TOKEN"');
     expect(html).not.toContain('data-edit="GITLAB_TOKEN"');
-    expect(html).toContain(`href="/projects/${PROJECT_ID}/configuration/ticket-source"`);
+    expect(html).toContain(`href="/projects/${PROJECT_ID}/configuration/repository-setup"`);
     expect(html).not.toContain("GH_TOKEN");
     expect(html).not.toContain("Factorial mints it for each run");
   });

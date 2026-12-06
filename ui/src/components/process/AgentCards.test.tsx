@@ -28,8 +28,7 @@ const PLAN: AgentDetail = {
   max_turns: 40,
   skills_local: [],
   skills_shared: ["project-constitution"],
-  mcp_local: [],
-  mcp_shared: [],
+  mcp: [],
   secrets: ["GH_TOKEN"],
   permissions: null,
 };
@@ -62,7 +61,7 @@ describe("AgentCards", () => {
   });
 
   it("puts an agent's whole manifest in brief behind its card", () => {
-    expect(agentDetails({ ...PLAN, mcp_shared: ["docs"] }, ["plan"]).split("\n")).toEqual([
+    expect(agentDetails({ ...PLAN, mcp: ["docs"] }, ["plan"]).split("\n")).toEqual([
       "plan-agent",
       "Runs: plan",
       "Model: claude-haiku-4-5-20251001",

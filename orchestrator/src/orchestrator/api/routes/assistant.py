@@ -5,9 +5,11 @@ exist. A message is a row, not a request held open: the send writes the person's
 queued turn in one transaction and answers 202, and the assistant's process claims the turn.
 A refusal names a closed `code` beside its `detail`, for the Drawer to key on.
 
-A proposal is decided only by its conversation's owner, and only from the dashboard: approve and
-decline need an `Origin` naming it, because the session cookie rides along on a request from any
-page. Approve runs the proposal as that person (`assistant/proposals.py`).
+A proposal is decided only by its conversation's owner, and only from the dashboard: approve,
+decline and edit need an `Origin` naming it, because the session cookie rides along on a request
+from any page. Approve runs the proposal as that person (`assistant/proposals.py`); an edit
+replaces its text first, re-checked as its twin checked it (`mcp_server/chat/edits.py`), and
+needs what Approve needs.
 
 The stream holds no request-scoped session: FastAPI keeps a dependency's session open until a
 streamed response ends, which would hold a pooled connection, in a transaction, for as long as
@@ -45,13 +47,14 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from githubkit.exception import RequestError, RequestFailed
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.access import WRITE_TOOLS, Permission
 from orchestrator.access.decision import Forbidden
+from orchestrator.adapters.registry import forge_of, is_code_host
 from orchestrator.api import chat_stream
-from orchestrator.api.access import GrantDep, needs, require_dashboard_origin
+from orchestrator.api.access import Grant, GrantDep, needs, require_dashboard_origin
 from orchestrator.api.auth import PrincipalDep, require_bearer
 from orchestrator.api.deps import (
     GitHubForDep,
@@ -72,18 +75,27 @@ from orchestrator.api.schemas import (
     ChatMessageIn,
     ChatTurnOut,
     GitHubTokenOut,
+    ProposalEditIn,
     TurnCredentialIn,
     TurnCredentialOut,
 )
 from orchestrator.api.services import assistant_settings as svc
 from orchestrator.api.services.assistant_send import SendRefused, queue_user_message
-from orchestrator.api.services.errors import Conflict, NotFound, as_sentence
-from orchestrator.api.services.github_connection import github_repos
+from orchestrator.api.services.errors import (
+    Conflict,
+    Invalid,
+    NotFound,
+    ServiceError,
+    as_sentence,
+    located,
+)
 from orchestrator.api.services.refs import ticket_source
 from orchestrator.assistant import proposals
 from orchestrator.assistant.github_token import GITLAB_PROXY_PATH, PROXY_PATH
 from orchestrator.assistant.items import items_after, notify_items
 from orchestrator.assistant.turns import current_turn, wake_queue
+from orchestrator.assistant.vocabulary import MANAGED_MODE
+from orchestrator.config.scaffold.catalog import Forge
 from orchestrator.db.base import JsonDict
 from orchestrator.db.models import (
     ChatConversation,
@@ -95,20 +107,20 @@ from orchestrator.db.models import (
     ChatTurnStatus,
     Project,
     TicketSource,
-    TicketSourceKind,
     intake_repo,
 )
 from orchestrator.db.session import SessionScope, session_scope
 from orchestrator.github.client import (
-    GITHUB_API_URL,
     MAX_TOKEN_REPOS,
     GitHubClient,
     split_repo,
 )
-from orchestrator.github.connection import connection_for_project
+from orchestrator.github.connection import connection_for_project, github_repos
 from orchestrator.gitlab.project_client import settings_for_project
+from orchestrator.mcp_server.chat import edits
 from orchestrator.mcp_server.chat.twins import ProposalOut
 from orchestrator.mcp_server.context import McpDeps, ToolContext
+from orchestrator.plans import load_plans
 from runtime.assistant.contract import TurnStop
 
 __all__ = ["router", "stream_sessions_dependency", "tool_deps_dependency"]
@@ -151,6 +163,17 @@ _DashboardOnly = Depends(_from_dashboard)
 
 def _refused(status_code: int, code: str, detail: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"code": code, "detail": detail})
+
+
+def _refusal(status_code: int, code: str, exc: ServiceError) -> JSONResponse:
+    """A service's refusal under the proposal's own code, with the file and next step the app's
+    handler gives any other refusal (`api/errors.py`)."""
+    content = {"code": code, "detail": located(exc)}
+    if exc.path:
+        content["path"] = exc.path
+    if exc.hint:
+        content["hint"] = exc.hint
+    return JSONResponse(status_code=status_code, content=content)
 
 
 async def _owned(
@@ -205,8 +228,11 @@ async def create_conversation(
     session: SessionDep,
     principal: PrincipalDep,
     organization: OrganizationDep,
+    settings: SettingsDep,
 ) -> ChatConversation:
-    assistant = await svc.load_assistant_settings(session, organization.id)
+    assistant = await svc.load_assistant_settings(
+        session, organization.id, managed_key=settings.model.managed.anthropic_api_key is not None
+    )
     conversation = ChatConversation(
         organization_id=organization.id,
         owner=principal,
@@ -300,6 +326,8 @@ async def send_message(
             context=[pointed.model_dump(exclude_none=True) for pointed in body.context],
             attachments=attachments,
             multi_org=settings.multi_org.enabled,
+            managed=settings.model.managed,
+            plans=load_plans(settings),
         )
     except SendRefused as refusal:
         return _refused(refusal.status, refusal.code, refusal.detail)
@@ -371,11 +399,15 @@ async def _decided(deciding: Awaitable[ChatProposal]) -> ProposalOut | JSONRespo
     except NotFound as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, exc.message) from exc
     except proposals.Expired as exc:
-        return _refused(status.HTTP_410_GONE, "proposal_expired", exc.message)
+        return _refusal(status.HTTP_410_GONE, "proposal_expired", exc)
     except proposals.Unrunnable as exc:
-        return _refused(status.HTTP_409_CONFLICT, "proposal_unrunnable", exc.message)
+        return _refusal(status.HTTP_409_CONFLICT, "proposal_unrunnable", exc)
+    except edits.Moved as exc:
+        return _refusal(status.HTTP_409_CONFLICT, "proposal_moved", exc)
+    except Invalid as exc:
+        return _refusal(status.HTTP_422_UNPROCESSABLE_CONTENT, "proposal_invalid", exc)
     except Conflict as exc:
-        return _refused(status.HTTP_409_CONFLICT, "proposal_decided", exc.message)
+        return _refusal(status.HTTP_409_CONFLICT, "proposal_decided", exc)
     return ProposalOut(
         proposal_id=proposal.id,
         status=ChatProposalStatus(proposal.status),
@@ -403,23 +435,76 @@ async def approve_proposal(
 ) -> ProposalOut | JSONResponse:
     """200 whether the action succeeded or its service refused: `status` says which, and
     `result` holds the service's answer. A person approves only what they could do themselves
-    (design.md §7.19); a refusal leaves the proposal pending."""
+    (design.md §7.19); a refusal ends it refused."""
+    tc = await _acting(session, proposal_id, deps, grant)
+
+    async def approving() -> ChatProposal:
+        return await proposals.approve(
+            session, proposal_id, caller=principal, tc=tc, now=datetime.now(UTC)
+        )
+
+    return await _decided(approving())
+
+
+async def _acting(
+    session: AsyncSession, proposal_id: int, deps: McpDeps, grant: Grant
+) -> ToolContext:
+    """What the proposal's tool runs with, once the caller holds the permission it needs."""
     tool = await session.scalar(select(ChatProposal.tool).where(ChatProposal.id == proposal_id))
     needed = WRITE_TOOLS.get(tool or "")
     # The guard read the caller's permissions in the proposal's organization.
     if needed is not None and needed not in grant.permissions:
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(Forbidden(needed)))
     organization_id = await proposals.proposal_organization_id(session, proposal_id)
+    return ToolContext(
+        session=session, settings=deps.settings(), deps=deps, organization_id=organization_id
+    )
 
-    async def approving() -> ChatProposal:
-        tc = ToolContext(
-            session=session, settings=deps.settings(), deps=deps, organization_id=organization_id
-        )
-        return await proposals.approve(
-            session, proposal_id, caller=principal, tc=tc, now=datetime.now(UTC)
-        )
 
-    return await _decided(approving())
+@router.get("/assistant/proposals/{proposal_id}/editable", response_model=edits.EditableOut)
+@needs(Permission.ASSISTANT_USE)
+async def get_editable(
+    proposal_id: int, session: SessionDep, principal: PrincipalDep
+) -> edits.EditableOut:
+    """What the owner may rewrite before Approve, in any status."""
+    try:
+        return await edits.editable(session, proposal_id, caller=principal)
+    except NotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, exc.message) from exc
+
+
+@router.post(
+    "/assistant/proposals/{proposal_id}/edit",
+    response_model=ProposalOut,
+    dependencies=[_DashboardOnly],
+    responses={
+        409: {"description": "proposal_decided or proposal_moved"},
+        410: {"description": "proposal_expired"},
+        422: {"description": "proposal_invalid"},
+    },
+)
+@needs(Permission.ASSISTANT_USE)
+async def edit_proposal(
+    proposal_id: int,
+    body: ProposalEditIn,
+    session: SessionDep,
+    principal: PrincipalDep,
+    deps: ToolDepsDep,
+    grant: GrantDep,
+) -> ProposalOut | JSONResponse:
+    """The pending proposal with the owner's text in place; the stream redraws its card. A
+    refusal writes nothing."""
+    tc = await _acting(session, proposal_id, deps, grant)
+    return await _decided(
+        edits.edit(
+            session,
+            proposal_id,
+            caller=principal,
+            values=body.values,
+            tc=tc,
+            now=datetime.now(UTC),
+        )
+    )
 
 
 @router.post(
@@ -467,23 +552,33 @@ async def turn_credential(
     session: SessionDep,
     response: Response,
     organization: OrganizationDep,
+    settings: SettingsDep,
 ) -> TurnCredentialOut | JSONResponse:
-    """The organization's stored credential for the backend and auth mode a turn will run.
-    Settings switched since the turn read them answer 409, so a credential stored for one mode
-    never runs another."""
+    """The organization's stored credential for the backend and auth mode a turn will run, or
+    the deployment's lent Claude key for the managed mode. Settings switched since the turn read
+    them answer 409, so a credential stored for one mode never runs another."""
     response.headers["Cache-Control"] = "no-store"
-    assistant = await svc.load_assistant_settings(session, organization.id)
+    lent = settings.model.managed.anthropic_api_key
+    assistant = await svc.load_assistant_settings(
+        session, organization.id, managed_key=lent is not None
+    )
+    # The assistant process reads the managed default as if the deployment lends a key.
+    if body.auth_mode == MANAGED_MODE and lent is None:
+        return _refused(
+            status.HTTP_409_CONFLICT, "not_configured", "The assistant is off or has no credential."
+        )
     if (assistant.backend, assistant.auth_mode) != (body.backend, body.auth_mode):
         return _refused(
             status.HTTP_409_CONFLICT,
             "settings_changed",
             "The assistant's settings changed after the turn read them.",
         )
-    credential = (
-        await svc.assistant_credential(session, organization.id, assistant)
-        if assistant.enabled
-        else None
-    )
+    if not assistant.enabled:
+        credential = None
+    elif assistant.auth_mode == MANAGED_MODE:
+        credential = lent
+    else:
+        credential = await svc.assistant_credential(session, organization.id, assistant)
     if credential is None:
         return _refused(
             status.HTTP_409_CONFLICT, "not_configured", "The assistant is off or has no credential."
@@ -496,44 +591,28 @@ async def turn_credential(
 PROXY_ENTRY_LIFETIME: Final = timedelta(hours=1)
 
 
-async def _github_projects(session: AsyncSession, organization_id: int) -> list[Project]:
-    """The organization's projects a chat tool reads on GitHub: every one but GitLab's."""
-    return list(
-        (
-            await session.execute(
-                select(Project)
-                .outerjoin(TicketSource, TicketSource.project_id == Project.id)
-                .where(
-                    Project.organization_id == organization_id,
-                    or_(TicketSource.kind.is_(None), TicketSource.kind != TicketSourceKind.GITLAB),
-                )
-                .order_by(Project.id)
-            )
-        ).scalars()
-    )
-
-
-async def _gitlab_projects(
+async def _projects_by_host(
     session: AsyncSession, organization_id: int
-) -> list[tuple[Project, TicketSource]]:
-    return [
-        (project, source)
-        for project, source in (
-            await session.execute(
-                select(Project, TicketSource)
-                .join(TicketSource, TicketSource.project_id == Project.id)
-                .where(
-                    Project.organization_id == organization_id,
-                    TicketSource.kind == TicketSourceKind.GITLAB,
-                )
-                .order_by(Project.id)
-            )
-        ).tuples()
-    ]
+) -> dict[Forge, list[tuple[Project, TicketSource | None]]]:
+    """The organization's projects, each with its ticket source, under its one code host."""
+    rows = (
+        await session.execute(
+            select(Project, TicketSource)
+            .outerjoin(TicketSource, TicketSource.project_id == Project.id)
+            .where(Project.organization_id == organization_id)
+            .order_by(Project.id)
+        )
+    ).tuples()
+    hosts: dict[Forge, list[tuple[Project, TicketSource | None]]] = {"github": [], "gitlab": []}
+    for project, source in rows:
+        hosts[forge_of(project, source.kind if source else None)].append((project, source))
+    return hosts
 
 
-def _gitlab_repos(project: Project, source: TicketSource) -> list[str]:
-    return list(dict.fromkeys([project.github_repo, intake_repo(project, source)]))
+def _gitlab_repos(project: Project, source: TicketSource | None) -> list[str]:
+    # Only a code-host ticket source's reference is a repository, on a GitLab project GitLab's.
+    intake = source if source is not None and is_code_host(source.kind) else None
+    return list(dict.fromkeys([project.github_repo, intake_repo(project, intake)]))
 
 
 @org_router.post(
@@ -560,7 +639,8 @@ async def github_token(
     # (the pooled client, so one App's credentials; owner) -> lower-cased repo -> repo, and the
     # projects behind them.
     groups: dict[tuple[GitHubClient, str], tuple[dict[str, str], list[int]]] = {}
-    for project in await _github_projects(session, organization.id):
+    hosts = await _projects_by_host(session, organization.id)
+    for project, _source in hosts["github"]:
         try:
             github = await github_for(project)
             if github is None:
@@ -608,7 +688,12 @@ async def github_token(
             repos=list(minted.repos),
             token=minted.token.get_secret_value(),
             expires_at=minted.expires_at,
-            base_url=GITHUB_API_URL,
+            base_url=client.api_url,
+            bot_login=(
+                client.connection.bot_login
+                if client.connection is not None and client.connection.mode == "factorial"
+                else ""
+            ),
         )
 
     minting: list[Awaitable[GitHubTokenOut | str]] = []
@@ -621,7 +706,7 @@ async def github_token(
             refusals.append(result)
         else:
             entries.append(result)
-    for project, source in await _gitlab_projects(session, organization.id):
+    for project, source in hosts["gitlab"]:
         try:
             gitlab = await settings_for_project(session, project)
         except Exception as exc:
@@ -657,7 +742,7 @@ async def github_token(
 )
 @needs(Permission.ASSISTANT_USE)
 async def github_read_proxy(
-    project_id: int, path: str, request: Request, session: SessionDep, http: GitHubProxyHttpDep
+    project_id: int, path: str, request: Request, session: SessionDep, http_for: GitHubProxyHttpDep
 ) -> Response:
     """The assistant's GitHub reads for a token project (design.md §7.18): GET only, and only
     under this project's repositories. The stored token is added here, never echoed, and none of
@@ -686,11 +771,12 @@ async def github_read_proxy(
     if accept := request.headers.get("accept"):
         headers["Accept"] = accept
     try:
-        upstream = await http.get(
-            "/" + "/".join(quote(part, safe="") for part in parts),
-            params=request.url.query,
-            headers=headers,
-        )
+        async with http_for(connection) as http:
+            upstream = await http.get(
+                "/" + "/".join(quote(part, safe="") for part in parts),
+                params=request.url.query,
+                headers=headers,
+            )
     except httpx.HTTPError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "GitHub could not be reached.") from exc
     return Response(
@@ -772,10 +858,10 @@ async def gitlab_read_proxy(
     source = None if project is None else await ticket_source(session, project.id)
     gitlab = (
         None
-        if project is None or source is None or source.kind != TicketSourceKind.GITLAB
+        if project is None or forge_of(project, source.kind if source else None) != "gitlab"
         else await settings_for_project(session, project)
     )
-    if project is None or source is None or gitlab is None:
+    if project is None or gitlab is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "This project has no GitLab connection.")
     parts = _gitlab_path(
         request, project_id, {repo.lower() for repo in _gitlab_repos(project, source)}

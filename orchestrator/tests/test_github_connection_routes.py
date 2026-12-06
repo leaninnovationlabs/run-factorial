@@ -32,7 +32,7 @@ from orchestrator.github.connection import (
 )
 from orchestrator.secrets import store
 from orchestrator.settings import AuthSettings
-from tests.api_harness import build_app, client_for, make_settings, seed_project
+from tests.api_harness import authed_client_for, build_app, client_for, make_settings, seed_project
 from tests.api_probes import seed_probe_project
 
 pytestmark = [
@@ -41,7 +41,12 @@ pytestmark = [
     pytest.mark.asyncio(loop_scope="session"),
 ]
 
-KEY = "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----"
+#: The shape of a key, nine numbers, and nothing that signs: a save refuses any other text.
+KEY = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"  # gitleaks:allow
+    "MBsCAQACAQECAQECAQECAQECAQECAQECAQECAQE=\n"
+    "-----END RSA PRIVATE KEY-----"
+)
 
 
 class FakeClient:
@@ -236,6 +241,8 @@ async def test_a_reader_sees_only_whether_secrets_are_set(
         "webhook_secret_set": True,
         "token_set": False,
         "webhook_url": "",
+        "base_url": "",
+        "ca_bundle_set": False,
     }
     assert KEY not in read.text and "whsec" not in read.text
 
@@ -250,7 +257,7 @@ async def test_the_secrets_route_refuses_connection_names(
                 f"/api/projects/{project.id}/secrets/{name}", headers=auth, json={"value": "x"}
             )
             assert put.status_code == 409
-            assert "Ticket source" in put.text
+            assert "Git source" in put.text
             gone = await client.delete(f"/api/projects/{project.id}/secrets/{name}", headers=auth)
             assert gone.status_code == 409
     assert await store.list_names(async_session, project.id) == []
@@ -638,3 +645,158 @@ async def test_a_ticket_source_save_and_a_verified_webhook_do_not_deadlock(
         for session in (webhook, saving, watcher):
             await session.close()
     assert saved.status_code == 200, saved.text
+
+
+@pytest.mark.postgres
+@pytest.mark.asyncio(loop_scope="session")
+async def test_the_permissions_route_serves_the_mint_profile_without_a_project() -> None:
+    async with authed_client_for(build_app(make_settings(), None)) as client:
+        response = await client.get("/api/github-permissions")
+    assert response.status_code == 200
+    assert response.json() == [
+        {"scope": "contents", "access": "write"},
+        {"scope": "pull_requests", "access": "write"},
+        {"scope": "issues", "access": "write"},
+        {"scope": "metadata", "access": "read"},
+        {"scope": "checks", "access": "read"},
+    ]
+
+
+async def test_a_server_url_is_checked_kept_and_shown_as_the_forge_origin(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project = await seed_project(async_session)
+    url = f"/api/projects/{project.id}/github-connection"
+    async with client_for(_app(async_session, {})) as client:
+        inside = await client.put(
+            url,
+            headers=auth,
+            json={"mode": "token", "token": "ghp_x", "base_url": "https://127.0.0.1"},
+        )
+        saved = await client.put(
+            url,
+            headers=auth,
+            json={"mode": "token", "token": "ghp_x", "base_url": "https://ghe.invalid"},
+        )
+        kept = await client.put(url, headers=auth, json={"mode": "token"})
+        shown = await client.get(f"/api/projects/{project.id}", headers=auth)
+        slashed = await client.put(
+            url, headers=auth, json={"mode": "token", "base_url": "https://GHE.invalid/"}
+        )
+        pathed = await client.put(
+            url, headers=auth, json={"mode": "token", "base_url": "https://ghe.invalid/ui/"}
+        )
+        cleared = await client.put(
+            url, headers=auth, json={"mode": "token", "token": "ghp_x", "base_url": ""}
+        )
+        back = await client.get(f"/api/projects/{project.id}", headers=auth)
+    assert inside.status_code == 422, inside.text
+    assert saved.status_code == 200, saved.text
+    assert kept.json()["base_url"] == "https://ghe.invalid"
+    assert shown.json()["forge"]["kind"] == "github"
+    assert shown.json()["forge"]["origin"] == "https://ghe.invalid"
+    assert slashed.json()["base_url"] == "https://ghe.invalid"
+    assert pathed.status_code == 422, pathed.text
+    assert cleared.json()["base_url"] == ""
+    assert back.json()["forge"]["origin"] == "https://github.com"
+
+
+async def test_a_ca_path_is_refused_whether_or_not_organizations_are_open(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project = await seed_project(async_session)
+    async with client_for(_app(async_session, {})) as client:
+        refused = await client.put(
+            f"/api/projects/{project.id}/github-connection",
+            headers=auth,
+            json={"mode": "token", "token": "ghp_x", "ca_bundle": "/etc/ssl/x.pem"},
+        )
+    assert refused.status_code == 422, refused.text
+
+
+async def test_the_credential_is_checked_against_the_saved_server_never_github_com(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project = await seed_project(async_session)
+    from tests.test_github_enterprise_host import _self_signed
+
+    clients: list[FakeClient] = []
+    pem = _self_signed()
+    async with client_for(_app(async_session, {}, clients=clients)) as client:
+        saved = await client.put(
+            f"/api/projects/{project.id}/github-connection",
+            headers=auth,
+            json={
+                "mode": "token",
+                "token": "ghp_x",
+                "base_url": "https://GHE.invalid/",
+                "ca_bundle": pem,
+            },
+        )
+    assert saved.status_code == 200, saved.text
+    [checked] = clients
+    assert checked.connection.host.api_url == "https://ghe.invalid/api/v3"
+    assert checked.connection.host.ca_pem == pem.strip()
+
+
+async def test_a_new_server_url_needs_the_credential_again_and_drops_the_stored_ca(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """The stored secret was checked against the old server only: sent to a newly named one, it
+    would reach whoever runs that server."""
+    from tests.test_github_enterprise_host import _self_signed
+
+    project = await seed_project(async_session)
+    url = f"/api/projects/{project.id}/github-connection"
+    clients: list[FakeClient] = []
+    pem = _self_signed()
+    async with client_for(_app(async_session, {}, clients=clients)) as client:
+        first = await client.put(
+            url,
+            headers=auth,
+            json={
+                "mode": "token",
+                "token": "ghp_x",
+                "base_url": "https://ghe.invalid",
+                "ca_bundle": pem,
+            },
+        )
+        moved = await client.put(
+            url, headers=auth, json={"mode": "token", "base_url": "https://other.invalid"}
+        )
+        to_github = await client.put(url, headers=auth, json={"mode": "token", "base_url": ""})
+        rekeyed = await client.put(
+            url,
+            headers=auth,
+            json={"mode": "token", "token": "ghp_y", "base_url": "https://other.invalid"},
+        )
+    assert first.status_code == 200, first.text
+    assert first.json()["ca_bundle_set"] is True
+    assert moved.status_code == 422, moved.text
+    assert "token" in moved.json()["detail"].lower()
+    assert to_github.status_code == 422, to_github.text
+    assert len(clients) == 2
+    assert rekeyed.status_code == 200, rekeyed.text
+    assert rekeyed.json()["ca_bundle_set"] is False
+    assert clients[-1].connection.host.ca_pem is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ca_bundle", "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----"),
+        ("base_url", "https://ghe.invalid:8443"),
+        ("base_url", "https://admin@ghe.invalid"),
+    ],
+)
+async def test_a_server_url_or_ca_the_clients_cannot_use_is_a_field_error(
+    auth: dict[str, str], async_session: AsyncSession, field: str, value: str
+) -> None:
+    project = await seed_project(async_session)
+    async with client_for(_app(async_session, {})) as client:
+        refused = await client.put(
+            f"/api/projects/{project.id}/github-connection",
+            headers=auth,
+            json={"mode": "token", "token": "ghp_x", field: value},
+        )
+    assert refused.status_code == 422, refused.text

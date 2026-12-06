@@ -10,32 +10,20 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.bindings import ProjectBindings
 from orchestrator.config import GateStep, ProcessConfig
-from orchestrator.db.models import (
-    ProcessVersion,
-    Project,
-    Ticket,
-    TicketSource,
-    TicketSourceKind,
-    TicketStatus,
-)
-from orchestrator.github import GitHubStateSource, StateSource
+from orchestrator.db.models import ProcessVersion, Ticket, TicketStatus
 from orchestrator.github.state import PullRequestState
-from orchestrator.gitlab.observer import GitLabStateSource
-from orchestrator.gitlab.project_client import client_for_project
-from orchestrator.worker.templates import _find_pr, _glob, _resolve_slug
+from orchestrator.worker.templates import _find_pr, _glob, _resolve_slug, ticket_values
 
 __all__ = ["observed_gate_pull_request"]
 
 
 async def observed_gate_pull_request(
-    session: AsyncSession,
-    ticket: Ticket,
-    project: Project,
-    *,
-    github_client: object | None,
+    session: AsyncSession, ticket: Ticket, bindings: ProjectBindings
 ) -> PullRequestState | None:
-    if ticket.status != TicketStatus.WAITING_GATE or not ticket.external_key.isdigit():
+    key = ticket.external_key
+    if ticket.status != TicketStatus.WAITING_GATE or bindings.tracker.keys.parse(key) != key:
         return None
     content = (
         await session.execute(
@@ -47,30 +35,11 @@ async def observed_gate_pull_request(
     if not isinstance(step, GateStep):
         return None
 
-    source_row = await session.get(TicketSource, ticket.ticket_source_id)
-    kind = source_row.kind if source_row is not None else TicketSourceKind.GITHUB
-    issue_number = int(ticket.external_key)
-
-    state: StateSource
-    if kind == TicketSourceKind.GITLAB:
-        client = await client_for_project(session, project)
-        if client is None:
-            return None
-        state = GitLabStateSource(client, project.github_repo, issue_number)
-    else:
-        if github_client is None:
-            return None
-        state = GitHubStateSource(github_client, project.github_repo, issue_number)  # type: ignore[arg-type]
-
-    values = {
-        "ticket": ticket.external_key,
-        "ticket_owner": ticket.owner_at_admission,
-        "repo": project.github_repo,
-    }
+    values = ticket_values(ticket, repo=bindings.code_repo, people=bindings.people)
     slug = await _resolve_slug(session, ticket, config, values)
     if slug is not None:
         values["slug"] = slug
 
     head = _glob(step.gate.pr.head, values)
     base = _glob(step.gate.pr.base, values)
-    return _find_pr(await state.pull_requests(), head, base)
+    return _find_pr(await bindings.snapshot(key).pull_requests(), head, base)

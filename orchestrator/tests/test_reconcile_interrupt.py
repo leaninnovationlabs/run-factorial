@@ -194,6 +194,32 @@ async def test_the_apps_own_comments_are_not_read_back_as_steering(
     assert resumed[-1].details["steered_by"] == ["a-human"]
 
 
+async def test_a_trackers_own_comments_are_not_read_back_as_steering(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """On a tracker that is not the code host the parking notice is the tracker's bot's, which
+    is not the code host's: the fence is the tracker's own login."""
+    world = await _build_world(maker, bot_login=BOT_LOGIN)
+    await world.track_elsewhere({}, bot_login="tracker-bot")
+    run = await _running_run(world)
+    await _request_interrupt(world, run)
+    await run_tick(world)
+
+    after = "2099-01-01T00:00:00Z"
+    world.github.add_issue_comment("tracker-bot", "Run interrupted from the dashboard.", after)
+    world.github.add_issue_comment("a-human", "Use ISO 8601, not a locale string.", after)
+    world.github.issue = replace(
+        world.github.issue,
+        labels=frozenset(world.github.issue.labels) - {LABEL_INTERRUPTED},
+    )
+
+    await run_tick(world)
+
+    resumed = [e for e in await event_rows(world) if e.type == EventType.AGENT_RESUMED]
+    assert resumed, "the ticket should have resumed once the parking label was gone"
+    assert resumed[-1].details["steered_by"] == ["a-human"]
+
+
 async def test_a_resumed_run_gets_its_timeout_from_the_resume(world: World) -> None:
     """A step timeout bounds working time, not time parked. Counted from the spawn, a ticket
     parked longer than the timeout was cancelled on its first poll after the resume — and on a

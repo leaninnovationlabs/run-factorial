@@ -5,6 +5,7 @@ import { conditionCalls, type ProcessConfigLike } from "../flow";
 const FORCEABLE: Record<string, ReadonlySet<string>> = {
   agent: new Set(["failed", "timeout", "cancelled", "interrupted", "idle"]),
   check: new Set(["failed", "timeout", "cancelled", "running"]),
+  human_gate: new Set(["waiting"]),
 };
 
 const OPEN = new Set<string>(["running", "blocked", "waiting_gate"]);
@@ -28,6 +29,8 @@ export interface NextNeeds {
  *  `next` is shown beside the failures a person may continue past. */
 export type ForceCompleteProps = ForceOffer & {
   onOpenChange?: (open: boolean) => void;
+  /** At a gate: its pull request is still open, so the confirm says a force leaves it unmerged. */
+  prOpen?: boolean;
   next?: NextNeeds | null;
 };
 
@@ -63,8 +66,6 @@ export function forceOffer(
     withheld,
   });
   if (condition === "quarantined") return offer("Requeue the ticket first.");
-  if (latest.kind === "human_gate" && latest.status === "waiting")
-    return offer("A gate step completes only through its review.");
   if (latest.kind === "action" && latest.status !== "succeeded")
     return offer("An action step has no expected results to check.");
   if (latest.kind === "agent" && latest.status === "running")

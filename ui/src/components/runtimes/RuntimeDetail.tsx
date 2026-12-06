@@ -35,7 +35,13 @@ import {
 import { Credentials } from "./RuntimeCredentials";
 import { RuntimeMetadata } from "./RuntimeMetadata";
 import { axesOf, axisLabels, offerKey } from "./runtimeChoice";
-import { bedrockModelOf, bedrockRegionOf, isolationOf, sandboxLabelOf } from "./runtimes";
+import {
+  bedrockModelOf,
+  bedrockRegionOf,
+  isolationOf,
+  MANAGED_SLUG,
+  sandboxLabelOf,
+} from "./runtimes";
 
 export function RuntimeDetail({ runtime }: { runtime: Runtime }) {
   return (
@@ -76,7 +82,13 @@ export function RuntimeActions({
       {confirming && (
         <ConfirmDialog
           title={`Delete runtime ${runtime.slug}?`}
-          consequence={`This removes ${runtime.slug} and its stored credentials. Finished runs keep their history. Processes that use this runtime can't start new runs until they switch to another.`}
+          consequence={
+            runtime.slug === MANAGED_SLUG ? (
+              <ManagedConsequence runtime={runtime} />
+            ) : (
+              `This removes ${runtime.slug} and its stored credentials. Finished runs keep their history. Processes that use this runtime can't start new runs until they switch to another.`
+            )
+          }
           confirmLabel="Delete runtime"
           isPending={remove.isPending}
           error={remove.error}
@@ -84,17 +96,48 @@ export function RuntimeActions({
             remove.reset();
             setConfirming(false);
           }}
+          // mutateAsync, not mutate's callbacks: the refreshed list drops this runtime, the page
+          // unmounts this component, and react-query skips the callbacks of an unmounted caller.
           onConfirm={() =>
-            remove.mutate(undefined, {
-              onSuccess: () => {
+            remove.mutateAsync(undefined).then(
+              () => {
                 showFlag({ appearance: "success", title: `Deleted runtime ${runtime.slug}` });
                 onDeleted();
               },
-            })
+              () => {},
+            )
           }
         />
       )}
     </>
+  );
+}
+
+function ManagedConsequence({ runtime }: { runtime: Runtime }) {
+  const { data: projects, isPending, error } = useRuntimeProjects(runtime.id);
+  return (
+    <div className="space-y-2">
+      <p>
+        Finished runs keep their history. The Add Factorial Managed button on the Runtimes page
+        brings it back.
+      </p>
+      {isPending ? (
+        <SkeletonRows rows={2} columns={1} />
+      ) : error && !projects ? (
+        <p>Couldn't load the repositories that use it.</p>
+      ) : !projects?.length ? (
+        <p>No repositories use it.</p>
+      ) : (
+        <>
+          <p>These repositories can't start new runs until they switch to another runtime:</p>
+          <ul className="list-disc pl-5">
+            {projects.map((project) => (
+              <li key={project.id}>{project.name}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
   );
 }
 

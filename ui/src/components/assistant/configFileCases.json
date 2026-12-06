@@ -1,0 +1,14 @@
+{
+  "valid": ["agents/x/agent.yaml", "processes/process-simple.yaml", "skills/a_b-c/SKILL.md", "x"],
+  "invalid": [
+    "",
+    "../secrets.yaml",
+    "agents/../../x",
+    ".hidden",
+    "x y",
+    "agents//x",
+    "agents/x/",
+    "/x",
+    "x:3"
+  ]
+}

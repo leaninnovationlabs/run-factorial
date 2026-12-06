@@ -14,6 +14,7 @@ export function CreateSummary({
   secrets,
   hasTemplate,
   limit,
+  hours,
   problem,
   isPending,
 }: {
@@ -23,6 +24,8 @@ export function CreateSummary({
   hasTemplate: boolean;
   /** The organization's limit on the managed key. */
   limit: number | null;
+  /** Its weekly hours on that key. */
+  hours: number | null | undefined;
   /** Why the choice cannot be created; Create is disabled while there is one. */
   problem: string | null;
   isPending: boolean;
@@ -54,7 +57,7 @@ export function CreateSummary({
                 <span className="text-subtle">
                   {typeFor(choice.cli, choice.auth) === "codex_subscription"
                     ? "Nothing yet. You sign in with ChatGPT on the runtime's page after you create it."
-                    : "Nothing. Each run gets a short-lived token from the host's AWS role."}
+                    : "Nothing."}
                 </span>
               )}
             </dd>
@@ -63,7 +66,7 @@ export function CreateSummary({
         {cloud && (
           <ul className="space-y-2 text-body-sm text-subtle">
             <Note>Each project must permit this runtime before its steps can use it.</Note>
-            {managed && limit !== null && <Note>{managedLimitNote(limit)}</Note>}
+            {managed && limit !== null && <Note>{managedLimitNote(limit, hours)}</Note>}
             {!managed && !hasTemplate && <Note>Needs a template before it can run.</Note>}
           </ul>
         )}

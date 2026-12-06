@@ -11,6 +11,8 @@ import {
   choiceLabels,
   detailsFor,
   fieldsFor,
+  managedKeyMeta,
+  managedLimitNote,
   type SandboxCard,
   sandboxCardOf,
   sandboxCardOptions,
@@ -61,7 +63,8 @@ describe("the Sandbox step's one row", () => {
     choice: Choice,
     managed: ReadonlySet<string> = covered,
     limit: number | null = 5,
-  ) => sandboxCardOptions(cardStates(offered, choice).sandbox, managed, limit, choice);
+    hours?: number | null,
+  ) => sandboxCardOptions(cardStates(offered, choice).sandbox, managed, limit, choice, hours);
 
   it("maps each card to the sandbox and key it stores, and back", () => {
     const cards: [SandboxCard, Partial<Choice>][] = [
@@ -91,6 +94,33 @@ describe("the Sandbox step's one row", () => {
     expect(options[2]?.description).toBe(
       "Runs in your E2B account, with your limits and your template builds.",
     );
+  });
+
+  it("shows one card, the chosen key's, and the hours where there are weekly hours", () => {
+    const managed: Choice = { ...CHOICE, sandboxKey: "managed" };
+    const cards = (choice: Choice, hours?: number | null) =>
+      optionsFor(choice, covered, 2, hours).map((o) => o.value);
+    expect(cards(managed, 20)).toEqual(["host", "managed"]);
+    expect(cards(CHOICE, 20)).toEqual(["host", "own"]);
+    expect(cards({ ...CHOICE, auth: "subscription" }, 20)).toEqual(["managed", "own"]);
+    for (const none of [null, undefined, 0]) {
+      expect(cards(managed, none)).toEqual(["host", "managed", "own"]);
+      expect(optionsFor(managed, covered, 2, none)[1]?.description).toBe(
+        "Runs in Factorial's sandbox account. No setup. Your organization gets 2 runs at a time.",
+      );
+    }
+    expect(optionsFor(managed, covered, 2, 20)[1]?.description).toBe(
+      "Runs in Factorial's sandbox account. No setup. 20 hours a week, 2 runs at a time.",
+    );
+    expect(optionsFor(managed, covered, 1, 1)[1]?.description).toBe(
+      "Runs in Factorial's sandbox account. No setup. 1 hour a week, 1 run at a time.",
+    );
+    expect(managedLimitNote(2, 20)).toBe(
+      "20 hours a week, up to 2 runs at a time for this organization.",
+    );
+    expect(managedLimitNote(2, 0)).toBe("Up to 2 runs at a time for this organization.");
+    expect(managedKeyMeta(2, 20)).toBe("Provided by Factorial. 20 hours a week, 2 runs at a time.");
+    expect(managedKeyMeta(0, 0)).toBe("Provided by Factorial.");
   });
 
   it("disables the managed card for an authentication it does not cover, and says why", () => {

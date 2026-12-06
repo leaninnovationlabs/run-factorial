@@ -30,7 +30,7 @@ def test_every_file_of_a_fitting_variant_is_proposed():
 def test_markers_are_substituted_in_the_proposed_body():
     body = _propose(UNSTACKED).files[".factorial/agents/plan-agent/instructions.md"].body
     assert "__" not in body
-    assert "spec/<N>-<slug>" in body
+    assert "git checkout -b <your branch>" in body
 
 
 def test_a_file_records_only_the_facts_it_used():
@@ -45,7 +45,6 @@ def test_a_file_records_only_the_facts_it_used():
     proposal = _propose(UNSTACKED)
     instructions = proposal.files[".factorial/agents/plan-agent/instructions.md"]
     assert instructions.facts == {
-        "__BRANCH_PREFIX__": "spec",
         "__BASE_BRANCH__": "main",
         "__SPECS_DIR__": "specs",
     }
@@ -82,7 +81,7 @@ def test_the_spec_page_skill_arrives_declared_by_the_plan_agent(lane: str):
     assert "- spec-page" in files[".factorial/agents/plan-agent/agent.yaml"].body
 
 
-MCP_EXAMPLE = ".factorial/mcp/product-docs.yaml.example"
+MCP_EXAMPLE = ".factorial/.mcp.json.example"
 
 
 def test_a_repo_that_owns_the_plan_agent_is_still_offered_what_rides_with_it():
@@ -117,13 +116,11 @@ def test_an_agent_with_no_catalog_entry_gets_no_files_and_no_offer():
     assert component.variants == ()
 
 
-def test_withheld_variant_is_reported_with_its_reason():
+def test_lane_mismatched_variant_is_offered_unticked():
     proposal = _propose(UNSTACKED)
     build = next(c for c in proposal.components if c.name == "build-agent")
     stacked = next(v for v in build.variants if v.variant == "stacked")
-    assert stacked.offered is False
-    assert stacked.reason is not None
-    assert "targets the base branch" in stacked.reason
+    assert (stacked.offered, stacked.default_on, stacked.reason) == (True, False, None)
 
 
 def test_only_the_lane_matching_variant_contributes_a_body_when_both_are_offered():

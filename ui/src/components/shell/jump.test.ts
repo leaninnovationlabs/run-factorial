@@ -31,6 +31,15 @@ describe("jumpMatches", () => {
     expect(jump("#118")[0]?.to).toBe("/tickets/11");
   });
 
+  it("labels a text key without a hash", () => {
+    const overview = {
+      projects: [{ id: 1, name: "widgets" }],
+      tickets: [{ ticket_id: 5, project_id: 1, external_key: "REF-12", title: "Login" }],
+      done_days: 7,
+    } as unknown as OverviewResponse;
+    expect(jumpMatches("REF-12", overview, [])[0]?.label).toBe("REF-12 Login");
+  });
+
   it("finds a ticket by the words of its title, and names its project", () => {
     expect(jump("refund")).toEqual([
       { kind: "ticket", label: "#1180 Refund rounding", detail: "payments-api", to: "/tickets/12" },

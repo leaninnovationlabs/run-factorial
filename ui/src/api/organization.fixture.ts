@@ -34,6 +34,8 @@ export function organizationDetail(permissions: string[] = ADMIN_PERMISSIONS): O
     updated_at: "2026-07-01T00:00:00Z",
     role: null,
     managed_sandbox_limit: null,
+    managed_weekly_hours: null,
+    free_compute: true,
     settings: permissions.includes("org:manage") ? {} : null,
     permissions,
   };

@@ -184,6 +184,9 @@ def test_a_secret_left_in_the_services_environment_is_named() -> None:
     own loopback URL holds none worth keeping."""
     environ = {
         "FACTORIAL_GITLAB__TOKEN": "s",
+        "FACTORIAL_GITHUB_APP__PRIVATE_KEY": "s",
+        "FACTORIAL_GITHUB_APP__WEBHOOK_SECRET": "s",
+        "FACTORIAL_GITHUB_APP__CLIENT_SECRET": "s",
         "factorial_master_key": "k",
         "FACTORIAL_LOG_LEVEL": "INFO",
         "FACTORIAL_DATABASE_URL": "postgresql+asyncpg://factory:pw@db.example/factory",
@@ -195,10 +198,16 @@ def test_a_secret_left_in_the_services_environment_is_named() -> None:
 
     assert named(environ) == [
         "FACTORIAL_DATABASE_URL",
+        "FACTORIAL_GITHUB_APP__CLIENT_SECRET",
+        "FACTORIAL_GITHUB_APP__PRIVATE_KEY",
+        "FACTORIAL_GITHUB_APP__WEBHOOK_SECRET",
         "FACTORIAL_GITLAB__TOKEN",
         "factorial_master_key",
     ]
     assert named({**environ, "FACTORIAL_IMAGE_DATABASE": "internal"}) == [
+        "FACTORIAL_GITHUB_APP__CLIENT_SECRET",
+        "FACTORIAL_GITHUB_APP__PRIVATE_KEY",
+        "FACTORIAL_GITHUB_APP__WEBHOOK_SECRET",
         "FACTORIAL_GITLAB__TOKEN",
         "factorial_master_key",
     ]

@@ -26,7 +26,7 @@ from orchestrator.assistant.github_token import OrganizationTokens
 from orchestrator.assistant.items import SUMMARY_CAP, append_item
 from orchestrator.assistant.prompt import system_prompt
 from orchestrator.assistant.proposals import decline, expire_stale, record_proposal
-from orchestrator.assistant.runner import RunnerDeps, run_turn
+from orchestrator.assistant.runner import RunnerDeps, _decision, run_turn
 from orchestrator.assistant.toolbox import registry
 from orchestrator.assistant.turns import (
     RESTART_NOTICE,
@@ -1170,6 +1170,87 @@ async def test_a_decision_is_told_again_after_a_turn_that_never_reached_the_mode
     told = f'The person decided proposal P{proposal.id}: succeeded. Result: {{"landed": false}}.'
     assert limited.specs[0].message == told
     assert backend.specs[1].message == f"{told}\ndid it work?"
+
+
+async def test_an_edited_decision_tells_the_model_the_person_s_version(
+    maker: async_sessionmaker[AsyncSession], deps_with: Deps
+) -> None:
+    """The model proposed one text and the person approved another: the model must hear which,
+    or it reports its own draft as what landed."""
+    await enable_assistant(maker)
+    backend = FakeBackend([TurnDone(stop=TurnStop.END)])
+    deps = deps_with(backend)
+    first = await sent(maker, "commit it")
+    await run_turn(first.id, deps, owner=OWNER)
+    async with maker() as session:
+        proposal = await record_proposal(
+            session,
+            scope=ChatScope(
+                first.id, first.conversation_id, CHAT_OWNER, await default_organization_id(session)
+            ),
+            tool="factorial_config_commit",
+            args={
+                "project": "p",
+                "message": "Tune the tracker",
+                "edits": [{"path": ".factorial/.mcp.json", "body": "theirs\n"}],
+            },
+            preview={
+                "edited": {
+                    "by": CHAT_OWNER,
+                    "at": datetime.now(UTC).isoformat(),
+                    "fields": ["edits.0.body", "message"],
+                }
+            },
+            ttl=timedelta(hours=24),
+            now=datetime.now(UTC),
+        )
+        proposal.status = ChatProposalStatus.SUCCEEDED
+        proposal.decided_by = CHAT_OWNER
+        proposal.decided_at = datetime.now(UTC)
+        proposal.result = {"landed": True}
+        await session.commit()
+
+    later = await sent(maker, "done?", conversation_id=first.conversation_id)
+    await run_turn(later.id, deps, owner=OWNER)
+
+    assert backend.specs[1].message == (
+        f'The person decided proposal P{proposal.id}: succeeded. Result: {{"landed": true}}. '
+        "The person edited edits.0.body, message before deciding; what was decided is their "
+        'version: {"edits.0.body": "theirs\\n", "message": "Tune the tracker"}\ndone?'
+    )
+
+
+async def test_an_edited_decision_is_capped_and_keeps_its_result() -> None:
+    proposal = ChatProposal(
+        id=7,
+        tool="factorial_config_commit",
+        args={"content": "x" * (2 * SUMMARY_CAP)},
+        preview={"edited": {"by": CHAT_OWNER, "at": "", "fields": ["content"]}},
+        status=ChatProposalStatus.SUCCEEDED,
+        decided_by=CHAT_OWNER,
+        result={"landed": True},
+    )
+
+    line = _decision(proposal)
+
+    assert len(line) == SUMMARY_CAP
+    assert 'Result: {"landed": true}.' in line
+    assert "The person edited content before deciding" in line
+
+
+async def test_an_edited_proposal_that_expired_was_decided_by_no_one() -> None:
+    """Its version was never decided, so the model must not hear that it was."""
+    proposal = ChatProposal(
+        id=7,
+        tool="factorial_ticket_create",
+        args={"title": "Theirs"},
+        preview={"edited": {"by": CHAT_OWNER, "at": "", "fields": ["title"]}},
+        status=ChatProposalStatus.EXPIRED,
+        decided_by=None,
+        result=None,
+    )
+
+    assert _decision(proposal) == "The person decided proposal P7: expired."
 
 
 async def _waiting_on_a_lock(maker: async_sessionmaker[AsyncSession]) -> bool:

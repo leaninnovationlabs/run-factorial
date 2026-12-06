@@ -49,13 +49,12 @@ import { BranchNotice, branchState } from "./BranchNotice";
 import { ConfigGallery, type GalleryChoice, type GalleryMode } from "./ConfigGallery";
 import { ConfigHistory } from "./ConfigHistory";
 import { LaneView } from "./LaneView";
-import { withLaneName } from "./laneName";
 import { ProcessEditorBody } from "./ProcessEditorBody";
 import { hasPendingEdits } from "./pendingEdits";
-import { withRuntimeLine } from "./runtimeLine";
+import { processFilePath, RuntimeSwitch } from "./RuntimeSwitch";
 import { permitting } from "./runtimePermit";
 import { SyncResults } from "./SyncResults";
-import { useEditorDraft } from "./useEditorDraft";
+import { useEditorDraft, useFileHandoff } from "./useEditorDraft";
 
 /**
  * The whole process-config section: one tab per lane, each with the graph, agents, skills and MCP
@@ -85,14 +84,17 @@ export function ProcessSection({
   project,
   branch,
   notConnected = false,
+  unreachable,
   onFullPage,
   actionsSlot,
 }: {
   project: ProjectDetail;
   branch?: ReadinessItem;
-  /** The project has no GitHub connection: nothing can read the branch, sync or commit, so the
-   *  section says that once, with where to connect, and Edit and Sync wait for it. */
+  /** The project has no working GitHub connection: nothing can read the branch, sync or commit,
+   *  so the section says that once, with where to fix it, and Edit and Sync wait for it. */
   notConnected?: boolean;
+  /** Why a stored connection does not work: GitHub's refusal, said in the notice. */
+  unreachable?: ReadinessItem;
   /** Told when the editor opens and closes, so the page can hand it the whole content area. */
   onFullPage?: (on: boolean) => void;
   /** The page header's actions, where Edit config and Sync config go: they act on every lane, so
@@ -167,6 +169,7 @@ export function ProcessSection({
     setEditing(false);
     setOpening(null);
     setFileToOpen(null);
+    setLineToOpen((previous) => ({ line: null, opened: previous.opened }));
     setHanded(null);
   }
 
@@ -200,12 +203,47 @@ export function ProcessSection({
   // The builder commits to the branch, so with none, or one it will not build on, an editor would
   // only end in a refused commit: the notice says how to fix the branch, and Edit waits for it.
   const editBlocked = notConnected
-    ? NOT_CONNECTED_BLOCK
+    ? unreachable
+      ? "Fix the GitHub connection first"
+      : "Connect GitHub first"
     : state === "missing"
       ? "Create the branch first"
       : state === "unknown-head"
         ? "Adopt the head first"
         : undefined;
+  /** A config file a reply linked to (`?file=`), with its line. `opened` counts them, so a link
+   *  followed while the editor is open starts it afresh on that file. */
+  const fileHandoff = useFileHandoff();
+  const [lineToOpen, setLineToOpen] = useState<{ line: number | null; opened: number }>({
+    line: null,
+    opened: 0,
+  });
+  const fileEditable = !notConnected && !(canManage && editBlocked);
+  // Drafts key on the lane, so another lane's edits survive; still, the editor leaves them for
+  // this one, and the person should know before it does.
+  const unsavedElsewhere =
+    canManage && fileHandoff.file !== null
+      ? [null, ...project.processes.map((entry) => entry.process_key)].find(
+          (key) => key !== processKey && hasPendingEdits(project.id, key),
+        )
+      : undefined;
+
+  function takeFile() {
+    const { file, line } = fileHandoff;
+    if (!file) return;
+    setOpening(null);
+    setHanded(null);
+    setFileToOpen(file);
+    setLineToOpen((previous) => ({ line, opened: previous.opened + 1 }));
+    setEditingKey(processKey);
+    setEditing(true);
+    fileHandoff.done();
+  }
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a file arriving is the event
+  useEffect(() => {
+    if (fileHandoff.file && fileEditable && unsavedElsewhere === undefined) takeFile();
+  }, [fileHandoff.file, fileHandoff.line, fileEditable]);
+
   // Nothing to show and nothing to edit onto: the gallery is the section until a branch exists.
   const forced = canManage && state === "missing" && project.processes.length === 0;
   const mode: GalleryMode | null = forced ? "branch-missing" : gallery;
@@ -243,28 +281,13 @@ export function ProcessSection({
   }, [editing]);
 
   /** Imports what the gallery picked, committed as it stands: every lane of a template under the
-   *  name it takes by default and on the runtime picked, or the default branch's folder. A lane
-   *  opens in the editor afterwards for anything to change. */
+   *  name it takes by default and on the runtime picked. A lane opens in the editor afterwards
+   *  for anything to change. */
   async function importChoice(choice: GalleryChoice) {
-    const fromBranch = choice.kind === "default-branch";
-    // Lanes already synced came from the default branch; an empty branch would retire them at
-    // the next sync, so a template's lanes are added beside a copy of them instead.
-    const seedFrom =
-      mode !== "branch-missing"
-        ? null
-        : fromBranch || project.processes.length > 0
-          ? "default_branch"
-          : "empty";
-    const processes =
-      choice.kind === "template"
-        ? choice.lanes.map((lane) => ({
-            name: lane.name,
-            content: withRuntimeLine(withLaneName(lane.yaml, lane.name), choice.runtime),
-          }))
-        : [];
+    const processes = choice.lanes;
     permits.reset();
     try {
-      await importer.mutateAsync({ seed: seedFrom, processes });
+      await importer.mutateAsync({ seed: mode === "branch-missing", processes });
     } catch {
       // The failure is drawn from `importer.error`. Most likely the branch appeared meanwhile, or
       // some lanes landed before one failed: re-read it, so the section shows what is there.
@@ -274,12 +297,10 @@ export function ProcessSection({
     }
     // Only once every lane landed: a failed import must not leave a permit behind. A refusal here
     // is drawn from `permits.error`, and the lanes stay.
-    if (choice.kind === "template" && choice.permit.length > 0) {
+    if (choice.permit.length > 0) {
       await permits.mutateAsync(permitting(choice.permit)).catch(() => {});
     }
     setGallery(null);
-    // A copy of the default branch commits nothing of its own, so it is synced here.
-    if (fromBranch) sync.mutate(null);
     const [first] = processes;
     if (first) setProcess(first.name);
   }
@@ -303,7 +324,7 @@ export function ProcessSection({
       canManage={canManage}
       sync={sync}
       onReview={review}
-      editBlocked={notConnected ? undefined : editBlocked}
+      editBlocked={editBlocked}
       notConnected={notConnected}
       hasLane={hasLane}
       pendingNew={pendingNew}
@@ -325,7 +346,7 @@ export function ProcessSection({
   const notices = (
     <>
       {notConnected ? (
-        <NotConnectedNotice project={project} canManage={canManage} />
+        <NotConnectedNotice project={project} canManage={canManage} unreachable={unreachable} />
       ) : (
         <BranchNotice
           row={state === "checking" ? undefined : branch}
@@ -352,6 +373,7 @@ export function ProcessSection({
         </SectionMessage>
       )}
       <SyncMessages
+        projectId={project.id}
         sync={sync}
         error={syncError}
         headNoticeShown={state === "unknown-head"}
@@ -375,12 +397,13 @@ export function ProcessSection({
         // to scroll inside.
         <div className="absolute inset-0 z-10 bg-surface">
           <ProcessEditorBody
-            key={handed?.taken ?? 0}
+            key={`${handed?.taken ?? 0}-${lineToOpen.opened}`}
             project={project}
             processKey={editingKey}
             initialText={opening?.text}
             initialTitle={opening?.title}
             initialFile={fileToOpen ?? undefined}
+            initialLine={lineToOpen.line ?? undefined}
             initialDraft={handed?.draft}
             readOnly={!canManage}
             heading={{
@@ -401,14 +424,22 @@ export function ProcessSection({
           />
         </div>
       ) : mode ? (
-        <ConfigGallery
-          project={project}
-          mode={mode}
-          busy={importer.isPending || permits.isPending}
-          error={importer.error}
-          onImport={importChoice}
-          onCancel={forced ? undefined : () => showGallery(null)}
-        />
+        <>
+          {mode === "branch-missing" && project.processes.length > 0 && (
+            <SectionMessage appearance="warning" className="mx-4 mt-3">
+              This project's processes are not on a factorial branch. The new branch starts empty,
+              so they retire at the next sync.
+            </SectionMessage>
+          )}
+          <ConfigGallery
+            project={project}
+            mode={mode}
+            busy={importer.isPending || permits.isPending}
+            error={importer.error}
+            onImport={importChoice}
+            onCancel={forced ? undefined : () => showGallery(null)}
+          />
+        </>
       ) : (
         <>
           {actionsSlot === undefined ? (
@@ -421,7 +452,9 @@ export function ProcessSection({
               {notices}
               <p className="p-4 text-body text-subtle">
                 {notConnected && canManage && hasPendingEdits(project.id, null)
-                  ? "No process yet. Your draft is kept for when GitHub is connected."
+                  ? unreachable
+                    ? "No process yet. Your draft is kept for when the GitHub connection works."
+                    : "No process yet. Your draft is kept for when GitHub is connected."
                   : !canManage || editBlocked
                     ? "No process yet."
                     : hasPendingEdits(project.id, null)
@@ -536,6 +569,16 @@ export function ProcessSection({
           }}
         />
       )}
+      {fileHandoff.file && fileEditable && unsavedElsewhere !== undefined && (
+        <ConfirmDialog
+          title={`Leave your unsaved edits to ${unsavedElsewhere ?? "the new process"}?`}
+          consequence={`The editor opens ${fileHandoff.file} on ${processKey ?? "the new process"}. Your edits stay saved as a draft of their own process.`}
+          confirmLabel="Open the file"
+          appearance="warning"
+          onConfirm={takeFile}
+          onCancel={fileHandoff.done}
+        />
+      )}
       {canManage && handoff.draft && replacing && (
         <ConfirmDialog
           title={`Replace your unsaved edits to ${handoff.lane ?? "the new process"}?`}
@@ -573,10 +616,11 @@ function ConfigActions({
   sync: ReturnType<typeof useSyncProcessVersions>;
   /** Present while the head is a direct push someone can review and adopt. */
   onReview?: () => void;
-  /** Why Edit is shut: the branch it would commit to is missing or refused. */
+  /** Why Edit is shut: no working connection, or the branch it would commit to is missing or
+   *  refused. */
   editBlocked?: string;
-  /** No GitHub connection: Edit and Sync are shut, and the notice under them says why once
-   *  rather than a reason beside each button. */
+  /** No working GitHub connection: Edit and Sync are shut, and the notice under them says why
+   *  once rather than a reason beside each button. */
   notConnected: boolean;
   /** A lane is synced. Without one a project can still sync, because the repo may have one. */
   hasLane: boolean;
@@ -596,7 +640,7 @@ function ConfigActions({
         Config is fetched from the <Code>factorial</Code> branch.
       </span>
       {!canManage && hasLane && (
-        <Button disabledReason={notConnected ? NOT_CONNECTED_BLOCK : undefined} onClick={onEdit}>
+        <Button disabledReason={notConnected ? editBlocked : undefined} onClick={onEdit}>
           View config
         </Button>
       )}
@@ -611,13 +655,17 @@ function ConfigActions({
           {/* A drafted new lane beside lanes that already run has no tab of its own, so this is the
           only way back to it. */}
           {hasLane && pendingNew && (
-            <Button disabledReason={editBlocked} isDisabled={notConnected} onClick={onResumeNew}>
+            <Button
+              disabledReason={notConnected ? undefined : editBlocked}
+              isDisabled={notConnected}
+              onClick={onResumeNew}
+            >
               Edit and finalize new process
             </Button>
           )}
           <Button
             appearance={pending ? "primary" : "default"}
-            disabledReason={editBlocked}
+            disabledReason={notConnected ? undefined : editBlocked}
             isDisabled={notConnected}
             onClick={onEdit}
           >
@@ -637,34 +685,52 @@ function ConfigActions({
   );
 }
 
-const NOT_CONNECTED_BLOCK = "Connect GitHub first";
-
 /** Why nothing here works yet, said once with its fix: the process config lives on a branch of
- *  the repository, and without a connection Factorial can read, sync and commit none of it. */
+ *  the repository, and without a working connection Factorial can read, sync and commit none of
+ *  it. */
 function NotConnectedNotice({
   project,
   canManage,
+  unreachable,
 }: {
   project: ProjectDetail;
   canManage: boolean;
+  unreachable?: ReadinessItem;
 }) {
+  const gitSource = configurationHref(project.id, "repository-setup");
   return (
     <div className="border-b border-default p-4">
       <SectionMessage
         appearance="error"
-        title="Connect this project to GitHub"
+        title={
+          unreachable
+            ? "Fix the GitHub connection before you edit the process"
+            : "Connect this project to GitHub"
+        }
         actions={[
           ...(canManage
-            ? [{ text: "Connect GitHub", to: configurationHref(project.id, "ticket-source") }]
+            ? [{ text: unreachable ? "Open Git source" : "Connect GitHub", to: gitSource }]
             : []),
-          { text: "GitHub App guide", href: `${DOCS}/github-app/` },
+          ...(unreachable ? [] : [{ text: "GitHub App guide", href: `${DOCS}/github-app/` }]),
         ]}
       >
-        Factorial reads the process config from the <Code>factorial</Code> branch of{" "}
-        <Code>{project.github_repo}</Code>, and this project has no GitHub connection yet. Connect
-        it with a GitHub App or a token under Settings, Tickets. Then sync a process, or write one
-        with Edit config.
-        {!canManage && " Ask a project admin to connect it."}
+        {unreachable ? (
+          <>
+            Factorial reads and commits the process config on the <Code>factorial</Code> branch of{" "}
+            <Code>{project.github_repo}</Code>, and GitHub refuses this project's connection:{" "}
+            <ServerText text={unreachable.summary} />. Fix it under Settings, Git source, then edit
+            the process here.
+            {!canManage && " Ask a project admin to fix it."}
+          </>
+        ) : (
+          <>
+            Factorial reads the process config from the <Code>factorial</Code> branch of{" "}
+            <Code>{project.github_repo}</Code>, and this project has no GitHub connection yet.
+            Connect it with a GitHub App or a token under Settings, Git source. Then sync a process,
+            or write one with Edit config.
+            {!canManage && " Ask a project admin to connect it."}
+          </>
+        )}
       </SectionMessage>
     </div>
   );
@@ -677,6 +743,7 @@ interface Dismissal {
 
 /** What the last sync, or adoption, had to say. */
 function SyncMessages({
+  projectId,
   sync,
   error,
   headNoticeShown,
@@ -684,6 +751,7 @@ function SyncMessages({
   synced,
   adopted,
 }: {
+  projectId: number;
   sync: ReturnType<typeof useSyncProcessVersions>;
   /** The sync's failure while the snapshot it failed on is still the one shown. */
   error: unknown;
@@ -695,8 +763,10 @@ function SyncMessages({
   adopted: Dismissal;
 }) {
   const canRuntimes = useCan("runtimes:manage");
+  const canManage = useCan("projects:manage");
   const refusal = error instanceof ApiError ? error : null;
   const missing = refusal?.code === "runtime_missing" ? refusal.missingRuntimes : null;
+  const firstMissing = missing ? Object.keys(missing)[0] : undefined;
   return (
     <div className="space-y-3 border-b border-default p-4 empty:hidden">
       {refusal?.code === "unknown_head" && headNoticeShown ? null : missing && canRuntimes ? (
@@ -706,11 +776,27 @@ function SyncMessages({
           actions={[
             {
               text: "Add the runtime",
-              to: `/runtimes/new${missing[0] ? `?slug=${encodeURIComponent(missing[0])}` : ""}`,
+              to: `/runtimes/new${firstMissing ? `?slug=${encodeURIComponent(firstMissing)}` : ""}`,
             },
           ]}
         >
           <ServerText text={refusal?.message ?? ""} />
+          {canManage && (
+            <div className="mt-3 space-y-3">
+              {Object.entries(missing).flatMap(([slug, processKeys]) =>
+                processKeys.map((processKey) => (
+                  <RuntimeSwitch
+                    key={processKey}
+                    projectId={projectId}
+                    processKey={processKey}
+                    path={processFilePath(processKey)}
+                    missingSlug={slug}
+                    onSwitched={() => sync.mutate(null)}
+                  />
+                )),
+              )}
+            </div>
+          )}
         </SectionMessage>
       ) : (
         <ErrorMessage error={error} />

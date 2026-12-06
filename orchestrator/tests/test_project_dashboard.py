@@ -874,3 +874,32 @@ async def test_every_card_and_section_counts_only_the_window(async_session: Asyn
         out.lifetime.tickets.exited,
     ) == (4, 2, 1)
     assert out.lifetime.spend.cost_usd == Decimal("27.00")
+
+
+async def test_a_forced_gate_is_no_review_decision(async_session: AsyncSession) -> None:
+    """Force complete moved the ticket on without a review, so the gate's decision figures
+    leave it out."""
+    project = await seed_project(async_session)
+    ticket = await seed_ticket(async_session, project, step="review")
+    t0 = datetime.now(UTC) - timedelta(days=2)
+    reviewed, forced = (
+        make_run(
+            ticket.id,
+            "review",
+            attempt,
+            cost=None,
+            kind=StepKind.HUMAN_GATE,
+            status=StepRunStatus.APPROVED,
+            source=None,
+            tokens=None,
+            started_at=t0 + timedelta(hours=12 * attempt),
+            took=timedelta(hours=wait),
+        )
+        for attempt, wait in ((1, 1), (2, 10))
+    )
+    forced.forced_by = "op@example.com"
+    async_session.add_all([reviewed, forced])
+    await async_session.flush()
+
+    _, gate_waits = await step_medians(async_session, project.id, since=t0)
+    assert [(g.step, g.runs, g.max_seconds) for g in gate_waits] == [("review", 1, 3600.0)]

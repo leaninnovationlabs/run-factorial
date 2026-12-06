@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import uuid
 from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 
 import pytest
 from alembic import command
@@ -29,7 +31,7 @@ from testcontainers.community.postgres import PostgresContainer
 
 from orchestrator.api import wakes
 from orchestrator.secrets.crypto import load_keyring
-from orchestrator.settings import get_settings
+from orchestrator.settings import Settings, get_settings
 from tests.api_harness import (
     TOKEN,
     SeededChatTurn,
@@ -40,6 +42,9 @@ from tests.api_harness import (
 )
 from tests.paths import REPO_ROOT
 from tests.reconcile_world import World, _build_world
+
+# A developer's own .env (billing on, live keys) would otherwise decide what every test sees.
+Settings.model_config["env_file"] = None
 
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 MIGRATIONS = REPO_ROOT / "orchestrator" / "migrations"
@@ -60,14 +65,18 @@ def database_url(postgres_container: PostgresContainer) -> str:
     return postgres_container.get_connection_url()
 
 
-@pytest.fixture(scope="session")
-def alembic_config(database_url: str) -> Config:
+def _alembic_config(url: str) -> Config:
     cfg = Config(str(ALEMBIC_INI))
     # script_location in the ini is relative to the repo root; make it absolute so the tests
     # do not depend on pytest's working directory.
     cfg.set_main_option("script_location", str(MIGRATIONS))
-    cfg.set_main_option("sqlalchemy.url", database_url)
+    cfg.set_main_option("sqlalchemy.url", url)
     return cfg
+
+
+@pytest.fixture(scope="session")
+def alembic_config(database_url: str) -> Config:
+    return _alembic_config(database_url)
 
 
 @pytest.fixture(scope="session")
@@ -88,27 +97,74 @@ async def engine(migrated_database: str) -> AsyncIterator[AsyncEngine]:
         await engine.dispose()
 
 
+async def _admin(database_url: str, statement: str) -> None:
+    admin = create_async_engine(database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin.connect() as connection:
+            await connection.execute(text(statement))
+    finally:
+        await admin.dispose()
+
+
 @pytest.fixture(scope="session")
-async def migration_database(database_url: str) -> AsyncIterator[tuple[Config, AsyncEngine]]:
-    """A second database on the same container, for tests that downgrade.
+async def template_database(database_url: str) -> str:
+    """A migrated database that nothing connects to, so `CREATE DATABASE ... TEMPLATE` can copy
+    it: Postgres refuses to copy a template with an open connection."""
+    await _admin(database_url, "CREATE DATABASE template_migrated")
+    url = make_url(database_url).set(database="template_migrated")
+    cfg = _alembic_config(url.render_as_string(hide_password=False))
+    await asyncio.to_thread(command.upgrade, cfg, "head")
+    return "template_migrated"
+
+
+@asynccontextmanager
+async def _cloned_database(database_url: str, template: str) -> AsyncIterator[str]:
+    name = f"isolated_{uuid.uuid4().hex[:12]}"
+    await _admin(database_url, f"CREATE DATABASE {name} TEMPLATE {template}")
+    try:
+        yield make_url(database_url).set(database=name).render_as_string(hide_password=False)
+    finally:
+        await _admin(database_url, f"DROP DATABASE {name} WITH (FORCE)")
+
+
+@pytest.fixture
+async def isolated_database(database_url: str, template_database: str) -> AsyncIterator[str]:
+    """An empty migrated database of the test's own. A worker tick claims every leasable ticket
+    in its database, and the session's shared one holds every earlier test's tickets: enough
+    foreign passes push a `run_forever` test past its bounded waits (#564)."""
+    async with _cloned_database(database_url, template_database) as url:
+        yield url
+
+
+@pytest.fixture
+async def isolated_maker(isolated_database: str) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    engine = create_async_engine(isolated_database, poolclass=NullPool)
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+async def isolated_world(isolated_maker: async_sessionmaker[AsyncSession]) -> World:
+    return await _build_world(isolated_maker)
+
+
+@pytest.fixture(scope="session")
+async def migration_database(
+    database_url: str, template_database: str
+) -> AsyncIterator[tuple[Config, AsyncEngine]]:
+    """A database of its own on the same container, for tests that downgrade.
 
     A downgrade on the shared database refuses while any test's committed rows use a value it
     removes, so the round trips run here and no test depends on sorting after them.
     """
-    admin = create_async_engine(database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT")
-    async with admin.connect() as connection:
-        await connection.execute(text("CREATE DATABASE migrations"))
-    await admin.dispose()
-    url = make_url(database_url).set(database="migrations").render_as_string(hide_password=False)
-    cfg = Config(str(ALEMBIC_INI))
-    cfg.set_main_option("script_location", str(MIGRATIONS))
-    cfg.set_main_option("sqlalchemy.url", url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
-    engine = create_async_engine(url, poolclass=NullPool)
-    try:
-        yield cfg, engine
-    finally:
-        await engine.dispose()
+    async with _cloned_database(database_url, template_database) as url:
+        engine = create_async_engine(url, poolclass=NullPool)
+        try:
+            yield _alembic_config(url), engine
+        finally:
+            await engine.dispose()
 
 
 @pytest.fixture

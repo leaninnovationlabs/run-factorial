@@ -1,6 +1,16 @@
-import { type ReactNode, type RefObject, useId } from "react";
+import { type ReactNode, type RefObject, useId, useState } from "react";
 import type { ProcessTemplate, ProcessValidateResult } from "../../api/types";
-import { Button, DropdownMenu, Icon } from "../ui";
+import {
+  Button,
+  cx,
+  DiffBlock,
+  Drawer,
+  DropdownMenu,
+  ErrorMessage,
+  Icon,
+  Pressable,
+  Spinner,
+} from "../ui";
 import type { CommitButtonState } from "./commitGate";
 
 export type EditorHeading = {
@@ -30,23 +40,26 @@ const FILE_MENU_OFFERED: boolean = false;
  *  `readOnly` keeps the way back alone.
  *
  *  The verdict chip is the process file's own check, made as it is typed. Validate is the whole
- *  draft's: every edited, new and deleted file, judged as a commit would judge it. */
+ *  draft's: every edited, new and deleted file, judged as a commit would judge it. A verdict with
+ *  something to show is a button to the validation issues; "Valid config" has none, and is words. */
 export function EditorActions({
   readOnly = false,
   heading,
   commitButton,
   onCommit,
   onValidate,
+  onShowIssues,
   validating = false,
   unpermittedSlugs,
   onPermitAndCommit,
   text,
-  checkingValidity,
   verdict,
   editedCount,
   unchanged,
   changed,
   onDiscard,
+  onReviewChanges,
+  deleting = [],
   templates,
   onTemplate,
   onCopy,
@@ -59,13 +72,14 @@ export function EditorActions({
   onCommit: () => void;
   /** Runs the commit's own checks on every file of the draft, and commits nothing. */
   onValidate?: () => void;
+  /** Opens the validation issues at the first one. */
+  onShowIssues?: () => void;
   validating?: boolean;
   /** E2B runtimes the config names that the project has not permitted. */
   unpermittedSlugs: string[];
   onPermitAndCommit: () => void;
   /** The process text. */
   text: string;
-  checkingValidity: boolean;
   verdict: ProcessValidateResult | undefined;
   /** Files with edits the next commit carries, the process file among them. */
   editedCount: number;
@@ -74,6 +88,10 @@ export function EditorActions({
   /** Anything Discard edits would undo: the text, an edited body, a moved tick. */
   changed: boolean;
   onDiscard: () => void;
+  /** The commit's every file as one unified diff. */
+  onReviewChanges?: () => Promise<string>;
+  /** Paths the commit deletes. */
+  deleting?: string[];
   templates: ProcessTemplate[];
   /** Replaces the process text with a template's process. */
   onTemplate: (template: string) => void;
@@ -167,18 +185,19 @@ export function EditorActions({
                 Validate
               </Button>
             )}
-            {text.trim() && !checkingValidity && verdict && (
-              // Plain words at a button's height, so the row reads as one; the icon carries the verdict.
-              <span className="inline-flex h-8 items-center gap-1.5 rounded-md border border-default px-3 text-body text-default">
-                {verdict.valid && !verdict.warnings.length ? (
-                  <Icon glyph="status-success" className="text-icon-success" />
-                ) : verdict.valid ? (
-                  <Icon glyph="status-warning" className="text-icon-warning" />
-                ) : (
-                  <Icon glyph="status-error" className="text-icon-danger" />
-                )}
-                {verdictLabel}
-              </span>
+            {text.trim() && verdict && (
+              <VerdictChip
+                verdict={verdict}
+                label={verdictLabel ?? ""}
+                onShowIssues={onShowIssues}
+              />
+            )}
+            {onReviewChanges && (
+              <ReviewChanges
+                load={onReviewChanges}
+                deleting={deleting}
+                disabled={unchanged && !changed}
+              />
             )}
             {changed && (
               <Button iconBefore="undo" onClick={onDiscard}>
@@ -228,5 +247,97 @@ export function EditorActions({
         />
       )}
     </div>
+  );
+}
+
+/** The verdict at a button's height, so the row reads as one; the icon carries it. The last
+ *  verdict stays while the next check runs, so the row keeps still. */
+function VerdictChip({
+  verdict,
+  label,
+  onShowIssues,
+}: {
+  verdict: ProcessValidateResult;
+  label: string;
+  onShowIssues?: () => void;
+}) {
+  const clean = verdict.valid && verdict.warnings.length === 0;
+  const face = "inline-flex h-8 items-center gap-1.5 px-3 text-body";
+  const icon = clean ? (
+    <Icon glyph="status-success" className="text-icon-success" />
+  ) : verdict.valid ? (
+    <Icon glyph="status-warning" className="text-icon-warning" />
+  ) : (
+    <Icon glyph="status-error" className="text-icon-danger" />
+  );
+  if (clean || !onShowIssues)
+    return (
+      <span className={cx(face, "rounded-md border border-default text-default")}>
+        {icon}
+        {label}
+      </span>
+    );
+  return (
+    <Pressable className={face} onClick={onShowIssues}>
+      {icon}
+      {label}
+    </Pressable>
+  );
+}
+
+type Review =
+  | { state: "loading" }
+  | { state: "done"; diff: string }
+  | { state: "failed"; error: unknown };
+
+/** "Review changes": the whole draft as one read-only diff, before Commit. */
+function ReviewChanges({
+  load,
+  deleting,
+  disabled,
+}: {
+  load: () => Promise<string>;
+  deleting: string[];
+  disabled: boolean;
+}) {
+  const [review, setReview] = useState<Review | null>(null);
+  function open() {
+    setReview({ state: "loading" });
+    load().then(
+      (diff) => setReview({ state: "done", diff }),
+      (error: unknown) => setReview({ state: "failed", error }),
+    );
+  }
+  return (
+    <>
+      <Button aria-disabled={disabled || undefined} onClick={disabled ? undefined : open}>
+        Review changes
+      </Button>
+      {review && (
+        <Drawer title="Review changes" width="wide" onClose={() => setReview(null)}>
+          {review.state === "loading" ? (
+            <Spinner />
+          ) : review.state === "failed" ? (
+            <ErrorMessage
+              error={review.error}
+              title="Factorial couldn't read the repository's copy of a file"
+            />
+          ) : (
+            <div className="space-y-3">
+              {review.diff && (
+                <DiffBlock
+                  text={review.diff}
+                  label="Changes in the next commit"
+                  isCopyable={false}
+                />
+              )}
+              {deleting.length > 0 && (
+                <p className="text-body-sm text-subtle">Deleted: {deleting.join(", ")}</p>
+              )}
+            </div>
+          )}
+        </Drawer>
+      )}
+    </>
   );
 }

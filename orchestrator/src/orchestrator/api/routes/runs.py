@@ -38,6 +38,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
 from orchestrator.access import Permission
+from orchestrator.adapters.registry import project_forge
 from orchestrator.api.access import needs
 from orchestrator.api.activity import parse_activity
 from orchestrator.api.auth import CallerDep, PersonDep, PrincipalDep
@@ -85,8 +86,6 @@ from orchestrator.db.models import (
     StepRun,
     StepRunStatus,
     Ticket,
-    TicketSource,
-    TicketSourceKind,
     TicketStatus,
     current_runs,
 )
@@ -99,6 +98,8 @@ from orchestrator.events.outputs import (
 )
 from orchestrator.events.previews import (
     MAX_AWAKE_WORKSPACES,
+    PREVIEW_NO_HOURS,
+    PREVIEW_NO_PLAN,
     awake_inspect_shells,
     awake_workspaces,
     change_request_by_key,
@@ -121,6 +122,7 @@ from orchestrator.events.workspaces import (
     KeptWorkspaces,
     kept_workspaces,
 )
+from orchestrator.forge.host import github_host
 from orchestrator.settings import Settings
 from orchestrator.worker.completions import CompletionAnswer, completion_outcome
 from orchestrator.worker.gate_conflicts import (
@@ -436,6 +438,11 @@ async def _preview_out(
         urls=[PreviewLinkOut(service=service, url=url) for service, url in links],
         status=status_now,
         reason=reason if isinstance(reason, str) and reason else None,
+        code=latest.details.get("code")
+        if status_now == "failed"
+        and latest is not None
+        and latest.details.get("code") in (PREVIEW_NO_HOURS, PREVIEW_NO_PLAN)
+        else None,
         served_by_runtime=served,
         # A quarantined ticket refuses a Start, so the dashboard must not start one by itself.
         startable=served
@@ -482,8 +489,7 @@ async def get_run_outputs(
         project = (
             await session.execute(select(Project).where(Project.id == ticket.project_id))
         ).scalar_one()
-        source = await session.get(TicketSource, ticket.ticket_source_id)
-        gitlab = source is not None and source.kind == TicketSourceKind.GITLAB
+        gitlab = await project_forge(session, project) == "gitlab"
         repo = project.github_repo
         entries.extend(
             _file_out(selected, row, repo, settings, gitlab=gitlab, project=project)
@@ -517,7 +523,8 @@ def _blob_url(
             commit,
             path,
         )
-    return f"https://github.com/{repo}/blob/{commit}/{quote(path)}"
+    origin = github_host(project.settings if project is not None else None).web_origin
+    return f"{origin}/{repo}/blob/{commit}/{quote(path)}"
 
 
 def _file_out(
@@ -543,7 +550,8 @@ def _file_out(
                 group_url = f"{gitlab_origin(settings_bag)}/{repo}/-/tree/{selected.commit}"
                 group_url += f"/{quote(selected.folder)}" if selected.folder else ""
             else:
-                group_url = f"https://github.com/{repo}/tree/{selected.commit}"
+                origin = github_host(project.settings if project is not None else None).web_origin
+                group_url = f"{origin}/{repo}/tree/{selected.commit}"
                 group_url += f"/{quote(selected.folder)}" if selected.folder else ""
         token = settings.api_token.get_secret_value()
         if selected.blob and token and not too_large:
@@ -606,7 +614,9 @@ async def put_run_preview(
 
 
 #: What a session view's park records beside its `ViewClosed` code, for the dashboard to word it.
-_VIEW_CLOSED_PARAMS: Final = frozenset({"closed_by", "limit_seconds", "after_seconds", "limit"})
+_VIEW_CLOSED_PARAMS: Final = frozenset(
+    {"closed_by", "limit_seconds", "after_seconds", "limit", "resets_at"}
+)
 
 _AWAKE_CAP: Final = (
     f"{MAX_AWAKE_WORKSPACES} previews and open sessions are already running. Stop one first."

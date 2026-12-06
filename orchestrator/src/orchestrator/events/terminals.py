@@ -57,7 +57,7 @@ log = logging.getLogger(__name__)
 AdmissionKind = Literal["session", "inspect"]
 
 SWITCHED_OFF: Final = "The terminal is switched off on this Factorial install."
-PARKED: Final = "This session is paused. Press Resume session, or open the session read-only."
+PARKED: Final = "This session is paused. Press Open session to continue it."
 NO_TARGET: Final = "This run has no terminal."
 READ_ONLY_VIEW: Final = "An open session is read-only."
 READ_ONLY_MOVED: Final = "The ticket has moved past this step, so this session is read-only."

@@ -192,6 +192,11 @@ _AWAKE_AT_MOST: Final = timedelta(hours=1)
 #: Workspaces a preview or an inspect shell keeps awake at once, per deployment.
 MAX_AWAKE_WORKSPACES: Final = 3
 
+#: `preview_failed.code` of a start refused for hours.
+PREVIEW_NO_HOURS: Final = "no_hours"
+#: `preview_failed.code` of a start refused for no trial or subscription.
+PREVIEW_NO_PLAN: Final = "no_plan"
+
 
 async def preview_lifecycle(
     session: AsyncSession, run: StepRun

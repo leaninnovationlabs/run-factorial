@@ -5,7 +5,9 @@ A proposal stores the arguments its twin was called with, as JSON, and a card in
 conversation. Approve runs those arguments once, through the `run_*` function behind the MCP
 write tool, as `Actor.chat`: the services the dashboard's buttons call, so a refusal reads the
 same on every surface. The approval is committed before anything runs, so a second click finds
-it decided even while the first is still running. Decline and expiry run nothing.
+it decided even while the first is still running. Decline and expiry run nothing. An edit
+(`mcp_server/chat/edits.py`) replaces the stored arguments only once the twin's check passes on
+them, so Approve still runs what the card shows.
 
 Lock order is the one `items.lock_conversation` names: the conversation's row first, then the
 proposal's.
@@ -25,7 +27,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.api.services.actor import Actor
-from orchestrator.api.services.assistant_settings import load_assistant_settings
+from orchestrator.api.services.assistant_settings import (
+    load_assistant_settings,
+    managed_access_refused,
+)
 from orchestrator.api.services.errors import Conflict, NotFound, ServiceError, render
 from orchestrator.api.services.organizations import conversation_organization_id
 from orchestrator.assistant.items import (
@@ -59,17 +64,21 @@ from orchestrator.mcp_server.tools.controls import (
     run_ticket_unblock,
 )
 from orchestrator.mcp_server.tools.tickets import run_ticket_create
+from orchestrator.plans import Plans, load_plans
+from orchestrator.settings import ManagedModel
 
 __all__ = [
     "EXECUTORS",
     "Expired",
     "Unrunnable",
     "approve",
+    "decidable",
     "decline",
     "expire_stale",
     "outcome_line",
     "proposal_organization_id",
     "record_proposal",
+    "redraw",
 ]
 
 #: Each write tool's body, as both surfaces call it: the tool's own arguments after `tc, actor`.
@@ -162,7 +171,7 @@ async def record_proposal(
     )
     session.add(proposal)
     await session.flush()
-    await _redraw(session, proposal)
+    await redraw(session, proposal)
     return proposal
 
 
@@ -189,7 +198,7 @@ async def proposal_organization_id(session: AsyncSession, proposal_id: int) -> i
     return organization_id
 
 
-async def _decidable(
+async def decidable(
     session: AsyncSession, proposal_id: int, *, caller: str, now: datetime
 ) -> ChatProposal:
     """The pending proposal, locked, if `caller` owns its conversation. Anyone else's reads as
@@ -208,7 +217,7 @@ async def _decidable(
         raise NotFound(_NO_SUCH)
     if proposal.status == ChatProposalStatus.PENDING and proposal.expires_at <= now:
         _decide(proposal, ChatProposalStatus.EXPIRED, by=None, now=now)
-        await _redraw(session, proposal)
+        await redraw(session, proposal)
         await session.commit()
     if proposal.status == ChatProposalStatus.EXPIRED:
         raise Expired(f"Proposal P{proposal.id} expired. Ask the assistant to propose it again.")
@@ -225,7 +234,7 @@ def _decide(
     proposal.decided_at = now
 
 
-async def _redraw(session: AsyncSession, proposal: ChatProposal) -> None:
+async def redraw(session: AsyncSession, proposal: ChatProposal) -> None:
     await update_item(session, proposal.item_id, payload=_card(proposal), final=True)
     await notify_items(session, proposal.conversation_id)
 
@@ -257,6 +266,8 @@ def outcome_line(tool: str, result: JsonDict) -> str:
             line += " The branch already had this config."
         if result.get("sync_error"):
             line += " The sync failed; the card shows why."
+        for warning in result.get("warnings") or ():
+            line += f" {warning}"
     return line
 
 
@@ -271,9 +282,12 @@ async def _settle(
     owner: str,
     now: datetime,
     item_id: int,
+    managed: ManagedModel,
+    plans: Plans,
 ) -> ChatProposal:
     """The run's outcome on the proposal and its card, a notice, and the continuation turn
-    unless a daily budget, the owner's or the organization's, is spent. A conversation deleted
+    unless a daily budget, the owner's or the organization's, is spent, or the managed key
+    runs for an organization whose plan lets it start nothing. A conversation deleted
     as the run went takes the card with it, so only the outcome comes back."""
     await lock_conversation(session, conversation_id)
     settled = await _locked(session, proposal_id)
@@ -285,17 +299,24 @@ async def _settle(
         return ChatProposal(id=proposal_id, item_id=item_id, status=status, result=result)
     settled.status = status
     settled.result = result
-    await _redraw(session, settled)
+    await redraw(session, settled)
     organization_id = await conversation_organization_id(session, conversation_id)
-    assistant = await load_assistant_settings(session, organization_id)
+    assistant = await load_assistant_settings(
+        session, organization_id, managed_key=managed.anthropic_api_key is not None
+    )
     spent = await budget_spent(session, organization_id, owner, assistant, now=now)
+    held = _BUDGET_SPENT[spent] if spent else None
+    if held is None:
+        held = await managed_access_refused(
+            session, organization_id, assistant, managed, plans, now=now
+        )
     await append_notice(
         session,
         conversation_id=conversation_id,
         turn_id=None,
-        text=f"{line} {_BUDGET_SPENT[spent]}" if spent else line,
+        text=f"{line} {held}" if held else line,
     )
-    if not spent:
+    if held is None:
         await enqueue_turn(session, conversation_id, trigger=ChatTurnTrigger.APPROVAL)
     await session.commit()
     return settled
@@ -308,14 +329,14 @@ async def approve(
     ends the proposal `refused` with the service's words, as an answer, not an error. A fault
     leaves it `approved`, because nobody knows what ran, and is raised once the card says so.
     Every outcome gets a notice and a continuation turn, so the model reads it."""
-    proposal = await _decidable(session, proposal_id, caller=caller, now=now)
+    proposal = await decidable(session, proposal_id, caller=caller, now=now)
     conversation_id, item_id = proposal.conversation_id, proposal.item_id
     tool, args = proposal.tool, proposal.args
     run = EXECUTORS.get(tool)
     if run is None:
         raise Unrunnable("This proposal names a tool this deployment no longer has.")
     _decide(proposal, ChatProposalStatus.APPROVED, by=caller, now=now)
-    await _redraw(session, proposal)
+    await redraw(session, proposal)
     await session.commit()
 
     def settle(status: ChatProposalStatus, result: JsonDict, line: str) -> Awaitable[ChatProposal]:
@@ -329,6 +350,8 @@ async def approve(
             owner=caller,
             now=now,
             item_id=item_id,
+            managed=tc.settings.model.managed,
+            plans=load_plans(tc.settings),
         )
 
     try:
@@ -358,9 +381,9 @@ async def decline(
     session: AsyncSession, proposal_id: int, *, caller: str, now: datetime
 ) -> ChatProposal:
     """No turn follows: the model reads the decision when the conversation next runs."""
-    proposal = await _decidable(session, proposal_id, caller=caller, now=now)
+    proposal = await decidable(session, proposal_id, caller=caller, now=now)
     _decide(proposal, ChatProposalStatus.DECLINED, by=caller, now=now)
-    await _redraw(session, proposal)
+    await redraw(session, proposal)
     await session.commit()
     return proposal
 
@@ -385,6 +408,6 @@ async def expire_stale(session: AsyncSession, *, now: datetime) -> int:
         if proposal is None or proposal.status != ChatProposalStatus.PENDING:
             continue
         _decide(proposal, ChatProposalStatus.EXPIRED, by=None, now=now)
-        await _redraw(session, proposal)
+        await redraw(session, proposal)
         expired += 1
     return expired

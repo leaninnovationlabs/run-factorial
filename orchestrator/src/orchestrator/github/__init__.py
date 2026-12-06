@@ -41,7 +41,6 @@ from orchestrator.github.observer import (
     create_repo_label,
     list_issues,
     repo_branch_protection,
-    repo_issue,
     repo_labels,
 )
 from orchestrator.github.projector import (
@@ -131,7 +130,6 @@ __all__ = [
     "list_issues",
     "refusal_reason",
     "repo_branch_protection",
-    "repo_issue",
     "repo_labels",
     "seed_config_branch",
     "split_repo",

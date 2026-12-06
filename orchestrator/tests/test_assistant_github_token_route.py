@@ -6,7 +6,7 @@ entry is the API's GET-only read proxy, which adds the stored token here."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
@@ -322,6 +322,32 @@ async def test_a_gitlab_project_s_entry_is_the_gitlab_read_proxy(
     assert mint.wanted == []
 
 
+@pytest.mark.usefixtures("master_key")
+async def test_a_project_on_gitlab_with_no_ticket_source_is_read_on_gitlab_alone(
+    async_session: AsyncSession,
+) -> None:
+    """The Git source names the host before any ticket source exists. No GitHub token is minted
+    for the same path on github.com."""
+    organization = await _organization(async_session)
+    project = await seed_project(
+        async_session, f"group/gl-{uuid4().hex[:8]}", organization_id=organization.id
+    )
+    project.settings = {"forge": "gitlab", "gitlab": {"base_url": "https://gitlab.invalid"}}
+    await async_session.flush()
+    await store.put(async_session, project.id, GITLAB_TOKEN, "glpat-stored")
+    mint = FakeMint()
+
+    async with client_for(_app(async_session, mint)) as client:
+        response = await client.post(
+            f"/api/orgs/{organization.slug}/assistant/github-token", headers=BEARER
+        )
+
+    assert response.status_code == 200, response.text
+    [entry] = response.json()
+    assert (entry["forge"], entry["repos"]) == ("gitlab", [project.github_repo])
+    assert mint.wanted == []
+
+
 async def test_a_gitlab_only_refusal_does_not_blame_github(
     async_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -444,13 +470,12 @@ class GitHubStub:
 def _proxy_app(session: AsyncSession, github: GitHubStub) -> FastAPI:
     app = build_app(make_settings(), session)
 
-    async def http() -> AsyncIterator[httpx.AsyncClient]:
-        async with httpx.AsyncClient(
-            base_url=GITHUB_API_URL, transport=httpx.MockTransport(github)
-        ) as client:
-            yield client
+    def open_client(connection: GitHubConnection) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=connection.host.api_url, transport=httpx.MockTransport(github)
+        )
 
-    app.dependency_overrides[github_proxy_http_dependency] = http
+    app.dependency_overrides[github_proxy_http_dependency] = lambda: open_client
     return app
 
 
@@ -502,6 +527,45 @@ async def test_the_proxy_forwards_get_for_the_project_s_repos_with_the_stored_to
     )
     assert sent.headers["authorization"] == f"Bearer {STORED}"
     assert sent.headers["accept"] == "application/vnd.github+json"
+
+
+@pytest.mark.usefixtures("master_key")
+async def test_the_proxy_reads_an_enterprise_project_from_its_own_host(
+    async_session: AsyncSession,
+) -> None:
+    project = await seed_connected(async_session, f"acme/proxy-{uuid4().hex[:8]}")
+    project.settings = {"github": {"mode": "token", "base_url": "https://1.1.1.1"}}
+    await async_session.flush()
+    github = GitHubStub(httpx.Response(200, json=[], headers={"Content-Type": "application/json"}))
+
+    async with client_for(_proxy_app(async_session, github)) as client:
+        response = await client.get(
+            _proxy(project, f"repos/{project.github_repo}/pulls"),
+            params={"base_url": "https://evil.example"},
+            headers=BEARER,
+        )
+
+    assert response.status_code == 200, response.text
+    [sent] = github.seen
+    assert str(sent.url).startswith(f"https://1.1.1.1/api/v3/repos/{project.github_repo}/pulls?")
+
+
+@pytest.mark.usefixtures("master_key")
+async def test_the_proxy_refuses_a_project_whose_host_fails_the_check(
+    async_session: AsyncSession,
+) -> None:
+    project = await seed_connected(async_session, f"acme/proxy-{uuid4().hex[:8]}")
+    project.settings = {"github": {"mode": "token", "base_url": "https://127.0.0.1"}}
+    await async_session.flush()
+    github = GitHubStub(httpx.Response(200, json=[]))
+
+    async with client_for(_proxy_app(async_session, github)) as client:
+        response = await client.get(
+            _proxy(project, f"repos/{project.github_repo}/pulls"), headers=BEARER
+        )
+
+    assert response.status_code == 404, response.text
+    assert github.seen == []
 
 
 @pytest.mark.usefixtures("master_key")
@@ -570,7 +634,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Request]]:
         return httpx.Response(200, json={})
 
     monkeypatch.setattr(
-        github_client_module, "_pooled_transport", lambda: httpx.MockTransport(answer)
+        github_client_module, "_pooled_transport", lambda _verify: httpx.MockTransport(answer)
     )
     pool.cache_clear()
     yield seen

@@ -15,8 +15,11 @@ describe("routeFor", () => {
       "/projects",
       "/projects/9041",
       "/projects/9041/tickets",
+      "/projects/9041/initialize",
       "/projects/9041/configuration",
       "/projects/9041/configuration/secrets",
+      // It draws the Git source page's fields, so it is that page's width.
+      "/projects/new",
       "/tickets/204",
       "/runtimes",
     ]) {
@@ -25,7 +28,6 @@ describe("routeFor", () => {
   });
 
   it("keeps a form narrow, and is not fooled by the entity page sharing its prefix", () => {
-    expect(width("/projects/new")).toBe("narrow");
     expect(width("/organizations/new")).toBe("narrow");
     // Wider: its cards sit beside a summary.
     expect(width("/runtimes/new")).toBe("default");

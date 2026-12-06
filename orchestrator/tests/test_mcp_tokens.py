@@ -39,7 +39,12 @@ def _session_cookie(settings: Settings, *, signed_in_ago: timedelta) -> str:
 
 
 async def _mint(
-    session: AsyncSession, *, signed_in_ago: timedelta | None, origin: str | None, label: str
+    session: AsyncSession,
+    *,
+    signed_in_ago: timedelta | None,
+    origin: str | None,
+    label: str,
+    access: str = "write",
 ) -> Response:
     settings = _settings()
     # The bearer rides along as the dashboard sends it whenever `sf.apiToken` is stored.
@@ -52,7 +57,7 @@ async def _mint(
             client.cookies.set(SESSION_COOKIE, cookie)
         return await client.post(
             "/api/orgs/default/mcp/tokens",
-            json={"label": label, "access": "write"},
+            json={"label": label, "access": access},
             headers=headers,
         )
 
@@ -109,6 +114,18 @@ async def test_a_session_signed_in_the_future_is_not_fresh(async_session: AsyncS
         async_session, signed_in_ago=-timedelta(hours=2), origin=DASH, label=label
     )
     assert response.status_code == 403
+    assert await _rows(async_session, label) == []
+
+
+async def test_a_chat_token_cannot_be_minted_from_the_dashboard(
+    async_session: AsyncSession,
+) -> None:
+    """Only the API mints `chat` access, for the assistant's own turn."""
+    label = f"chat-{uuid4().hex[:8]}"
+    response = await _mint(
+        async_session, signed_in_ago=timedelta(hours=1), origin=DASH, label=label, access="chat"
+    )
+    assert response.status_code == 422
     assert await _rows(async_session, label) == []
 
 

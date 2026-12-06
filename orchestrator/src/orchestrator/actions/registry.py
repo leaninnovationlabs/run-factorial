@@ -47,9 +47,9 @@ class UnknownActionError(LookupError):
 class ContractGitHub(Protocol):
     """The narrow GitHub mutation/read surface `fix_the_contract` needs.
 
-    Not `worker.context.Projector`: gate 1 acts on git refs (a tag, a branch delete) that the
-    loop's per-tick projection never touches, and `GitHubProjector`'s five verbs are the loop's
-    label/assignee/comment/close/merge vocabulary. Implemented by
+    Not the loop's `TicketWrites`/`CodeWrites` (`adapters/bindings.py`): gate 1 acts on git refs
+    (a tag, a branch delete) that the loop's per-tick projection never touches, and those are the
+    loop's label/assignee/comment/close/merge vocabulary. Implemented by
     `orchestrator.github.contract.GitHubContractOps`.
     """
 

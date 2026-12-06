@@ -205,18 +205,20 @@ export function ErrorDetails({ details }: { details: string }) {
 }
 
 /** A request's failure as a `SectionMessage`: the error's own message, announced, then the next
- *  step the API names and the technical text behind Details when it has them, with an optional
- *  way to try again. Nothing is drawn when there is no error. */
+ *  step the API names, the page's own word on it and the technical text behind Details when it
+ *  has them, with an optional way to try again. Nothing is drawn when there is no error. */
 export function ErrorMessage({
   error,
   title,
   onRetry,
   className,
+  children,
 }: {
   error: unknown;
   title?: string;
   onRetry?: () => void;
   className?: string;
+  children?: ReactNode;
 }) {
   if (!error) return null;
   const hint = errorHint(error);
@@ -235,6 +237,7 @@ export function ErrorMessage({
           <ServerText text={hint} />
         </span>
       )}
+      {children && <span className="block">{children}</span>}
       {details && <ErrorDetails details={details} />}
     </SectionMessage>
   );
@@ -295,10 +298,19 @@ const INLINE_ROLE = {
  * why a cost is an estimate, why a readiness row is not checked. The icon is a real button, so a
  * keyboard and a touch screen reach the sentence as well as a mouse.
  */
+/** A count's ink, by role: literal class names, so the stylesheet has them. */
+const COUNT_INK: Record<keyof typeof INLINE_ROLE, string> = {
+  info: "text-information",
+  warning: "text-warning",
+  error: "text-danger",
+  confirmation: "text-success",
+};
+
 export function InlineMessage({
   appearance = "info",
   title,
   secondaryText,
+  count,
   iconLabel,
   children,
 }: {
@@ -306,6 +318,9 @@ export function InlineMessage({
   title?: string;
   /** Written beside the icon, so the trigger says something before it is opened. */
   secondaryText?: string;
+  /** A number beside the icon, in the role's ink, for a row too narrow for words. The button
+   *  keeps `iconLabel` as its name, so the name must say the number too. */
+  count?: number;
   /** The button's name, read out. */
   iconLabel: string;
   children: ReactNode;
@@ -324,10 +339,14 @@ export function InlineMessage({
           type="button"
           aria-label={secondaryText ? undefined : iconLabel}
           onClick={() => setOpen((value) => !value)}
-          className="inline-flex items-center gap-1 rounded-sm text-body-sm text-subtle hover:text-default"
+          className={cx(
+            "inline-flex items-center gap-1 rounded-sm text-body-sm text-subtle hover:text-default",
+            count !== undefined && "shrink-0 tabular-nums",
+          )}
         >
           <Icon glyph={icon.glyph} size="small" className={icon.ink} />
           {secondaryText}
+          {count !== undefined && <span className={COUNT_INK[appearance]}>{count}</span>}
         </button>
       )}
     >

@@ -16,7 +16,25 @@ from fastapi.routing import APIRoute
 
 from orchestrator.secrets.store import NAME_RE
 
-__all__ = ["NoEchoRoute", "refuse_bad_name"]
+__all__ = ["BodyTooLarge", "NoEchoRoute", "capped_body", "refuse_bad_name"]
+
+
+class BodyTooLarge(Exception):
+    """A request body passed the cap `capped_body` was given."""
+
+
+async def capped_body(request: Request, limit: int) -> bytes:
+    """The body, refused once it passes the cap: on the declared length before any of it is
+    read, and on the bytes read so far when no length is declared."""
+    declared = request.headers.get("content-length", "")
+    if declared.isascii() and declared.isdigit() and int(declared) > limit:
+        raise BodyTooLarge
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise BodyTooLarge
+    return bytes(body)
 
 
 def refuse_bad_name(name: str, noun: str) -> None:

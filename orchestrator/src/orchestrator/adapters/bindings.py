@@ -1,13 +1,15 @@
 """Per-project tracker and forge ports, and the binding that pairs one of each.
 
-The worker talks to `Bindings`. Registries construct the ports; GitHub's App client and
-GitLab's per-project client stay behind the factories (tech-stack.md decision 90).
+The worker talks to `ProjectBindings`: the pair, with the reference each side is addressed by.
+Registries construct the ports; GitHub's App client and GitLab's per-project client stay behind
+the factories (tech-stack.md decision 90).
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
@@ -15,35 +17,63 @@ from pydantic import SecretStr
 
 from orchestrator.actions import ContractGitHub
 from orchestrator.adapters.display import HostDisplay
-from orchestrator.adapters.split import (
-    CompositeStateSource,
-    Forge,
-    SourceForge,
-    SourceTracker,
-    Tracker,
+from orchestrator.adapters.keys import KeyGrammar
+from orchestrator.adapters.labels import LabelRule
+from orchestrator.adapters.people import IDENTITY, People
+from orchestrator.adapters.split import CompositeStateSource, Forge, Tracker
+from orchestrator.adapters.state import CommentState, IssueState, StateSource
+from orchestrator.github.media import (
+    Fetched,
+    ItemRef,
+    MediaLimits,
+    MediaRef,
+    MediaTransient,
+    Unavailable,
 )
-from orchestrator.adapters.state import IssueState, StateSource
 
 __all__ = [
     "Bindings",
+    "CodeWrites",
     "ForgePort",
+    "MarkerUnconfirmed",
     "MediaFactory",
-    "SplitProjector",
+    "ProjectBindings",
+    "RoutedMedia",
+    "TicketWrites",
+    "TrackerCheck",
+    "TrackerPerson",
     "TrackerPort",
-    "Writes",
+    "marker_line",
 ]
 
 
-class Writes(Protocol):
-    """Labels, assignees, comments, close, and merge — today's `Projector` surface."""
+class MarkerUnconfirmed(Exception):
+    """A tracker's marker search hit its page cap before any marked ticket, so whether one
+    exists is unknown."""
 
-    async def set_labels(self, issue_number: int, labels: Iterable[str]) -> None: ...
-    async def close_issue(self, issue_number: int) -> None: ...
-    async def set_assignees(self, issue_number: int, logins: Iterable[str]) -> None: ...
-    async def comment(self, issue_number: int, body: str) -> None: ...
+
+def marker_line(marker: str) -> str:
+    """The HTML comment that carries `marker` as a ticket body's last line: hidden on the
+    rendered ticket, and exact to compare."""
+    return f"<!-- {marker} -->"
+
+
+class TicketWrites(Protocol):
+    """What the worker writes on a ticket, at the tracker's reference."""
+
+    async def set_labels(self, key: str, labels: Iterable[str]) -> None: ...
+    async def set_assignees(self, key: str, users: Iterable[str]) -> None: ...
+    async def comment(self, key: str, body: str) -> None: ...
+    async def close(self, key: str) -> None: ...
+
+
+class CodeWrites(Protocol):
+    """What the worker writes on a pull request, at the code repository."""
+
+    async def comment_pr(self, number: int, body: str) -> None: ...
     async def merge_pr(
         self,
-        pr_number: int,
+        number: int,
         *,
         merge_method: Literal["merge", "squash", "rebase"] = "squash",
         commit_title: str | None = None,
@@ -54,6 +84,70 @@ class Writes(Protocol):
 MediaFactory = Callable[[str], Any]
 
 
+@dataclass(frozen=True, slots=True)
+class RoutedMedia:
+    """The images of a project whose tickets live elsewhere than its code: an item of the ticket
+    is fetched by the tracker's source, one of a pull request by the code host's. A side with no
+    source leaves its items unfetched (`None`).
+
+    The limits are the run's, not each side's: each source enforces them over its own items, so
+    the count, the bytes and the time are counted again across both here."""
+
+    ticket: Any | None
+    code: Any | None
+    limits: MediaLimits = field(default_factory=MediaLimits)
+
+    async def resolve(
+        self, wanted: Sequence[tuple[ItemRef, MediaRef]]
+    ) -> tuple[Fetched | Unavailable | None, ...]:
+        out: list[Fetched | Unavailable | None] = [None] * len(wanted)
+        try:
+            async with asyncio.timeout(self.limits.budget_seconds):
+                for source, on_ticket in ((self.ticket, True), (self.code, False)):
+                    at = [i for i, (item, _) in enumerate(wanted) if item.on_ticket is on_ticket]
+                    if source is None or not at:
+                        continue
+                    outcomes = await source.resolve([wanted[i] for i in at])
+                    for i, outcome in zip(at, outcomes, strict=True):
+                        out[i] = outcome
+        except TimeoutError:
+            raise MediaTransient(
+                f"resolving images took over {self.limits.budget_seconds:g} s"
+            ) from None
+        count = total = 0
+        for i, outcome in enumerate(out):
+            if not isinstance(outcome, Fetched):
+                continue
+            if count >= self.limits.images:
+                out[i] = Unavailable(outcome.ref, f"over the {self.limits.images}-image limit")
+            elif total + len(outcome.content) > self.limits.run_bytes:
+                out[i] = Unavailable(
+                    outcome.ref, f"over the {self.limits.run_bytes // (1024 * 1024)} MB run limit"
+                )
+            else:
+                count += 1
+                total += len(outcome.content)
+        return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackerCheck:
+    """A tracker's verdict on its own connection, as a readiness row shows it."""
+
+    state: Literal["ok", "warn", "blocked", "unknown"]
+    summary: str
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TrackerPerson:
+    """Someone a tracker can assign: `id` is what `tracker_users` stores, `name` what a person
+    reads."""
+
+    id: str
+    name: str
+
+
 class TrackerPort(Protocol):
     """One project's ticket host. Factory: `(session, project) -> TrackerPort | None`."""
 
@@ -61,18 +155,108 @@ class TrackerPort(Protocol):
     def kind(self) -> str: ...
     @property
     def bot_login(self) -> str: ...
+    @property
+    def keys(self) -> KeyGrammar: ...
+    @property
+    def closes_on_merge(self) -> bool:
+        """Whether merging a pull request that names a ticket closes it, as a host's own issues
+        do. Factorial relies on it only for a ticket in the code repository
+        (`ProjectBindings.ticket_in_code_repo`)."""
+        ...
 
-    def observe(self, repo: str, key: str) -> Tracker: ...
-    def writes(self, repo: str) -> Writes: ...
-    def media(self, repo: str) -> MediaFactory | None: ...
+    @property
+    def label_rule(self) -> LabelRule:
+        """Which labels its tickets can carry: its registration's `labels`."""
+        ...
+
+    @property
+    def max_assignees(self) -> int | None:
+        """How many assignees a ticket can hold, None for no limit: its registration's
+        `max_assignees`. A projection gives the first that many of a step's users."""
+        ...
+
+    @property
+    def withheld_secrets(self) -> frozenset[str]:
+        """The stored secrets no run receives: its registration's `credentials`. Factorial
+        acts on the tracker for a run, so a run never holds them (design.md §7.1 item 9)."""
+        ...
+
+    async def check(self, ref: str) -> TrackerCheck:
+        """Whether the connection serves `ref`, for the project's readiness. A tracker that is
+        the code host answers `ok`: the access rows already cover its connection.
+
+        Bounded: it returns or raises within the client's own timeout, and the readiness route
+        stops waiting anyway. Its words reach the page as given, so neither they nor an
+        exception's message may carry the credential."""
+        ...
+
+    def observe(self, ref: str, key: str) -> Tracker: ...
+    def writes(self, ref: str) -> TicketWrites: ...
+    async def ticket(self, ref: str, key: str) -> IssueState | None:
+        """The ticket as its tracker has it now; None when the tracker has no such ticket."""
+        ...
+
+    async def ticket_comments(self, ref: str, key: str) -> Sequence[CommentState]: ...
+    def ticket_href(self, ref: str, key: str) -> str:
+        """The ticket's page: what the registration's `display` gives for `ref`."""
+        ...
+
+    async def candidates(self, ref: str) -> Sequence[IssueState]: ...
+    async def listed_ticket(
+        self, ref: str, key: str, labels: Sequence[str], listings: Any | None
+    ) -> IssueState | None: ...
+    def hold_until(self, ref: str) -> datetime | None: ...
+    def media(self, ref: str) -> MediaFactory | None: ...
     def media_refs(self, text: str) -> Sequence[Any]: ...
     def is_delivery_author(self, login: str) -> bool: ...
-    async def candidates(self, repo: str) -> Sequence[IssueState]: ...
-    def views(self, source: StateSource) -> tuple[SourceTracker, SourceForge]: ...
+    def inert_comment(self, body: str) -> str:
+        """`body` as the tracker will show it, with nothing in it the tracker would act on. A
+        comment posted for a run is written as Factorial's account, so a command in it, such as
+        GitLab's quick actions, would run as Factorial."""
+        ...
+
+    async def labels(self, ref: str) -> frozenset[str]:
+        """The label names defined at `ref`: the palette, not one ticket's. Bounded, and an
+        exception's message never carries the credential, as for `check`."""
+        ...
+
+    async def create_label(self, ref: str, name: str, colour: str, description: str) -> None:
+        """Define one label at `ref`. A label that exists already is left as it is."""
+        ...
+
+    async def assignable(self, ref: str, user: str) -> bool: ...
+    async def find_people(self, ref: str, query: str) -> Sequence[TrackerPerson]:
+        """At most 20 people assignable at `ref` whose name matches `query`. A code host answers
+        none: its people are its logins, which a person types."""
+        ...
+
+    async def name_people(self, ref: str, ids: Sequence[str]) -> Mapping[str, str]:
+        """The name of each of `ids` the tracker knows; an id it does not know is absent."""
+        ...
+
+    async def create_ticket(
+        self,
+        ref: str,
+        *,
+        title: str,
+        body: str,
+        labels: Sequence[str],
+        assignees: Sequence[str],
+    ) -> IssueState: ...
+    async def find_marked(
+        self, ref: str, marker: str, *, creator: str, since: datetime
+    ) -> IssueState | None:
+        """The earliest ticket at `ref` that `creator` touched since `since` whose body ends with
+        `marker_line(marker)`, or None. Raises `MarkerUnconfirmed` when the search could not read
+        far enough to say."""
+        ...
 
 
 class ForgePort(Protocol):
-    """One project's code host. Factory: `(session, project) -> ForgePort | None`."""
+    """One project's code host. Factory: `(session, project) -> ForgePort | None`.
+
+    It reads branches, pull requests and checks, and never a ticket: the key is the tracker's.
+    """
 
     @property
     def kind(self) -> str: ...
@@ -83,19 +267,15 @@ class ForgePort(Protocol):
     @property
     def display(self) -> HostDisplay: ...
 
-    def full_source(self, repo: str, key: str) -> StateSource: ...
-    def observe(self, repo: str, key: str) -> Forge: ...
-    def views(self, source: StateSource) -> tuple[SourceTracker, SourceForge]: ...
-    def writes(self, repo: str) -> Writes: ...
+    def observe(self, repo: str) -> Forge: ...
+    def writes(self, repo: str) -> CodeWrites: ...
     def contract(self, repo: str) -> ContractGitHub: ...
     def media(self, repo: str) -> MediaFactory | None: ...
+    def media_refs(self, text: str) -> Sequence[Any]: ...
     def is_delivery_author(self, login: str) -> bool: ...
     def hold_until(self, repo: str) -> datetime | None: ...
     async def trees(self, repo: str, sha: str) -> Sequence[Any]: ...
     async def compare(self, repo: str, base: str, head: str) -> Any: ...
-    async def listed_issue(
-        self, repo: str, key: str, labels: Sequence[str], listings: Any | None
-    ) -> IssueState | None: ...
     async def sweep_run_credentials(
         self, repo: str, *, active_run_ids: frozenset[int]
     ) -> int: ...
@@ -111,75 +291,80 @@ class ForgePort(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class SplitProjector:
-    """Tracker writes plus the forge's merge. Same surface as `Writes`."""
-
-    tracker: Writes
-    forge: Writes
-
-    async def set_labels(self, issue_number: int, labels: Iterable[str]) -> None:
-        await self.tracker.set_labels(issue_number, labels)
-
-    async def close_issue(self, issue_number: int) -> None:
-        await self.tracker.close_issue(issue_number)
-
-    async def set_assignees(self, issue_number: int, logins: Iterable[str]) -> None:
-        await self.tracker.set_assignees(issue_number, logins)
-
-    async def comment(self, issue_number: int, body: str) -> None:
-        await self.tracker.comment(issue_number, body)
-
-    async def merge_pr(
-        self,
-        pr_number: int,
-        *,
-        merge_method: Literal["merge", "squash", "rebase"] = "squash",
-        commit_title: str | None = None,
-        sha: str | None = None,
-    ) -> str:
-        return await self.forge.merge_pr(
-            pr_number, merge_method=merge_method, commit_title=commit_title, sha=sha
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class Bindings:
     """The tracker and forge one project uses this tick."""
 
     tracker: TrackerPort
     forge: ForgePort
 
-    @property
-    def same_host(self) -> bool:
-        return self.tracker.kind == self.forge.kind
+
+@dataclass(frozen=True, slots=True)
+class ProjectBindings:
+    """A project's `Bindings`, each side addressed by its own reference: the tracker by the
+    ticket source's (`db.models.intake_repo`), the forge by the project's repository. `people`
+    names the tracker's user for each code-host login a process file gives."""
+
+    bindings: Bindings
+    code_repo: str
+    tracker_ref: str
+    people: People = IDENTITY
 
     @property
-    def bot_login(self) -> str:
-        return self.tracker.bot_login or self.forge.bot_login
+    def tracker(self) -> TrackerPort:
+        return self.bindings.tracker
 
-    def snapshot(self, repo: str, key: str) -> StateSource:
-        """One `StateSource` for the predicate library.
+    @property
+    def forge(self) -> ForgePort:
+        return self.bindings.forge
 
-        Same-host pairings share one observer so a tick still pays one listing. A mixed
-        pairing (Jira plus GitHub) reads each side from its own adapter.
-        """
-        if self.same_host:
-            source = self.forge.full_source(repo, key)
-            tracker, _ = self.tracker.views(source)
-            _, forge = self.forge.views(source)
-            return CompositeStateSource(tracker, forge)
-        return CompositeStateSource(
-            self.tracker.observe(repo, key),
-            self.forge.observe(repo, key),
+    @property
+    def ticket_in_code_repo(self) -> bool:
+        """Whether the ticket is an issue of the code repository, as a pull request there can
+        close it. A tracker of another kind never keeps its tickets there."""
+        return (
+            self.tracker.kind == self.forge.kind
+            and self.tracker_ref.lower() == self.code_repo.lower()
         )
 
-    def projector(self, repo: str) -> Writes:
-        if self.same_host:
-            return self.forge.writes(repo)
-        return SplitProjector(self.tracker.writes(repo), self.forge.writes(repo))
+    def snapshot(self, key: str) -> StateSource:
+        """One `StateSource` for the predicate library: the ticket read by the tracker, the code
+        by the forge. The two sources' reads never overlap, so a project whose tracker and forge
+        are one host pays what a single source paid."""
+        return CompositeStateSource(
+            self.tracker.observe(self.tracker_ref, key), self.forge.observe(self.code_repo)
+        )
 
-    def media(self, repo: str) -> MediaFactory | None:
-        return self.tracker.media(repo) or self.forge.media(repo)
+    def ticket_writes(self) -> TicketWrites:
+        return self.tracker.writes(self.tracker_ref)
+
+    def code_writes(self) -> CodeWrites:
+        return self.forge.writes(self.code_repo)
+
+    def media(self) -> MediaFactory | None:
+        """Where a ticket lives in the code repository, one source serves both sides, as it
+        always did. Elsewhere an image is fetched from the repository its text is in."""
+        tracker_media = self.tracker.media(self.tracker_ref)
+        forge_media = self.forge.media(self.code_repo)
+        if self.ticket_in_code_repo:
+            return tracker_media or forge_media
+        if tracker_media is None and forge_media is None:
+            return None
+
+        def routed(_repo: str) -> RoutedMedia:
+            return RoutedMedia(
+                tracker_media(self.tracker_ref) if tracker_media else None,
+                forge_media(self.code_repo) if forge_media else None,
+            )
+
+        return routed
 
     def media_refs(self, text: str) -> Sequence[Any]:
-        return self.tracker.media_refs(text)
+        """The links of both sides' grammars, once each by asset: the text may be a ticket's or
+        a pull request's, and a link only one grammar knows is still that side's."""
+        refs = self.tracker.media_refs(text)
+        if self.tracker.kind == self.forge.kind:
+            return refs
+        merged: dict[str, Any] = {}
+        for ref in (*refs, *self.forge.media_refs(text)):
+            merged.setdefault(ref.asset, ref)
+        return tuple(merged.values())

@@ -108,7 +108,7 @@ export function FlagGroup() {
         createPortal(
           <section
             aria-label="Notifications"
-            className="fixed bottom-[calc(1rem+var(--tab-bar-clearance,0px))] left-4 z-flag flex w-[min(24rem,calc(100vw-2rem))] flex-col-reverse gap-2"
+            className="fixed bottom-[calc(1rem+var(--tab-bar-clearance,0px)+var(--foot-bar-clearance,0px))] left-4 z-flag flex w-[min(24rem,calc(100vw-2rem))] flex-col-reverse gap-2"
           >
             {state.flags.map((flag) => (
               <Flag key={flag.id} flag={flag} />

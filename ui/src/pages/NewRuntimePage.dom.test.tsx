@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api } from "../api/client";
 import { organizationDetail } from "../api/organization.fixture";
 import { keys } from "../api/queries";
-import type { Runtime, RuntimeTemplateBuild } from "../api/types";
+import type { OrganizationDetail, Runtime, RuntimeTemplateBuild } from "../api/types";
 import { byText, click, type Mounted, mount, settle, type } from "../testDom";
 import { NewRuntimePage } from "./NewRuntimePage";
 
@@ -66,6 +66,52 @@ describe("NewRuntimePage", () => {
 
     expect(create).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[0]?.[0].details).toEqual({ isolation: "e2b" });
+  });
+
+  describe("Factorial's Claude key", () => {
+    function lend(offered: string[], managedModel: boolean): QueryClient {
+      const qc = new QueryClient();
+      seed(qc, offered);
+      qc.setQueryData(keys.runtimeOptions, {
+        offered,
+        managed_sandbox: [],
+        managed_model: managedModel,
+      });
+      return qc;
+    }
+
+    it("creates a Claude API runtime on it with no model key", async () => {
+      const create = vi
+        .spyOn(api, "createRuntime")
+        .mockResolvedValue({ slug: "claude-code-api-key" } as Runtime);
+      view = await mountPage(lend(["claude_api@local_cli"], true));
+      const root = view.container;
+      // The Factorial key's tile sits first, beside the API key's, and is the default.
+      const tiles = [...root.querySelectorAll<HTMLInputElement>('input[name="auth"]')];
+      expect(tiles.slice(0, 2).map((tile) => tile.value)).toEqual(["factorial_key", "api_key"]);
+      expect(tiles[0]?.checked).toBe(true);
+      expect(field(root, "ANTHROPIC_API_KEY")).toBeNull();
+      await click(root.querySelector('input[name="auth"][value="api_key"]'));
+      expect(field(root, "ANTHROPIC_API_KEY")).not.toBeNull();
+      await click(root.querySelector('input[name="auth"][value="factorial_key"]'));
+      await click(byText(root, "button", "Create runtime"));
+      await settle();
+
+      expect(create).toHaveBeenCalledTimes(1);
+      const body = create.mock.calls[0]?.[0];
+      expect(body?.details).toEqual({ isolation: "local_cli", model_key: "managed" });
+      expect(body?.credentials).toBeUndefined();
+    });
+
+    it("is not offered where the deployment lends no key", async () => {
+      view = await mountPage(lend(["claude_api@local_cli"], false));
+      expect(view.container.querySelector('input[name="model-key"]')).toBeNull();
+    });
+
+    it("is not offered to a Codex runtime", async () => {
+      view = await mountPage(lend(["codex_api@local_cli"], true));
+      expect(view.container.querySelector('input[name="model-key"]')).toBeNull();
+    });
   });
 
   it("has four numbered steps and none titled Credentials", async () => {
@@ -235,9 +281,7 @@ describe("NewRuntimePage", () => {
   it("says a Bedrock runtime has no key to store", async () => {
     view = await mountOffered(["codex_bedrock@local_cli"]);
     const root = view.container;
-    expect(root.textContent).toContain(
-      "No key to store. Each run gets a short-lived token from the host's AWS role.",
-    );
+    expect(root.textContent).toContain("No key to store.");
     expect(root.textContent).not.toContain("Test key");
   });
 
@@ -252,6 +296,8 @@ describe("NewRuntimePage", () => {
 
   describe("the Factorial-managed sandbox", () => {
     const COVERED = ["claude_api@e2b"];
+    const USE_OWN = "Use your own Sandbox Provider key";
+    const USE_MANAGED = "Use the Factorial Managed Key";
     const sandboxCard = (root: ParentNode, value: string) =>
       root.querySelector<HTMLInputElement>(`input[name="sandbox"][value="${value}"]`);
     const chosenCard = (root: ParentNode) =>
@@ -276,6 +322,93 @@ describe("NewRuntimePage", () => {
       expect(root.textContent).toContain("Up to 5 runs at a time for this organization.");
       expect(root.textContent).not.toContain("Needs a template before it can run.");
       expect(root.textContent).not.toMatch(/Stores[\s\S]*E2B_API_KEY/);
+    });
+
+    it("offers no switch where there are no weekly hours: both cards are there", async () => {
+      view = await mountOffered(COVERED, COVERED, 5);
+      expect(byText(view.container, "button", USE_OWN)).toBeNull();
+      expect(sandboxCard(view.container, "own")).not.toBeNull();
+    });
+
+    it("says the weekly hours in the card and the summary", async () => {
+      view = await mountOffered(COVERED, COVERED, 2, { managed_weekly_hours: 20 });
+      expect(view.container.textContent).toContain("No setup. 20 hours a week, 2 runs at a time.");
+      expect(view.container.textContent).toContain(
+        "20 hours a week, up to 2 runs at a time for this organization.",
+      );
+    });
+
+    it("keeps the other choices, the own card and the focus through the switch", async () => {
+      const weekly = { managed_weekly_hours: 20 };
+      view = await mountOffered(["claude_api@local_cli", ...COVERED], COVERED, 5, weekly);
+      const root = view.container;
+      expect(chosenCard(root)).toBe("host");
+      expect(sandboxCard(root, "own")).toBeNull();
+      await type(field(root, "ANTHROPIC_API_KEY"), "sk-ant-one");
+      const toggle = byText(root, "button", USE_OWN) as HTMLButtonElement;
+      expect(toggle.type).toBe("button");
+      toggle.focus();
+      await click(toggle);
+      expect(chosenCard(root)).toBe("own");
+      expect(sandboxCard(root, "managed")).toBeNull();
+      expect(field(root, "E2B_API_KEY")).not.toBeNull();
+      expect(field(root, "ANTHROPIC_API_KEY").value).toBe("sk-ant-one");
+      expect(document.activeElement?.textContent).toBe(USE_MANAGED);
+
+      await click(sandboxCard(root, "host"));
+      expect(sandboxCard(root, "own")).not.toBeNull();
+      await click(byText(root, "button", USE_MANAGED));
+      expect(chosenCard(root)).toBe("managed");
+      expect(sandboxCard(root, "own")).toBeNull();
+      expect(field(root, "E2B_API_KEY")).toBeNull();
+    });
+
+    it("says where free hours come from only to an organization that gets none", async () => {
+      const line = "Free hours come with the first organization you create.";
+      const notEligible = { managed_weekly_hours: 0, free_compute: false };
+      view = await mountOffered(COVERED, COVERED, 0, notEligible);
+      expect(view.container.textContent).toContain(line);
+      expect(chosenCard(view.container)).toBe("own");
+      for (const [limit, extra] of [
+        [0, { managed_weekly_hours: 0, free_compute: true }],
+        [0, { managed_weekly_hours: 0, free_compute: undefined }],
+        [2, { managed_weekly_hours: 5, free_compute: false }],
+        [null, { managed_weekly_hours: null, free_compute: false }],
+      ] as const) {
+        await view.unmount();
+        view = await mountOffered(COVERED, COVERED, limit, extra);
+        expect(view.container.textContent).not.toContain(line);
+      }
+    });
+
+    it("words no hours from billing access when billing is on", async () => {
+      const lapsed = {
+        managed_weekly_hours: 0,
+        free_compute: false,
+        billing_access: "none" as const,
+      };
+      view = await mountOffered(COVERED, COVERED, 0, lapsed);
+      expect(view.container.textContent).toContain("no active trial or subscription");
+      expect(view.container.textContent).not.toContain("Free hours come with");
+    });
+
+    it("keeps an E2B key being typed when the organization loads late", async () => {
+      vi.spyOn(api, "getOrganization").mockRejectedValue(new ApiError(500, "Boom"));
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(keys.runtimeOptions, { offered: COVERED, managed_sandbox: COVERED });
+      view = await mountPage(qc);
+      await settle();
+      const root = view.container;
+      await type(field(root, "E2B_API_KEY"), "e2b_typed");
+      qc.setQueryData(keys.organization, {
+        ...organizationDetail(),
+        managed_sandbox_limit: 5,
+        managed_weekly_hours: 20,
+      });
+      await settle();
+      expect(byText(root, "button", USE_MANAGED)).not.toBeNull();
+      expect(chosenCard(root)).toBe("own");
+      expect(field(root, "E2B_API_KEY").value).toBe("e2b_typed");
     });
 
     it("says one run in the singular", async () => {
@@ -485,7 +618,7 @@ describe("NewRuntimePage", () => {
       vi.spyOn(api, "createRuntime").mockRejectedValue(
         new ApiError(
           422,
-          "The Factorial-managed key is not available to organization 'default'. Use your own E2B key instead.",
+          "The Factorial Managed Key is not available to organization 'default'. Use your own Sandbox Provider key instead.",
         ),
       );
       view = await mountOffered(COVERED, COVERED, 5);
@@ -493,7 +626,7 @@ describe("NewRuntimePage", () => {
       await type(field(root, "ANTHROPIC_API_KEY"), "sk-ant-one");
       await click(byText(root, "button", "Create runtime"));
       await settle();
-      expect(root.textContent).toContain("Use your own E2B key instead.");
+      expect(root.textContent).toContain("Use your own Sandbox Provider key instead.");
     });
   });
 
@@ -569,18 +702,24 @@ function seed(
   offered: string[],
   managed: string[] = [],
   limit: number | null = null,
+  extra: Partial<OrganizationDetail> = {},
 ): void {
   qc.setQueryData(keys.runtimeOptions, { offered, managed_sandbox: managed });
-  qc.setQueryData(keys.organization, { ...organizationDetail(), managed_sandbox_limit: limit });
+  qc.setQueryData(keys.organization, {
+    ...organizationDetail(),
+    managed_sandbox_limit: limit,
+    ...extra,
+  });
 }
 
 function mountOffered(
   offered: string[],
   managed: string[] = [],
   limit: number | null = null,
+  extra: Partial<OrganizationDetail> = {},
 ): Promise<Mounted> {
   const qc = new QueryClient();
-  seed(qc, offered, managed, limit);
+  seed(qc, offered, managed, limit, extra);
   return mountPage(qc);
 }
 

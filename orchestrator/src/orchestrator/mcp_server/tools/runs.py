@@ -11,14 +11,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.services.refs import resolve_project, resolve_ticket
+from orchestrator.api.services.refs import resolve_project, resolve_ticket, spell_ref
 from orchestrator.db.models import CostSource, Ticket
 from orchestrator.events.read_models import cost_per_ticket, step_run_history
 from orchestrator.mcp_server.context import ToolContext, tool_context
 from orchestrator.mcp_server.registry import ToolSpec, tool
 from orchestrator.mcp_server.results import Untrusted, respond, untrusted
 from orchestrator.mcp_server.tokens import READ_SCOPE
-from orchestrator.mcp_server.tools.params import OptionalProjectArg, ProjectArg
+from orchestrator.mcp_server.tools.params import OptionalProjectArg, OptionalTicketArg, ProjectArg
 from orchestrator.mcp_server.tools.projects import project_repos
 
 __all__ = ["TOOLS", "RunStatus"]
@@ -106,16 +106,13 @@ async def _refs(session: AsyncSession, ticket_ids: set[int]) -> dict[int, str]:
         )
     ).all()
     repos = await project_repos(session, {row.project_id for row in rows})
-    return {row.id: f"{repos[row.project_id].intake}#{row.external_key}" for row in rows}
+    return {row.id: spell_ref(repos[row.project_id].intake, row.external_key) for row in rows}
 
 
 @tool(READ_SCOPE, title="List step runs", output=RunsListOut, open_world=False)
 async def factorial_runs_list(
     project: OptionalProjectArg = None,
-    ticket: Annotated[
-        str | None,
-        Field(min_length=1, max_length=300, description="owner/repo#123, 123 with project, id:45."),
-    ] = None,
+    ticket: OptionalTicketArg = None,
     status: RunStatus | None = None,
     since_days: SinceDays = None,
     limit: Annotated[int, Field(ge=1, le=100)] = 50,
@@ -194,7 +191,7 @@ async def factorial_costs_get(
         tickets=[
             TicketCostOut(
                 ticket_id=cost.ticket_id,
-                ref=f"{intake}#{cost.external_key}",
+                ref=spell_ref(intake, cost.external_key),
                 external_key=untrusted(cost.external_key),
                 cost_usd=float(cost.cost_usd),
                 tokens=cost.tokens,

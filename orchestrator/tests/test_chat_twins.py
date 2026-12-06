@@ -60,7 +60,15 @@ from tests.test_config_commits import (
     lane,
     project_in,
 )
-from tests.test_routes_restart import SPEC, behind, on_lane_p, pull
+from tests.test_routes_restart import (
+    GITLAB_PULL_URL,
+    SPEC,
+    GitLabProject,
+    behind,
+    on_gitlab,
+    on_lane_p,
+    pull,
+)
 from tests.wake_probe import listening
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
@@ -243,6 +251,7 @@ async def test_config_commit_twin_previews_the_files_and_the_diff(
         "content": after,
         "files": added,
         "edits": None,
+        "create": None,
         "message": None,
         "expected_head": BASE_SHA,
     }
@@ -259,6 +268,35 @@ async def test_config_commit_twin_previews_the_files_and_the_diff(
         for line in preview["diff"].splitlines()
         if "a note for the reviewer" not in line
     )
+
+
+async def test_config_commit_twin_shows_a_file_with_a_body_and_the_message(
+    maker: async_sessionmaker[AsyncSession], chat_turn: SeededChatTurn
+) -> None:
+    agents = agent_files("plan-agent", "claude") | agent_files("build-agent", "claude")
+    source = RepoConfigSource(FakeContents({PROCESS_PATH: lane()} | agents))
+    async with maker() as session:
+        project = await project_in(session)
+        await session.commit()
+    tools = chat_toolbox(maker, chat_turn, config_source=source)
+
+    tool_data(
+        await tools.call(
+            "factorial_config_commit",
+            {
+                "project": project.name,
+                "content": lane(),
+                "files": [{"path": EXAMPLE, "body": "# the example, as drafted\n"}],
+                "message": "Add the docs server example",
+            },
+        )
+    )
+
+    (proposal,) = await _proposals(maker, chat_turn.conversation_id)
+    diff = proposal.preview["diff"]
+    assert f"--- /dev/null\n+++ b/{EXAMPLE}\n" in diff
+    assert "+# the example, as drafted\n" in diff
+    assert proposal.preview["message"] == "Add the docs server example"
 
 
 async def test_the_toolbox_offers_the_twins_as_neither_read_only_nor_destructive(
@@ -346,6 +384,7 @@ async def test_the_restart_twin_previews_the_footprint_and_pins_the_lane_head(
         {"number": 5, "url": "https://github.test/acme/pull/5", "head": SPEC, "base": "main"}
     ]
     assert preview["delete_branches"] == [SPEC]
+    assert preview["pull_name"] == "pull request"
     async with maker() as session:
         recorded = await session.scalars(select(Event.type).where(Event.ticket_id == ticket.id))
         assert recorded.all() == []
@@ -403,6 +442,48 @@ async def test_the_restart_twin_refuses_what_approve_would_refuse(
 
     assert await _proposals(maker, chat_turn.conversation_id) == []
     assert await _items(maker, chat_turn.conversation_id) == 0
+
+
+async def test_the_restart_twin_reads_a_gitlab_project_from_gitlab(
+    maker: async_sessionmaker[AsyncSession],
+    chat_turn: SeededChatTurn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The toolbox has no GitHub port, as a GitLab project has no GitHub connection."""
+    async with maker() as session:
+        ticket = await on_gitlab(session, monkeypatch, GitLabProject())
+        await session.commit()
+
+    tool_data(
+        await chat_toolbox(maker, chat_turn).call(
+            "factorial_ticket_restart", {"ticket": f"id:{ticket.id}"}
+        )
+    )
+
+    (proposal,) = await _proposals(maker, chat_turn.conversation_id)
+    assert proposal.preview["close_prs"] == [
+        {"number": 5, "url": GITLAB_PULL_URL, "head": SPEC, "base": "main"}
+    ]
+    assert proposal.preview["delete_branches"] == [SPEC]
+
+
+async def test_the_restart_twin_of_a_gitlab_project_needs_gitlab_configured(
+    maker: async_sessionmaker[AsyncSession],
+    chat_turn: SeededChatTurn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with maker() as session:
+        ticket = await on_gitlab(session, monkeypatch, None)
+        await session.commit()
+
+    tool_refused(
+        await chat_toolbox(maker, chat_turn).call(
+            "factorial_ticket_restart", {"ticket": f"id:{ticket.id}"}
+        ),
+        "GitLab is not configured",
+    )
+
+    assert await _proposals(maker, chat_turn.conversation_id) == []
 
 
 async def test_the_restart_twin_needs_a_way_to_read_github(

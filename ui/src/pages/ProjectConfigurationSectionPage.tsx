@@ -63,17 +63,24 @@ type BodyProps = {
   onFullPage: (on: boolean) => void;
   /** The header's actions, for a body whose controls act on the whole page. */
   actionsSlot: HTMLElement | null;
+  /** The top of the page, for a body whose messages lead it rather than sit by its buttons. */
+  messagesSlot: HTMLElement | null;
+  /** No working GitHub connection: none stored, or one GitHub refuses. */
+  notConnected: boolean;
+  /** The `app_access` row, when GitHub refuses the connection for the project's repository. */
+  unreachable?: ReadinessItem;
 };
 
 const BODIES: Record<SectionSlug, ComponentType<BodyProps>> = {
   details: ({ project }) => <ProjectDetailsBody project={project} />,
   "repository-setup": RepositorySetupBody,
   "ticket-source": TicketSourceBody,
-  process: ({ project, branch, onFullPage, actionsSlot }) => (
+  process: ({ project, branch, onFullPage, actionsSlot, notConnected, unreachable }) => (
     <ProcessSection
       project={project}
       branch={branch}
-      notConnected={githubNotConnected(project)}
+      notConnected={notConnected}
+      unreachable={unreachable}
       onFullPage={onFullPage}
       actionsSlot={actionsSlot}
     />
@@ -98,6 +105,7 @@ export function ProjectConfigurationSectionPage() {
   const runtimes = useRuntimes({ enabled: canRuntimes });
   const [fullPage, setFullPage] = useState(false);
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null);
+  const [messagesSlot, setMessagesSlot] = useState<HTMLElement | null>(null);
   usePageTitle([section?.title ?? "Project settings", project?.name]);
 
   if (retired) return <Navigate to={configurationHref(projectId, retired)} replace />;
@@ -133,6 +141,8 @@ export function ProjectConfigurationSectionPage() {
       : reported;
   const status = statusOf(section, row, project, canRuntimes ? runtimes.data : null);
   const neverBlocks = rows.length > 0 && rows.every((own) => NEVER_BLOCKS.has(own.key));
+  const unreachable = githubUnreachable(project, probes.data?.readiness);
+  const notConnected = githubNotConnected(project) || unreachable !== undefined;
 
   return (
     <div className="space-y-6">
@@ -193,10 +203,11 @@ export function ProjectConfigurationSectionPage() {
               !(own.key === "process_config" && saysHeadReview(branch)) &&
               // With no GitHub connection the section says that cause, with its fix, in place of
               // "never synced", whose advice to sync cannot be taken yet.
-              !(own.key === "process_config" && githubNotConnected(project)),
+              !(own.key === "process_config" && notConnected),
           )}
         />
       </div>
+      <div ref={setMessagesSlot} className="space-y-4 empty:hidden" />
       <Panel bare={fullPage}>
         <Body
           section={section}
@@ -205,10 +216,28 @@ export function ProjectConfigurationSectionPage() {
           branch={branch}
           onFullPage={setFullPage}
           actionsSlot={actionsSlot}
+          messagesSlot={messagesSlot}
+          notConnected={notConnected}
+          unreachable={unreachable}
         />
       </Panel>
     </div>
   );
+}
+
+/** GitHub refuses the stored connection for the project's own repository: the token rejected,
+ *  the App not installed, the repository out of its reach. Only a `blocked` row counts: a check
+ *  that could not run is `unknown`, and an outage must not lock a working project. With an
+ *  intake repository elsewhere the row has a check per repository, and only this one's matters:
+ *  the process config lives on its `factorial` branch. */
+function githubUnreachable(
+  project: ProjectDetail,
+  probes: ReadinessItem[] | undefined,
+): ReadinessItem | undefined {
+  const access = probes?.find((own) => own.key === "app_access");
+  if (access?.state !== "blocked") return undefined;
+  const own = access.checks?.find((check) => check.key === project.github_repo);
+  return own?.passed ? undefined : access;
 }
 
 /** No GitHub connection, by the project's own row: a GitLab project has none to hold. */

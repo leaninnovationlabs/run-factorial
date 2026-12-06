@@ -7,12 +7,13 @@
 # This file is also the reference for two predicates. The format itself is commented in
 # ../factorial-simple/processes/process-simple.yaml.
 #
-# `request_approval()` holds when a person pressed Approve in the dashboard for this step's
+# `request_approval()` holds when a person pressed Approve Output in the dashboard for this step's
 # current run, at the commit the step's branch ends on now. A push after the press makes it
 # false again, and an approval of an earlier run (a retry, a redo, or another step on the same
 # branch) never counts. It is allowed only in an agent step's postconditions, and never under
 # `not`. A step that carries it always stops at its prompt and waits for a person when its
 # agent stops, and that wait does not count toward the step's `timeout`.
+# Only the brainstorm and plan steps carry it; the review step ends when its verdict is posted.
 #
 # `checklist_done(path, ref)` holds when every file matching `path` on every branch matching `ref`
 # has at least one task box and none still open. A box is a line that starts with `-`, `*`, `+`
@@ -35,7 +36,7 @@ description: Brainstorm, plan, build, review, code review, done
 
 roles:
   # Who answers the brainstorm's questions and reviews the design and the plan. A role decides
-  # whom the ticket is assigned to; it does not decide who may press Approve.
+  # whom the ticket is assigned to; it does not decide who may press Approve Output.
   spec_reviewers: ["{ticket_owner}"]
   code_reviewers: ["{ticket_owner}"] # single-reviewer sample; point at a real team later
 
@@ -51,6 +52,10 @@ defaults:
       comment: |
         Factorial stopped at {step} after {attempt} attempt(s): {failure_summary}.
         Fix the cause, then remove `factorial:blocked` to retry.
+
+vars: # the branch and the base are written once and inlined everywhere below
+  base: main
+  branch: "sp/{ticket}"
 
 entry:
   when:
@@ -68,8 +73,8 @@ steps:
     next: plan
     workspace:
       repo: "{repo}"
-      base: main
-      branch: "sp/{ticket}-{slug}" # {slug} is chosen here and kept by every later step
+      base: "{base}"
+      branch: "{branch}-{slug}" # {slug} is chosen here and kept by every later step
     preconditions:
       all:
         - ticket_has_assignee()
@@ -81,12 +86,12 @@ steps:
       comment: "Brainstorm agent starting (attempt {attempt}). It may ask questions in the run's terminal before it writes the design."
     postconditions:
       all:
-        - branch_exists("sp/{ticket}-*")
-        - file_exists("docs/superpowers/specs/{ticket}-*-design.md", "sp/{ticket}-*")
+        - branch_exists("{branch}-*")
+        - file_exists("docs/superpowers/specs/{ticket}-*-design.md", "{branch}-*")
         # The person's approval, at the commit the design ends on. Until then the run waits.
         - request_approval()
     # Shown beside each run, read from this step's branch: where the person reads the design
-    # before pressing Approve. Display only; `file_exists` above is what requires the file.
+    # before pressing Approve Output. Display only; `file_exists` above is what requires the file.
     preview:
       files:
         - { path: "docs/superpowers/specs/{ticket}-{slug}-design.md", label: "Design" }
@@ -99,8 +104,8 @@ steps:
     next: build
     workspace:
       repo: "{repo}"
-      base: main
-      branch: "sp/{ticket}-{slug}"
+      base: "{base}"
+      branch: "{branch}-{slug}"
     inputs:
       - ticket_body
       - file: "docs/superpowers/specs/{ticket}-*-design.md"
@@ -108,8 +113,8 @@ steps:
       comment: "Planning agent starting (attempt {attempt}). It turns the approved design into a plan of tasks."
     postconditions:
       all:
-        - branch_exists("sp/{ticket}-*")
-        - file_exists("docs/superpowers/plans/{ticket}-*-plan.md", "sp/{ticket}-*")
+        - branch_exists("{branch}-*")
+        - file_exists("docs/superpowers/plans/{ticket}-*-plan.md", "{branch}-*")
         # A fresh approval for this run: the design's approval does not carry over.
         - request_approval()
     # A tab shows a file only if this step's own attempts changed it, so the design, which the
@@ -127,8 +132,8 @@ steps:
     timeout: 2h # a whole plan of tasks; working time only, as the default
     workspace:
       repo: "{repo}"
-      base: main
-      branch: "sp/{ticket}-{slug}"
+      base: "{base}"
+      branch: "{branch}-{slug}"
     inputs:
       - ticket_body
       - file: "docs/superpowers/specs/{ticket}-*-design.md"
@@ -137,10 +142,13 @@ steps:
       comment: "Implement agent starting (attempt {attempt}). It builds the approved plan one task at a time."
     postconditions:
       all:
-        - pr_open("sp/{ticket}-*", "main")
+        - pr_open("{branch}-*", "{base}")
         # Every task box in the plan ticked. The agent ticks a task's boxes in the commit that
         # completes it, so the plan merged with the code says what was done.
-        - checklist_done("docs/superpowers/plans/{ticket}-*-plan.md", "sp/{ticket}-*")
+        - checklist_done("docs/superpowers/plans/{ticket}-*-plan.md", "{branch}-*")
+    preview:
+      files:
+        - { path: "docs/superpowers/plans/{ticket}-{slug}-plan.md", label: "Plan" }
 
   # ------------------------------------------------------------------ 4. review (agent)
   - name: review
@@ -150,11 +158,11 @@ steps:
     next: code_review_gate
     workspace:
       repo: "{repo}"
-      base: main
-      branch: "sp/{ticket}-{slug}"
+      base: "{base}"
+      branch: "{branch}-{slug}"
     preconditions:
       all:
-        - pr_open("sp/{ticket}-*", "main")
+        - pr_open("{branch}-*", "{base}")
     inputs:
       - file: "docs/superpowers/specs/{ticket}-*-design.md"
       - file: "docs/superpowers/plans/{ticket}-*-plan.md"
@@ -164,8 +172,13 @@ steps:
       all:
         # The verdict comment proves the review ran; its text is not checked. Its fixes must
         # leave the plan done.
-        - pr_comment_contains("sp/{ticket}-*", "## Review Verdict")
-        - checklist_done("docs/superpowers/plans/{ticket}-*-plan.md", "sp/{ticket}-*")
+        - branch_exists("{branch}-*")
+        - pr_comment_contains("{branch}-*", "## Review Verdict")
+        - checklist_done("docs/superpowers/plans/{ticket}-*-plan.md", "{branch}-*")
+    preview:
+      files:
+        - { path: "docs/superpowers/plans/{ticket}-{slug}-plan.md", label: "Plan" }
+        - { path: "**/*", label: "Changed" }
     onSuccess:
       ticketLabel: "factorial:code-review"
       assign: ["{roles.code_reviewers}"]
@@ -178,7 +191,7 @@ steps:
     next: done
     gate:
       type: pr_approval
-      pr: { head: "sp/{ticket}-*", base: "main" }
+      pr: { head: "{branch}-*", base: "{base}" }
       approvers: ["{roles.code_reviewers}"]
       approverPermission: write
       waiting:

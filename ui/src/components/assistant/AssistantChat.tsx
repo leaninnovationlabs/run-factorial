@@ -12,7 +12,9 @@
  * The Drawer's header also has Minimize, which every frame has and which puts the conversation
  * away as a bar in the page's corner, and Maximize, which takes the Drawer to its full width and
  * lifts the conversation's reading width with it. Over the composer, a line names the project a
- * message is about (`AskingAbout`).
+ * message is about (`AskingAbout`). A file dropped anywhere on a frame attaches as a picked one
+ * does (`useFileDrop`), except while the composer waits on a turn; with no composer, the
+ * assistant not set up, a drop shows nothing and attaches nothing.
  *
  * It opens on the conversation the provider holds, or the most recent one. A message is sent with
  * the dashboard page the reader came from as its context (`AssistantSession.contextPage`), and a conversation with none yet is made by the first
@@ -45,16 +47,19 @@ import {
 import type { ChatPointed } from "../../api/types";
 import { Drawer, ErrorMessage, IconButton, SectionMessage } from "../ui";
 import { useIsPhone } from "../ui/media";
-import { AskingAbout } from "./AskingAbout";
+import { AskingAbout, useProjectIdOf } from "./AskingAbout";
 import { type AssistantSession, DashboardLink, useAssistant } from "./AssistantProvider";
 import { Composer } from "./Composer";
 import { ConversationSwitcher } from "./ConversationSwitcher";
 import { DockPanel } from "./DockPanel";
+import { DropOverlay } from "./DropOverlay";
 import type { Draft, Pointed } from "./draft";
 import { TextStepContext } from "./frames";
 import { ItemStream } from "./ItemStream";
+import { ChatProject } from "./items/AssistantText";
 import { MiniWindow } from "./MiniWindow";
 import { isBlank, isLive } from "./useConversationStream";
+import { useFileDrop } from "./useFileDrop";
 import { ViewOptions } from "./ViewOptions";
 
 const TITLE_MAX = 80;
@@ -91,6 +96,7 @@ export function AssistantChat({
   onClose?: () => void;
 }) {
   const { conversationId, onConversation, scrollTop, contextPage, draft, setDraft } = session;
+  const chatProject = useProjectIdOf(contextPage.current);
   const { isWide, setWide, stream, startsNew, wantsFocus, pointedCount } = session;
   const assistant = useAssistant();
   const phone = useIsPhone();
@@ -104,6 +110,8 @@ export function AssistantChat({
   const message = useSendMessage();
   const cancel = useCancelTurn();
   const composer = useRef<HTMLTextAreaElement>(null);
+  const attach = useRef<(files: File[]) => void>(null);
+  const [zone, setZone] = useState<HTMLElement | null>(null);
   const [focusAsked, askFocus] = useState(0);
   /** The turn the stream showed when the API said another was under way. */
   const [refusedAt, setRefusedAt] = useState<{ conversation: number; turn: number } | null>(null);
@@ -151,6 +159,13 @@ export function AssistantChat({
     refusedAt !== null &&
     refusedAt.conversation === conversationId &&
     (stream.turn?.id ?? 0) <= refusedAt.turn;
+  /** The composer's own test: while it holds, the paperclip is unavailable too. */
+  const busy = isLive(stream.turn) || blocked;
+  const isOver = useFileDrop(zone, {
+    enabled: !notSetUp && !busy,
+    onFiles: (files) => attach.current?.(files),
+  });
+  const overlay = isOver && <DropOverlay />;
   /** A refused Stop is true only while the turn it was for still runs. */
   const stopError =
     isLive(stream.turn) && cancel.variables === stream.turn.id ? cancel.error : null;
@@ -263,15 +278,17 @@ export function AssistantChat({
           </SectionMessage>
         </div>
       ) : (
-        <ItemStream
-          key={conversationId ?? "new"}
-          items={stream.items}
-          turn={stream.turn}
-          onRetry={(text, page, pointed) => void send({ text, pointed, files: [] }, page)}
-          scrollTop={scrollTop}
-          wide={variant === "drawer" && isWide}
-          dense={beside}
-        />
+        <ChatProject.Provider value={chatProject}>
+          <ItemStream
+            key={conversationId ?? "new"}
+            items={stream.items}
+            turn={stream.turn}
+            onRetry={(text, page, pointed) => void send({ text, pointed, files: [] }, page)}
+            scrollTop={scrollTop}
+            wide={variant === "drawer" && isWide}
+            dense={beside}
+          />
+        </ChatProject.Provider>
       )}
     </>
   );
@@ -289,6 +306,7 @@ export function AssistantChat({
       <AskingAbout page={contextPage.current} />
       <Composer
         inputRef={composer}
+        attachRef={attach}
         draft={draft}
         onDraft={setDraft}
         compact={beside}
@@ -319,6 +337,7 @@ export function AssistantChat({
         width={isWide ? "full" : "medium"}
         bare
         initialFocusRef={composer}
+        panelRef={setZone}
         onClose={onClose}
         actions={
           <>
@@ -342,6 +361,7 @@ export function AssistantChat({
         footer={foot}
       >
         {conversation}
+        {overlay}
       </Drawer>
     );
   }
@@ -365,6 +385,8 @@ export function AssistantChat({
         <DockPanel
           width={assistant.prefs.dock}
           onResize={(dock) => assistant.setPrefs({ dock })}
+          panelRef={setZone}
+          overlay={overlay}
           actions={
             <>
               {switcher}
@@ -387,6 +409,8 @@ export function AssistantChat({
         <MiniWindow
           size={assistant.prefs.mini}
           onResize={(mini) => assistant.setPrefs({ mini })}
+          panelRef={setZone}
+          overlay={overlay}
           before={<ViewOptions windowSize />}
           after={
             <>
@@ -411,10 +435,11 @@ export function AssistantChat({
 
   return (
     <section
+      ref={setZone}
       aria-labelledby="assistant-title"
       data-assistant-chat
       // On a phone it is the window (`bleed`, `routes.tsx`), so it draws no frame of its own.
-      className="flex h-full min-h-0 flex-col overflow-hidden bg-surface md:rounded-lg md:border md:border-default"
+      className="relative flex h-full min-h-0 flex-col overflow-hidden bg-surface md:rounded-lg md:border md:border-default"
     >
       <header className="flex items-center justify-between gap-4 border-b border-default px-4 py-3 md:px-5">
         {/* The page's one heading: the shell moves the focus here after a navigation. */}
@@ -433,6 +458,7 @@ export function AssistantChat({
       <footer className="border-t border-default px-3 py-3 md:px-5">
         <div className="mx-auto w-full max-w-4xl">{foot}</div>
       </footer>
+      {overlay}
     </section>
   );
 }

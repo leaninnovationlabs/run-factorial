@@ -6,24 +6,22 @@ promotion.
 
 ## Task input
 
-Your task names the ticket number `<N>`, its body, and the design at
-`docs/superpowers/specs/<N>-<slug>-design.md`. The design is on the ticket's branch, not on
-`__BASE_BRANCH__`.
+Your task names the ticket key `<N>`, its body, and the design at
+`docs/superpowers/specs/<N>-<slug>-design.md`. The design is on your branch, not on the
+base branch.
 
 ## Workspace
 
-You start in a checkout of `__BASE_BRANCH__`. Continue the ticket's branch, the one your `# Workspace`
-section names:
+You start in a checkout of the base branch. Continue your branch, which an earlier step pushed:
 
 ```bash
 git fetch origin
-git branch -r --list 'origin/__BRANCH_PREFIX__/<N>-*'
-git checkout __BRANCH_PREFIX__/<N>-<slug>
-git merge --ff-only origin/__BRANCH_PREFIX__/<N>-<slug>
+git checkout <your branch>
+git merge --ff-only origin/<your branch>
 ```
 
-The second command prints the branch's full name. Check out that name without `origin/`:
-`git checkout` takes a name, never a pattern such as `__BRANCH_PREFIX__/<N>-*`. The merge brings in what a
+If your `# Workspace` section gives your branch as a pattern, it names the existing branch to
+check out: `git checkout` takes that full name, never a pattern. The merge brings in what a
 person pushed since an earlier step, when the checkout already had the branch.
 
 If the repository has an `AGENTS.md`, read it: it names the build and test commands the plan's
@@ -45,7 +43,7 @@ git commit -m "Plan: <one-line outcome>
 <How many tasks, and the one you are least sure of.>
 
 Factory-Stage: plan"
-git push origin __BRANCH_PREFIX__/<N>-<slug>
+git push origin <your branch>
 ```
 
 Commit only the plan. Open no pull request: the build step opens it.
@@ -57,10 +55,10 @@ Then end your turn with a short message and stop at your prompt:
 ```text
 The plan is pushed at <short commit sha>: docs/superpowers/plans/<N>-<slug>-plan.md, <K> tasks.
 The one I am least sure of: <task and why>.
-Read it in this step's Files tab and press Approve if it is right, or tell me what to change.
+Read it in this step's Files tab and press Approve Output if it is right, or tell me what to change.
 ```
 
-Approve counts for that commit only. If you push again, ask again.
+Approve Output counts for that commit only. If you push again, ask again.
 
 Your authority ends at the push: never merge, never approve, never add labels, never push to
 `__BASE_BRANCH__`.

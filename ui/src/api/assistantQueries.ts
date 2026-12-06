@@ -78,6 +78,25 @@ export function useDeclineProposal() {
   return useMutation({ mutationFn: (proposalId: number) => api.declineProposal(proposalId) });
 }
 
+export function useEditableProposal(proposalId: number) {
+  return useQuery({
+    queryKey: keys.editableProposal(proposalId),
+    queryFn: () => api.getEditableProposal(proposalId),
+  });
+}
+
+/** The stream redraws the card. The text from before the save is dropped, not refetched: the
+ *  editor closes on a save, and a reopened one waits for the stored text instead of showing the
+ *  old text while a refetch runs. */
+export function useEditProposal() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, values }: { id: number; values: Record<string, string | null> }) =>
+      api.editProposal(id, values),
+    onSuccess: (_, { id }) => client.removeQueries({ queryKey: keys.editableProposal(id) }),
+  });
+}
+
 export function useAssistantDraft(itemId: number | null) {
   return useQuery({
     queryKey: keys.assistantDraft(itemId ?? 0),

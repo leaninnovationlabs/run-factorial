@@ -8,9 +8,10 @@ import {
   useTicketIssue,
   useUnblockTicket,
 } from "../../api/queries";
-import type { RequestResult, TicketDetail } from "../../api/types";
+import type { RequestResult, TicketDetail, TrackerDisplay } from "../../api/types";
 import { type ForgeHost, forgeName } from "../../forge";
 import type { TicketCondition } from "../../status";
+import { ticketLabel } from "../../ticketKey";
 import { RedoStep } from "../activity/RedoStep";
 import {
   ActionError,
@@ -40,7 +41,7 @@ import { requestNote } from "./requestNote";
 export function TicketActions({
   ticket,
   condition,
-  repo,
+  tracker,
   forge,
   failing,
   refresh,
@@ -55,8 +56,8 @@ export function TicketActions({
 }: {
   ticket: TicketDetail;
   condition: TicketCondition | null;
-  repo: string | undefined;
-  forge?: ForgeHost;
+  tracker: TrackerDisplay | null;
+  forge: ForgeHost;
   failing: boolean;
   refresh: ReturnType<typeof useRefreshTicket>;
   interruptNote: string | null;
@@ -74,6 +75,7 @@ export function TicketActions({
   /** Lets the gate's message arm Close and exit, so there is one confirmation. */
   closeAndExitControl?: Ref<ConfirmPopupHandle>;
 }) {
+  const noun = tracker?.ticket_noun ?? "issue";
   const exit = useExitTicket(ticket.id);
   const closeAndExit = useCloseAndExitTicket(ticket.id);
   const reenter = useReenterTicket(ticket.id);
@@ -145,7 +147,7 @@ export function TicketActions({
       <IssueActions
         ticketId={ticket.id}
         externalKey={ticket.external_key}
-        repo={repo}
+        tracker={tracker}
         forge={forge}
         size="md"
       />
@@ -168,11 +170,11 @@ export function TicketActions({
         <ConfirmPopup
           key={`close-exit-${condition}`}
           label="Close and exit"
-          title="Close the issue and exit this ticket?"
+          title={`Close the ${noun} and exit this ticket?`}
           iconBefore="exclamation-circle"
           spacing="compact"
           confirmLabel="Close and exit"
-          consequence={`This closes issue #${ticket.external_key} on ${forgeName(forge)} and exits the ticket. To bring it back, reopen the issue, then press Re-enter.`}
+          consequence={`This closes ${noun} ${ticketLabel(ticket.external_key)} on ${tracker?.name ?? forgeName(forge)} and exits the ticket. To bring it back, reopen the ${noun}, then press Re-enter.`}
           resetKey={condition ?? "none"}
           isPending={closeAndExit.isPending}
           handle={closeAndExitControl}
@@ -228,6 +230,7 @@ export function TicketActions({
       )}
       {redoTarget && (
         <RedoStep
+          forge={forge}
           ticketId={ticket.id}
           projectId={ticket.project_id}
           step={redoTarget}
@@ -289,6 +292,7 @@ export function TicketActions({
       {restarting && (
         <RestartDialog
           ticket={ticket}
+          forge={forge}
           onClose={() => setRestarting(false)}
           onRestarted={(result) => {
             setRestarting(false);

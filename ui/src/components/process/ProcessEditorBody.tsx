@@ -1,4 +1,7 @@
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../../api/client";
+import { keys } from "../../api/keys";
 import {
   useChangePermits,
   useCheckConfig,
@@ -10,13 +13,12 @@ import {
   useValidateProcess,
 } from "../../api/queries";
 import type { EditorDraftPayload, ProjectDetail } from "../../api/types";
-import { shortSha } from "../../format";
 import { usePointEntries } from "../assistant/AssistantProvider";
 import {
-  Code,
   CodeEditor,
   ConfirmDialog,
   ContextMenu,
+  DiffBlock,
   DropdownMenu,
   ErrorMessage,
   IconButton,
@@ -28,9 +30,10 @@ import {
   useCopy,
   VisuallyHidden,
 } from "../ui";
+import { unifiedDiff } from "../ui/diff";
 import { commitButtonState, unconfirmedStaleCount } from "./commitGate";
 import { EditorActions, type EditorHeading } from "./EditorActions";
-import { EditorMessages } from "./EditorMessages";
+import { commitFlag, editorNotices, validFlag } from "./EditorMessages";
 import { readBundleDraft, reconcile, writeBundleDraft } from "./explorer/bundleDraft";
 import { ConfigTree } from "./explorer/ConfigTree";
 import {
@@ -41,8 +44,10 @@ import {
   constructLabel,
   constructName,
   constructNameProblem,
+  constructOf,
   constructsFor,
-  isEmptyManifest,
+  MCP_JSON,
+  withMcpEntry,
 } from "./explorer/constructs";
 import {
   type CreatedFiles,
@@ -59,7 +64,7 @@ import {
   toConfigDeletes,
   writeDeletedFiles,
 } from "./explorer/deletedFiles";
-import { FilePane } from "./explorer/FilePane";
+import { ChangesToggle, FilePane } from "./explorer/FilePane";
 import { NewEntry } from "./explorer/NewEntry";
 import { PaneResizer } from "./explorer/PaneResizer";
 import { clampWidth, MIN_WIDTH, readPaneWidth, writePaneWidth } from "./explorer/paneWidth";
@@ -85,6 +90,8 @@ import {
 } from "./explorer/tree";
 import { type FileTab, FileTabs } from "./FileTabs";
 import { laneNameFor, laneNameIn, withLaneName } from "./laneName";
+import { ProblemsPanel } from "./ProblemsPanel";
+import { editorProblems, ofTone, type Problem, type ProblemTone, problemsByFile } from "./problems";
 import { clearDraft } from "./processDraft";
 import { withRuntimeLine } from "./runtimeLine";
 import { permitsToAdd, permitting } from "./runtimePermit";
@@ -120,7 +127,6 @@ const NAMING: Record<Construct["kind"], { placeholder: string; submit: string }>
   skill: { placeholder: "review-notes", submit: "Create skill" },
 };
 
-const AGENT_MANIFEST = /\/agents\/([^/]+)\/agent\.yaml$/;
 const fileNameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
 /**
@@ -143,6 +149,7 @@ export function ProcessEditorBody({
   initialText,
   initialTitle,
   initialFile,
+  initialLine,
   initialDraft,
   onPreviewContent,
   heading,
@@ -159,6 +166,8 @@ export function ProcessEditorBody({
   initialTitle?: string;
   /** The file to open on instead of the process file, by its path under the config folder. */
   initialFile?: string;
+  /** A line of `initialFile` to scroll to once it is on screen. */
+  initialLine?: number;
   /** An assistant's draft (`useEditorDraft`): its text and files replace the stored draft once
    *  seeding lands. The section asks first when that would replace unsaved edits. */
   initialDraft?: EditorDraftPayload;
@@ -203,10 +212,19 @@ export function ProcessEditorBody({
   // --- the file explorer: what a commit from `text` would create, and what the operator
   // has picked and edited out of it ------------------------------------------------------------
 
-  const { verdict, validForText, checkingValidity, checkFailed } = useProcessValidation(
-    validate,
-    readOnly ? "" : text,
-  );
+  const { verdict, verdictText, validForText, checkingValidity, checkFailed } =
+    useProcessValidation(validate, readOnly ? "" : text);
+
+  // --- the problems panel: which problem is selected, and the line a press asked to see -------
+  const [problemsOpen, setProblemsOpen] = useState(false);
+  const [selectedProblem, setSelectedProblem] = useState<string | null>(null);
+  const [issueFilter, setIssueFilter] = useState<ProblemTone | null>(null);
+  const [reveal, setReveal] = useState<{ path: string | null; line: number } | null>(null);
+  const [lineAsked, setLineAsked] = useState(initialLine);
+  const revealed = useCallback(() => {
+    setReveal(null);
+    setLineAsked(undefined);
+  }, []);
 
   // The explorer is on screen the whole time the editor is open, so the preview runs itself
   // rather than waiting for a click: as soon as the text validates, ask the server what a pull
@@ -450,7 +468,8 @@ export function ProcessEditorBody({
   const unconfirmedStale =
     unconfirmedStaleCount(staleList, selected, confirmed) + repoStale.length + deleteStale.length;
 
-  const firstTab = initialFile ? `${configDir}/${initialFile}` : PROCESS_TAB;
+  const asked = initialFile ? `${configDir}/${initialFile}` : null;
+  const firstTab = asked && asked !== processPath ? asked : PROCESS_TAB;
   const tabs = tabState ?? { open: [firstTab], active: firstTab };
   const pathOf = (key: string) => (key === PROCESS_TAB ? processPath : key);
   const isProcess = tabs.active === PROCESS_TAB;
@@ -655,6 +674,42 @@ export function ProcessEditorBody({
     };
   }
 
+  const processOriginal = laneIsNew ? "" : (baseline ?? "");
+  const processChanged = !readOnly && (dirty || laneIsNew) && text !== processOriginal;
+  const [processChanges, setProcessChanges] = useState(false);
+  const processDiff = useMemo(
+    () => (processChanged && processChanges ? unifiedDiff(processOriginal, text, processPath) : ""),
+    [processChanged, processChanges, processOriginal, text, processPath],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a tab change is the event
+  useEffect(() => setProcessChanges(false), [tabs.active]);
+
+  const queryClient = useQueryClient();
+  /** Every file the commit carries, as one diff against the pin; a file the branch lacks diffs
+   *  against nothing. */
+  async function reviewDiff(): Promise<string> {
+    const sent = draftToSend();
+    const versionId = listedFrom?.id;
+    const originalOf = async (path: string) =>
+      versionId === undefined
+        ? ""
+        : (
+            await queryClient.fetchQuery({
+              queryKey: keys.configFile(project.id, versionId, path),
+              queryFn: () => api.readConfigFile(project.id, versionId, path),
+              staleTime: Infinity,
+            })
+          ).content;
+    const parts = [processChanged ? unifiedDiff(processOriginal, text, processPath) : ""];
+    for (const [path, { body }] of Object.entries(repoEdits.data).sort(([a], [b]) =>
+      a.localeCompare(b),
+    ))
+      parts.push(unifiedDiff(await originalOf(path), body, path));
+    for (const { path, body } of [...sent.created, ...sent.files])
+      parts.push(unifiedDiff("", body, path));
+    return parts.join("");
+  }
+
   // A verdict belongs to the draft it judged: any change to what a commit would carry drops it.
   const { reset: dropCheck } = check;
   // biome-ignore lint/correctness/useExhaustiveDependencies: each dependency is a part of the draft, and a change to any of them is the event
@@ -722,6 +777,8 @@ export function ProcessEditorBody({
         setSelectedOverride(null);
         setExpandedOverride(null);
         setConfirmed(new Set());
+        const flag = commitFlag(result);
+        if (flag) showFlag(flag);
         if (result.sync_error !== null) return;
         // The process on screen is gone, so there is nothing left here to edit. By the file of
         // the process the editor opened on as well as the text's own: a renamed text writes a
@@ -910,6 +967,10 @@ export function ProcessEditorBody({
   /** Every folder and file `construct` needs, named `name`, as new files filled from its shell. */
   function createConstruct(construct: Construct, name: string) {
     setMaking(null);
+    if (construct.kind === "mcp") {
+      addMcpServer(name);
+      return;
+    }
     const files = constructFiles(shells, construct, configDir, name);
     const [first, ...rest] = Object.keys(files);
     if (first === undefined) return;
@@ -928,6 +989,31 @@ export function ProcessEditorBody({
     openTab(first);
   }
 
+  /** A server is an entry of the one `.mcp.json`: added to the file a draft created, written
+   *  whole when there is none, and left to the operator in the repo's own copy. */
+  function addMcpServer(name: string) {
+    const [path, body] =
+      Object.entries(constructFiles(shells, { kind: "mcp" }, configDir, name))[0] ?? [];
+    if (path === undefined || body === undefined) return;
+    const created = createdFiles.data[path];
+    if (created !== undefined) {
+      const next = withMcpEntry(created, body, name);
+      if (next === null) {
+        showFlag({
+          appearance: "warning",
+          title: `${MCP_JSON} already names ${name}, or is not valid JSON.`,
+        });
+        return;
+      }
+      createdFiles.write({ ...createdFiles.data, [path]: next });
+    } else if (knownPaths.includes(path)) {
+      showFlag({ appearance: "info", title: `Add ${name} under mcpServers in ${MCP_JSON}.` });
+    } else {
+      createdFiles.write({ ...createdFiles.data, [path]: body });
+    }
+    openTab(path);
+  }
+
   /** An agent a step already names: the name is the config's, so a refusal is said in a flag. */
   function createNamedAgent(name: string) {
     const construct: Construct = { kind: "agent" };
@@ -936,27 +1022,36 @@ export function ProcessEditorBody({
     else createConstruct(construct, name);
   }
 
-  /** Replaces a manifest that holds only comments with the agent shell, and adds whichever of
-   *  the shell's other files nothing provides yet. */
-  function fillFromShell(manifest: string, name: string) {
-    const files = constructFiles(shells, { kind: "agent" }, configDir, name);
-    const body = files[manifest];
-    if (body === undefined) return;
-    editRepoFile(manifest, body);
+  /** The open file's body as its construct's shell has it, beside whichever of the shell's other
+   *  files nothing provides yet; null when no shell has this path. */
+  const shellFill = (() => {
+    const of = readOnly ? null : constructOf(openPath, configDir);
+    if (!of) return null;
+    const files = constructFiles(shells, of.construct, configDir, of.name);
+    const body = files[openPath];
+    if (body === undefined) return null;
     const missing = Object.entries(files).filter(
-      ([path]) => path !== manifest && !knownPaths.includes(path),
+      ([path]) => path !== openPath && !knownPaths.includes(path) && !(path in createdFiles.data),
     );
-    createdFiles.write({ ...createdFiles.data, ...Object.fromEntries(missing) });
-  }
+    return {
+      body: of.construct.kind === "process" ? withRuntimeLine(body, runtime) : body,
+      missing: Object.fromEntries(missing),
+    };
+  })();
 
-  const emptyManifest = AGENT_MANIFEST.exec(openPath);
-  const canFillShell =
-    !readOnly &&
-    emptyManifest !== null &&
-    Boolean(shells.agent) &&
-    !(openPath in repoEdits.data) &&
-    repoFile.data !== undefined &&
-    isEmptyManifest(repoFile.data.content);
+  function fillFromShell() {
+    if (!shellFill) return;
+    if (isCreated) {
+      createdFiles.write({
+        ...createdFiles.data,
+        ...shellFill.missing,
+        [openPath]: shellFill.body,
+      });
+      return;
+    }
+    editRepoFile(openPath, shellFill.body);
+    createdFiles.write({ ...createdFiles.data, ...shellFill.missing });
+  }
 
   // A referenced agent the branch, the catalog and this draft all lack: the commit would write
   // it a manifest that cannot run, so the way to a whole one is offered first.
@@ -970,6 +1065,67 @@ export function ProcessEditorBody({
     )
     .map((component) => component.name)
     .filter((name) => !(`${configDir}/agents/${name}/agent.yaml` in createdFiles.data));
+
+  const problems = editorProblems({ verdict, check: check.data, processPath });
+  // The first problem is selected until another is pressed, and a pressed one stays selected for
+  // as long as a recheck still finds it.
+  // Only a problem the filter shows can be the one whose lines are tinted.
+  const shownProblems = ofTone(problems, issueFilter);
+  const chosenProblem = shownProblems.find((p) => p.key === selectedProblem) ?? shownProblems[0];
+  const notices = editorNotices({
+    committed: commit.data,
+    sent: [
+      ...(commit.variables?.files ?? []),
+      ...(commit.variables?.edits ?? []),
+      ...(commit.variables?.created ?? []),
+    ],
+    requestError: commit.error ?? check.error ?? validate.error ?? raw.error ?? preview.error,
+    deleting: Object.keys(deletedFiles.data).sort(),
+    onOpenFile: openNamed,
+    missingAgents: readOnly ? [] : missingAgents,
+    onCreateAgent: createNamedAgent,
+    draftBase: draftBase ?? undefined,
+    seededSha: seededSha ?? undefined,
+  });
+  const checked = verdict !== undefined || check.data !== undefined;
+  const hasIssues = problems.length + notices.length > 0;
+  // Follows whether there are issues; a person's Show or Hide holds until that flips. A notice
+  // can come before any check answers, and closing before then would only flicker.
+  const judged = checked || notices.length > 0;
+  useEffect(() => {
+    if (judged) setProblemsOpen(hasIssues);
+  }, [judged, hasIssues]);
+
+  /** The selected problem's lines in `path` (null is the process file), while the panel is open
+   *  and the lines are still the text's: the live check's lines are for the text it judged, and
+   *  Validate's verdict is dropped by any edit. */
+  function markedIn(path: string | null) {
+    const problem = chosenProblem;
+    if (!problemsOpen || !problem || problem.line === null) return undefined;
+    if (problem.path !== path || (path === null && verdictText !== text)) return undefined;
+    return { from: problem.line, to: problem.endLine ?? problem.line, tone: problem.tone };
+  }
+
+  function revealIn(path: string | null) {
+    if (reveal) return reveal.path === path ? reveal.line : undefined;
+    const first = firstTab === PROCESS_TAB ? null : firstTab;
+    return lineAsked !== undefined && asked !== null && path === first ? lineAsked : undefined;
+  }
+
+  function selectProblem(problem: Problem) {
+    setSelectedProblem(problem.key);
+    openNamed(problem.path);
+    if (problem.line !== null) setReveal({ path: problem.path, line: problem.line });
+  }
+
+  /** The verdict chip's press: every validation issue on show, from the first one that can be
+   *  selected. A notice above it cannot be, so the first problem is the one. */
+  function showIssues() {
+    setIssueFilter(null);
+    setProblemsOpen(true);
+    const first = problems[0];
+    if (first) selectProblem(first);
+  }
 
   /** What a folder may be given, as the items under a menu's "Add new". `at` is where a
    *  right-click opened the menu; a menu opened from a button puts the focus back on that button
@@ -993,53 +1149,34 @@ export function ProcessEditorBody({
         heading={heading}
         commitButton={commitButton}
         onCommit={requestCommit}
-        onValidate={() => check.mutate(draftToSend())}
+        onValidate={() =>
+          check.mutate(draftToSend(), {
+            onSuccess: (result) => {
+              const flag = validFlag(result);
+              if (flag) showFlag(flag);
+            },
+          })
+        }
+        onShowIssues={showIssues}
         validating={check.isPending}
         unpermittedSlugs={needPermit}
         onPermitAndCommit={() =>
           permits.mutate(permitting(needPermit), { onSuccess: requestCommit })
         }
         text={text}
-        checkingValidity={checkingValidity}
         verdict={verdict}
         editedCount={editedCount}
         unchanged={unchanged}
         changed={changed}
         onDiscard={discardEdits}
+        onReviewChanges={reviewDiff}
+        deleting={Object.keys(deletedFiles.data).sort()}
         templates={templates.data?.templates ?? []}
         onTemplate={replaceWithTemplate}
         onCopy={() => copy(text)}
         importInput={importInput}
         onImport={setText}
       />
-      {/* Everything the commit button has to say sits under it, above both panes, so neither
-        pane moves when one of them appears. */}
-      <EditorMessages
-        committed={commit.data}
-        sent={[
-          ...(commit.variables?.files ?? []),
-          ...(commit.variables?.edits ?? []),
-          ...(commit.variables?.created ?? []),
-        ]}
-        requestError={commit.error ?? check.error ?? validate.error ?? raw.error ?? preview.error}
-        verdict={verdict}
-        deleting={Object.keys(deletedFiles.data).sort()}
-        check={check.data}
-        onOpenFile={openNamed}
-        missingAgents={readOnly ? [] : missingAgents}
-        onCreateAgent={createNamedAgent}
-      />
-      {draftBase && seededSha && (
-        <SectionMessage
-          appearance="warning"
-          title="The assistant's draft was written against another commit"
-          className="mx-4 my-3"
-        >
-          It was drafted from <Code>{shortSha(draftBase)}</Code>, and this editor started from{" "}
-          <Code>{shortSha(seededSha)}</Code>. Its process file replaces the whole file, so compare
-          it with what the process runs before you press Commit and sync.
-        </SectionMessage>
-      )}
       <div ref={panes} className="flex min-h-0 flex-1 flex-col md:flex-row">
         <div
           ref={filePanel}
@@ -1152,15 +1289,17 @@ export function ProcessEditorBody({
             onRestore={readOnly ? undefined : restorePaths}
             menuFor={readOnly ? undefined : menuFor}
             onContextMenu={readOnly ? undefined : (node, at) => setMenu({ node, at })}
+            problems={problemsByFile(problems, processPath)}
           />
           <ErrorMessage error={listing.error} />
         </div>
 
         <PaneResizer
-          width={paneWidth}
+          label="Resize the file panel"
+          size={paneWidth}
           min={MIN_WIDTH}
           max={clampWidth(Number.MAX_SAFE_INTEGER, panesWidth()) || paneWidth}
-          left={() => filePanel.current?.getBoundingClientRect().left ?? 0}
+          edge={() => filePanel.current?.getBoundingClientRect().left ?? 0}
           onResize={resizePane}
           onDone={() => writePaneWidth(keptWidth.current)}
         />
@@ -1200,19 +1339,36 @@ export function ProcessEditorBody({
                     The sync retires it. Tickets already on it keep running.
                   </SectionMessage>
                 )}
-                <CodeEditor
-                  label="process.yaml"
-                  file={processPath}
-                  value={text}
-                  onChange={readOnly || retiring ? undefined : setText}
-                  readOnly={readOnly || retiring}
-                  placeholder={
-                    readOnly
-                      ? undefined
-                      : "Start from a template, or paste an existing process file."
-                  }
-                  className="min-h-0 flex-1"
-                />
+                {processChanged && (
+                  <div className="flex shrink-0 justify-end border-b border-default px-3 py-1.5">
+                    <ChangesToggle showChanges={processChanges} onShow={setProcessChanges} />
+                  </div>
+                )}
+                {processDiff ? (
+                  <DiffBlock
+                    text={processDiff}
+                    label="Changes to process.yaml"
+                    isCopyable={false}
+                    className="min-h-0 flex-1 rounded-none [&>pre]:h-full"
+                  />
+                ) : (
+                  <CodeEditor
+                    label="process.yaml"
+                    file={processPath}
+                    value={text}
+                    onChange={readOnly || retiring ? undefined : setText}
+                    readOnly={readOnly || retiring}
+                    marked={markedIn(null)}
+                    revealLine={revealIn(null)}
+                    onRevealed={revealed}
+                    placeholder={
+                      readOnly
+                        ? undefined
+                        : "Start from a template, or paste an existing process file."
+                    }
+                    className="min-h-0 flex-1"
+                  />
+                )}
               </div>
             ) : isCreated ? (
               <FilePane
@@ -1220,14 +1376,20 @@ export function ProcessEditorBody({
                 body={createdFiles.data[openPath] ?? ""}
                 stale={false}
                 isNew
+                original=""
                 onChange={(body) => createdFiles.write({ ...createdFiles.data, [openPath]: body })}
                 revertLabel="Delete this new file"
                 onRevert={() => deletePaths([openPath])}
+                onFillShell={shellFill ? fillFromShell : undefined}
+                marked={markedIn(openPath)}
+                revealLine={revealIn(openPath)}
+                onRevealed={revealed}
               />
             ) : openRepo ? (
               <FilePane
                 file={openExplorerFile}
                 body={repoEdits.data[openPath]?.body ?? repoFile.data?.content ?? ""}
+                original={openPath in repoEdits.data ? (repoFile.data?.content ?? null) : undefined}
                 loading={
                   !(openPath in repoEdits.data) && Boolean(openRepo.sha) && repoFile.isPending
                 }
@@ -1257,10 +1419,13 @@ export function ProcessEditorBody({
                       : () => keepRepoEdit(openPath)
                 }
                 onFillShell={
-                  canFillShell && !openLock && !openDeleted && emptyManifest?.[1]
-                    ? () => fillFromShell(openPath, emptyManifest[1] ?? "")
+                  shellFill && !openLock && !openDeleted && repoFile.data
+                    ? fillFromShell
                     : undefined
                 }
+                marked={markedIn(openPath)}
+                revealLine={revealIn(openPath)}
+                onRevealed={revealed}
               />
             ) : unreadable ? (
               <FilePane
@@ -1274,17 +1439,40 @@ export function ProcessEditorBody({
               <FilePane
                 file={openExplorerFile}
                 body={draft[openPath]?.body ?? openExplorerFile.proposal?.body ?? ""}
+                original={readOnly ? undefined : ""}
                 stale={staleSet.has(openPath) && !confirmed.has(openPath)}
                 onChange={readOnly ? undefined : (body) => editFile(openPath, body)}
                 onRevert={readOnly ? undefined : () => revertFile(openPath)}
                 onConfirm={
                   readOnly ? undefined : () => setConfirmed((prev) => new Set(prev).add(openPath))
                 }
+                marked={markedIn(openPath)}
+                revealLine={revealIn(openPath)}
+                onRevealed={revealed}
               />
             )}
           </div>
         </div>
       </div>
+      {/* Read-only runs no check, so the panel has something to say only when a read failed. */}
+      {(!readOnly || notices.length > 0) && (
+        <ProblemsPanel
+          problems={problems}
+          notices={notices}
+          selected={chosenProblem?.key ?? null}
+          onSelect={selectProblem}
+          open={problemsOpen}
+          onToggle={() => setProblemsOpen((open) => !open)}
+          checking={!readOnly && checkingValidity && Boolean(text.trim())}
+          checked={checked}
+          processName={processPath.slice(processPath.lastIndexOf("/") + 1)}
+          filter={issueFilter}
+          onFilter={(tone) => {
+            setIssueFilter((shown) => (shown === tone ? null : tone));
+            if (!problemsOpen) setProblemsOpen(true);
+          }}
+        />
+      )}
       <ContextMenu
         at={menu?.at ?? null}
         label={menu ? `Actions for ${menu.node.name}` : ""}

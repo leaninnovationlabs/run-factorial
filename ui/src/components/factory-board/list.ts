@@ -8,6 +8,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import { ticketLabel } from "../../ticketKey";
 import {
   formatMetric,
   type IssueNode,
@@ -20,16 +21,7 @@ import {
 
 // --- naming ---------------------------------------------------------------------------------
 
-/**
- * The issue as people name it: `#123`. The API's key is the bare number (admission stores
- * `issue.number`); a key already carrying a repo is cut to its number, the repo being the row's
- * project suffix already. Anything else is shown whole rather than mangled.
- */
-export function issueNumber(externalKey: string): string {
-  if (/^\d+$/.test(externalKey)) return `#${externalKey}`;
-  const hash = externalKey.lastIndexOf("#");
-  return hash === -1 ? externalKey : externalKey.slice(hash);
-}
+export const issueNumber = ticketLabel;
 
 /** What the row cannot fit: the whole title, the process and step, the lane, and the figure. */
 export function rowFacts(node: IssueNode, metric: Metric | null): string {

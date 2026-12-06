@@ -11,19 +11,35 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
-from typing import Any, Final
+from typing import Annotated, Any, Final
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Path, Request, Response, status
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.access import Permission
+from orchestrator.adapters.connection import ConnectionRefused
+from orchestrator.adapters.people import TRACKER_USERS_KEY, checked_tracker_users
 from orchestrator.adapters.registry import (
+    TrackerEntry,
+    credential_tracker,
+    display_for_settings,
     display_of,
-    forge_of,
+    every_tracker_credential,
+    forge_kind_for,
+    host_failure,
+    is_code_host,
+    people_of,
+    project_forge,
+    registered_trackers,
+    tracker_credentials,
+    tracker_kind_for,
+    tracker_kind_of,
 )
 from orchestrator.api.access import SIGNED_IN, GrantDep, needs, require_dashboard_origin
 from orchestrator.api.auth import PersonDep, PrincipalDep
@@ -43,11 +59,13 @@ from orchestrator.api.deps import (
     ProtectionReaderDep,
     SessionDep,
     SettingsDep,
+    TrackerDep,
     WorkflowsReaderDep,
     read_bindings,
 )
 from orchestrator.api.guards import NoEchoRoute, refuse_bad_name
 from orchestrator.api.readiness import (
+    TRACKER_TIMEOUT_SECONDS,
     access_item,
     all_label_palettes,
     behind_access,
@@ -67,7 +85,12 @@ from orchestrator.api.readiness import (
     protection_item,
     secret_gap,
     shared_protection,
+    tracker_item,
+    tracker_label_item,
+    tracker_unanswered,
+    tracker_webhook_url,
 )
+from orchestrator.api.routes.github_app import DashboardPersonDep
 from orchestrator.api.schemas import (
     AgentDetailOut,
     ComparedCommitOut,
@@ -82,10 +105,10 @@ from orchestrator.api.schemas import (
     ConfigFileContentOut,
     ConfigFileOut,
     ConfigFilesOut,
+    ConfigIssueOut,
     ConfigPreviewIn,
     ConfigPreviewOut,
     ConfigRestoreIn,
-    DefaultBranchConfigOut,
     DefaultProcessIn,
     DefaultProcessMovedOut,
     DraftCheckOut,
@@ -94,10 +117,12 @@ from orchestrator.api.schemas import (
     ForgeDisplayOut,
     GitHubConnectionIn,
     GitHubConnectionOut,
+    GitHubPermissionOut,
     LabelsCreated,
     LabelsListOut,
     LabelSpecOut,
-    LanePreviewOut,
+    LocatedWarningOut,
+    NotesChange,
     PendingIssueOut,
     PermitsChange,
     ProcessSummary,
@@ -117,8 +142,9 @@ from orchestrator.api.schemas import (
     ProjectListItem,
     ProjectOut,
     ProjectPatch,
+    ProjectPatched,
     ProjectReadiness,
-    ProjectRuntimeRef,
+    ProjectsUsageOut,
     ReadinessItem,
     RestorePreviewOut,
     SecretDeliveryIn,
@@ -126,9 +152,17 @@ from orchestrator.api.schemas import (
     SecretList,
     SecretName,
     SecretValueIn,
+    SettingFieldOut,
     TemplateLaneOut,
     TicketSourceIn,
     TicketSourceOut,
+    TrackerConnectionIn,
+    TrackerConnectionOut,
+    TrackerOut,
+    TrackerPersonOut,
+    TrackerUserOut,
+    TrackerUsersChange,
+    TrackerUsersOut,
     UnknownHeadOut,
     VariantOfferOut,
     VocabularyOut,
@@ -142,22 +176,31 @@ from orchestrator.api.services.actor import Actor
 from orchestrator.api.services.config import (
     ConfigCommitResult,
     ConfigDraft,
+    ConfigProblem,
     NewFile,
     SyncedConfig,
 )
+from orchestrator.api.services.egress_hosts import default_hosts, known_egress_hosts
 from orchestrator.api.services.errors import Conflict, as_sentence
 from orchestrator.api.services.refs import ticket_source
 from orchestrator.api.services.vocabulary import config_vocabulary
 from orchestrator.config import ConfigError, ProcessConfig, parse_named_process, parse_process
-from orchestrator.config.lint import lint_process
+from orchestrator.config.lint import LintWarning, lint_process
 from orchestrator.config.loader import dump_config_yaml
+from orchestrator.config.locate import Locator, locate_issues, parse_loc
 from orchestrator.config.process_templates import CONFIG_SHELLS, PROCESS_TEMPLATES
 from orchestrator.config.scaffold.assemble import FileDelete, FileEdit
 from orchestrator.config.scaffold.propose import ComponentProposal, FileProposal
 from orchestrator.db.models import (
     ProcessVersion,
     Project,
+    Runtime,
+    RuntimeCredential,
+    Ticket,
     TicketSource,
+    TicketSourceKind,
+    TicketStatus,
+    intake_repo,
 )
 from orchestrator.events import EventType, append
 from orchestrator.factorial import CONFIG_BRANCH, DEFAULT_KEY
@@ -166,22 +209,31 @@ from orchestrator.factorial.probe import AgentResolution, catalog_agents, resolv
 from orchestrator.factorial.registry import adopters, latest_process_versions
 from orchestrator.factorial.runtime_policy import (
     EGRESS_KEY,
+    EGRESS_NOTES_KEY,
     RUNTIME_KEY,
     SettingsInvalid,
     egress_allowlist,
     egress_covers,
     egress_hosts,
     validate_settings,
+    without_stale_notes,
 )
+from orchestrator.factorial.runtimes import (
+    credential_name_for,
+    model_key_of,
+    requires_stored_credential,
+)
+from orchestrator.forge.host import GITHUB_ORIGIN, forge_host_for_settings, github_host
+from orchestrator.forge.hosts import HostRefused, check_base_url, checked_github_host
 from orchestrator.github import (
     ConfigBranchExists,
     ContentsNotFound,
-    RepoNotVisible,
 )
-from orchestrator.github.client import AppNotInstalled
+from orchestrator.github.client import APP_PERMISSIONS, AppNotInstalled
 from orchestrator.github.connection import CONNECTION_SECRETS, github_bag
 from orchestrator.gitlab.client import GitLabError
-from orchestrator.gitlab.hosts import HostRefused, check_base_url
+from orchestrator.gitlab.project_client import SERVER_SECRETS, forget_moved_server, gitlab_bag
+from orchestrator.plans import load_plans
 from orchestrator.secrets import store
 from orchestrator.settings import APP_PREFIX, Settings
 
@@ -264,15 +316,66 @@ async def _gitlab_host_resolves(settings: dict[str, Any]) -> None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
 
+async def _has_ready_runtime(session: SessionDep, organization_id: int) -> bool:
+    """Whether one of the organization's runtimes holds the credential its type connects by:
+    the rule the Runtimes list's Credential column draws (`credentialState` in the UI)."""
+    rows = await session.execute(
+        select(Runtime.type, Runtime.details, RuntimeCredential.name)
+        .outerjoin(RuntimeCredential, RuntimeCredential.runtime_id == Runtime.id)
+        .where(Runtime.organization_id == organization_id)
+    )
+    # A runtime on the Factorial Managed Key stores no model key by design.
+    return any(
+        not requires_stored_credential(rt)
+        or model_key_of(details) == "managed"
+        or name == credential_name_for(rt)
+        for rt, details, name in rows
+    )
+
+
 @org_router.post("/projects", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
 @needs(Permission.PROJECTS_MANAGE)
 async def create_project(
-    payload: ProjectIn, session: SessionDep, organization: OrganizationDep
+    payload: ProjectIn, session: SessionDep, organization: OrganizationDep, config: SettingsDep
 ) -> ProjectOut:
     """Create a project. It starts inactive: the ticket source and process version have to land
-    before the worker should read anything."""
+    before the worker should read anything. A project's agents have nothing to run on until a
+    runtime is connected, so onboarding asks for that first."""
+    if not await _has_ready_runtime(session, organization.id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Set up a runtime with a connected credential before you create a project.",
+        )
+    most = config.multi_org.max_projects_per_org
+    if most is not None:
+        # The row lock holds two creates at once to one count, so neither passes the limit.
+        await session.refresh(organization, with_for_update=True)
+        held = await session.scalar(
+            select(func.count(Project.id)).where(Project.organization_id == organization.id)
+        )
+        if (held or 0) >= most:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This organization has {most} projects, the most it can have. "
+                "Delete one to create another.",
+            )
     settings = {k: v for k, v in payload.settings.items() if k != "github"}
+    # A GitHub server URL is the one GitHub setting a create keeps; the credentials go through
+    # the connection route.
+    given = payload.settings.get("github")
+    if isinstance(given, dict) and str(given.get("base_url") or "").strip():
+        try:
+            checked = await checked_github_host({"github": {"base_url": given["base_url"]}})
+            origin = checked.web_origin
+        except HostRefused as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        if origin != GITHUB_ORIGIN:
+            settings["github"] = {"base_url": origin}
+    # `ProjectIn` reads a GitLab bag with no `forge` as GitLab; the stored host must agree.
+    if settings.get("gitlab"):
+        settings.setdefault("forge", "gitlab")
     await _gitlab_host_resolves(settings)
+    settings.setdefault(EGRESS_KEY, default_hosts(await known_egress_hosts(session)))
     project = Project(
         organization_id=organization.id,
         name=payload.name,
@@ -301,33 +404,24 @@ async def create_project(
 async def list_projects(
     session: SessionDep, organization: OrganizationDep, grant: GrantDep
 ) -> list[ProjectListItem]:
-    """The organization's projects, one runtime per row (`services.projects.list_projects`)."""
+    """The organization's projects (`services.projects.list_projects`)."""
     sources = {
         source.project_id: source
         for source in (await session.execute(select(TicketSource))).scalars()
     }
-    items = [
-        ProjectListItem(
-            **ProjectOut.model_validate(row.project).model_dump(exclude={"forge"}),
-            forge=ForgeDisplayOut(
-                **display_of(
-                    row.project,
-                    sources[row.project.id].kind if row.project.id in sources else None,
-                ).payload()
-            ),
-            runtime=(
-                None
-                if row.runtime is None
-                else ProjectRuntimeRef(slug=row.runtime.slug, name=row.runtime.runtime_name)
-            ),
-            ticket_source=(
-                TicketSourceOut.model_validate(sources[row.project.id])
-                if row.project.id in sources
-                else None
-            ),
+    items: list[ProjectListItem] = []
+    for row in await project_service.list_projects(session, organization.id):
+        source = sources.get(row.project.id)
+        items.append(
+            ProjectListItem(
+                **ProjectOut.model_validate(row.project).model_dump(exclude={"forge", "tracker"}),
+                forge=ForgeDisplayOut(
+                    **display_of(row.project, source.kind if source else None).payload()
+                ),
+                tracker=project_service.tracker_out(row.project, source),
+                ticket_source=TicketSourceOut.model_validate(source) if source else None,
+            )
         )
-        for row in await project_service.list_projects(session, organization.id)
-    ]
     if Permission.PROJECTS_READ in grant.permissions:
         return items
     return [
@@ -339,6 +433,19 @@ async def list_projects(
         )
         for item in items
     ]
+
+
+@org_router.get("/projects/usage", response_model=ProjectsUsageOut)
+@needs(Permission.ORG_READ)
+async def get_projects_usage(
+    session: SessionDep, organization: OrganizationDep
+) -> ProjectsUsageOut:
+    """What each project has delivered and spent over its whole life: the Projects page's cards.
+
+    Apart from the list above because the page reads it once, where the list is polled: the sums
+    move once a tick at most, and the project switcher reads the list on every project page.
+    """
+    return await project_service.projects_usage(session, organization.id)
 
 
 @router.get("/projects/{project_id}", response_model=ProjectDetail)
@@ -363,7 +470,10 @@ async def get_project(
         project,
         config_source=config_source,
         managed=settings.runtime.e2b.managed,
+        plans=load_plans(settings),
+        allowed_egress=settings.runtime.allowed_egress,
         webhook_reachable=settings.webhook_reachable,
+        public_base=_dashboard_base(settings),
     )
     if Permission.PROJECTS_READ in grant.permissions:
         return detail
@@ -393,6 +503,8 @@ def _without_configuration(detail: ProjectDetail) -> ProjectDetail:
             "declared_secrets": [],
             "runtime_provided_secrets": [],
             "secret_deliveries": [],
+            "allowed_egress": [],
+            "always_egress": [],
             "warnings": [],
             "probe_keys": [],
             "readiness": [],
@@ -411,6 +523,7 @@ async def get_project_readiness(
     read_workflows: WorkflowsReaderDep,
     read_config_branch: ConfigBranchReaderDep,
     config_source: ConfigSourceOptionalDep,
+    project_tracker: TrackerDep,
 ) -> ProjectReadiness:
     """The readiness rows whose verdict is a live GitHub read, off the page's critical path.
 
@@ -422,6 +535,10 @@ async def get_project_readiness(
     `app_access` leads for the reason it always did: it is the precondition the others fail
     anonymously without, so it turns several shrugs into one cause. When it says the repo is out
     of reach, the rest report themselves unread rather than each guessing (`behind_access`).
+
+    Labels are read where the tickets are. A tracker that is not the code host adds a `tracker`
+    row, and its two rows read through its own port, so the code host's access does not
+    decide them.
     """
     project = await _require_project(session, project_id)
     versions = await _latest_process_versions(session, project_id)
@@ -429,6 +546,9 @@ async def get_project_readiness(
     read_protection = shared_protection(read_protection)
     source = await ticket_source(session, project_id)
     host = host_of(project, source)
+    tracker_ref = intake_repo(project, source)
+    kind = tracker_kind_of(project, source.kind if source is not None else None)
+    entry = registered_trackers().get(kind)
     gitlab_client = None
     if not host.github_app:
         from orchestrator.gitlab.project_client import client_for_project
@@ -441,29 +561,45 @@ async def get_project_readiness(
     await session.commit()
     # `protection_item`, `ci_workflows_item` and `gate_approvers_item` each return None when their
     # row is irrelevant, and the row is dropped rather than muted — see `protection_item`.
-    access_row, branch_rows, label_row, protection_row, ci_row, gate_row = await asyncio.gather(
-        gitlab_access_item(gitlab_client, project)
-        if not host.github_app
-        else access_item(read_access),
-        config_branch_items(read_config_branch, session, config_source, project, host=host),
-        label_item(read_labels, project, configs, host=host),
-        protection_item(read_protection, project, configs, host=host),
-        ci_workflows_item(read_workflows, project, configs, host=host),
-        gate_approvers_item(read_protection, project, configs, host=host),
+    probes, tracker_row = await asyncio.gather(
+        asyncio.gather(
+            gitlab_access_item(gitlab_client, project)
+            if not host.github_app
+            else access_item(read_access),
+            config_branch_items(read_config_branch, session, config_source, project, host=host),
+            label_item(read_labels, tracker_ref, configs, host=host, rule=entry.labels)
+            if entry is not None and entry.code_host
+            else tracker_label_item(
+                project_tracker, tracker_ref, configs, host=host, entry=entry
+            ),
+            protection_item(read_protection, project, configs, host=host),
+            ci_workflows_item(read_workflows, project, configs, host=host),
+            gate_approvers_item(read_protection, project, configs, host=host),
+        ),
+        _no_row()
+        if entry is not None and entry.code_host
+        else tracker_item(project_tracker, tracker_ref, entry=entry, kind=kind),
     )
+    access_row, branch_rows, label_row, protection_row, ci_row, gate_row = probes
+    own_rows = [] if tracker_row is None else [tracker_row, label_row]
     rows: list[ReadinessItem] = [
         access_row,
+        *own_rows,
         *behind_access(
             access_row,
             [
                 *branch_rows,
-                label_row,
+                *([] if own_rows else [label_row]),
                 *(row for row in (protection_row, ci_row, gate_row) if row is not None),
             ],
             project,
         ),
     ]
     return ProjectReadiness(readiness=rows, warnings=[r.detail for r in rows if r.detail])
+
+
+async def _no_row() -> ReadinessItem | None:
+    return None
 
 
 @router.post("/projects/{project_id}/labels", response_model=LabelsCreated)
@@ -474,64 +610,150 @@ async def create_project_labels(
     read_labels: LabelReaderDep,
     write_label: LabelWriterDep,
 ) -> LabelsCreated:
-    """Create the `factorial:*` labels the pinned process expects and the repo does not define.
+    """Create the `factorial:*` labels the pinned process expects and the tracker does not
+    define where the project's tickets are, the ticket source's reference.
 
-    Additive and idempotent: the expected set is diffed against what the repo already has, so a
-    label someone recoloured on purpose is never touched and running this twice is a no-op. The
-    names come from `all_label_palettes` — the same set the readiness row diffs — so the button
-    cannot create a label the checklist does not ask for.
+    Additive and idempotent: the expected set is diffed against what the tracker already has,
+    so a label someone recoloured on purpose is never touched and running this twice is a
+    no-op. The names come from `all_label_palettes` and the place from the ticket source — the
+    set and the place the readiness row diffs — so the button cannot create a label the
+    checklist does not ask for, nor one it does not see.
 
-    This is the only repo-side write the configuration page offers. Branch protection has no
+    This is the only tracker-side write the configuration page offers. Branch protection has no
     equivalent by design: it needs `administration: write`, which would let the App remove the
     control that stops a bad merge reaching the default branch (`protection_item`).
     """
     project, configs = await _require_configs(session, project_id)
+    source = await ticket_source(session, project_id)
+    if _labels_defined_on_use(project, source):
+        return LabelsCreated(created=[])
     if read_labels is None or write_label is None:
-        host = host_of(project, await ticket_source(session, project_id))
+        host = host_of(project, source)
         detail = f"{host.unconfigured} {host.labels_hand}"
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
 
+    ref = intake_repo(project, source)
     palette = all_label_palettes(configs)
     # Read first, then write only the gap. Failing the read must not degrade into creating
     # everything — that would recolour labels the repo owner set deliberately.
-    existing = await read_labels(project.github_repo)
+    existing = await read_labels(ref)
     created: list[str] = []
     for name in sorted(set(palette) - existing):
         colour, description = palette[name]
-        await write_label(project.github_repo, name, colour, description)
+        await write_label(ref, name, colour, description)
         created.append(name)
     return LabelsCreated(created=created)
 
 
-@router.patch("/projects/{project_id}", response_model=ProjectOut)
+def _labels_defined_on_use(project: Project, source: TicketSource | None) -> bool:
+    """Read from the registration, so no credential is decrypted to learn it."""
+    kind = tracker_kind_of(project, None if source is None else source.kind)
+    entry = registered_trackers().get(kind)
+    return entry is not None and entry.labels.defined_on_use
+
+
+@router.patch("/projects/{project_id}", response_model=ProjectPatched)
 @needs(Permission.PROJECTS_MANAGE)
-async def update_project(project_id: int, payload: ProjectPatch, session: SessionDep) -> ProjectOut:
+async def update_project(
+    project_id: int, payload: ProjectPatch, session: SessionDep
+) -> ProjectPatched:
     """Partial update. Editing `github_repo` moves nothing retroactively: admitted tickets keep
     the `ticket_source` they came in through, and process versions keep the repository and sha
     they were read at. None of them is offered once the repository changes (`offered_version`),
-    so a project admits nothing until a sync of the new repository; nothing is written here.
+    so a project admits nothing until a sync of the new repository; the edit writes nothing else.
 
-    `github_repo` takes the shape of the forge the ticket source is on, the one every repo-side
-    read goes to: a nested path only on GitLab."""
-    project = await _require_project(session, project_id, for_update=True)
+    `github_repo` takes the shape of the forge the project is left on, the one every repo-side
+    read goes to: a nested path only on GitLab.
+
+    `settings.forge` is the Git source's host, and a settings write that leaves it out keeps
+    the stored one. The host changes only on a paused project with no tickets and no synced
+    processes, since a ticket's issue number and a snapshot's commit belong to their host; a
+    project with history gets a new project instead. The change moves a GitHub or GitLab ticket
+    source to the new host's issues on this repository.
+
+    A settings write that names another GitLab server, or moves the project off GitLab, removes
+    the GitLab token, webhook secret and CA stored for the old one, and `removed_secrets` says so:
+    save the new server's after it.
+    """
+    # Not FOR UPDATE, for the reason `put_ticket_source` gives.
+    project = await _require_project(session, project_id, key_share=True)
     fields = payload.model_dump(exclude_unset=True, exclude_none=True)
-    if payload.github_repo is not None:
-        host = host_of(project, await ticket_source(session, project_id))
-        try:
-            fields["github_repo"] = checked_repo(payload.github_repo, gitlab=not host.github_app)
-        except ValueError as exc:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT, as_sentence(str(exc))
-            ) from exc
+    source = await ticket_source(session, project_id)
+    before = host_of(project, source)
+    old_settings = project.settings
     if "settings" in fields:
         # The connection has its own route; a whole-object write cannot add, change or drop it.
         kept = {k: v for k, v in fields["settings"].items() if k != "github"}
         if github_bag(project):
             kept["github"] = project.settings["github"]
+        # Only a write that names the host may change it: the other keys' writers leave it out.
+        # A Jira project may have no host at all, and keeps none.
+        carried = forge_kind_for(project, source.kind if source else None)
+        if carried is not None:
+            kept.setdefault("forge", carried)
         await _gitlab_host_resolves(kept)
+        # After the check: what is carried was checked when it was given. Null or empty names no
+        # server, which is a move.
+        if "gitlab" not in kept and gitlab_bag(project):
+            kept["gitlab"] = gitlab_bag(project)
         fields["settings"] = kept
+    host = display_for_settings(None, fields["settings"]) if "settings" in fields else before
+    moved = host.kind != before.kind
+    if moved:
+        if project.active:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"Pause the project before you move it to {host.name}.",
+            )
+        tickets = await session.scalar(
+            select(func.count()).select_from(Ticket).where(Ticket.project_id == project_id)
+        )
+        if tickets:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"This project has {tickets} ticket{'' if tickets == 1 else 's'}, so it stays "
+                f"on {before.name}. Create a new project for {host.name}.",
+            )
+        # A snapshot is offered by repository path alone, so one read on the old host could be
+        # offered again, retired or not, and pinned by the new host's first ticket.
+        synced = await session.scalar(
+            select(ProcessVersion.id).where(ProcessVersion.project_id == project_id).limit(1)
+        )
+        if synced is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"This project has processes synced from {before.name}, so it stays on "
+                f"{before.name}. Create a new project for {host.name}.",
+            )
+    given = payload.github_repo
+    if given is not None or moved:
+        try:
+            repo = checked_repo(
+                project.github_repo if given is None else given,
+                gitlab=not host.github_app,
+                origin=host.origin,
+            )
+        except ValueError as exc:
+            told = f"Give the {host.name} repository too: " if given is None else ""
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT, told + as_sentence(str(exc))
+            ) from exc
+        if given is not None:
+            fields["github_repo"] = repo
     for key, value in fields.items():
         setattr(project, key, value)
+    removed: list[str] = []
+    if "settings" in fields:
+        left = moved and not before.github_app
+        removed = await forget_moved_server(session, project, old_settings, left=left)
+    if removed and source is not None and not before.github_app:
+        source.webhook_verified_at = source.webhook_failed_at = None
+    if moved and source is not None and is_code_host(source.kind):
+        source.kind = TicketSourceKind(host.kind)
+        source.external_ref = project.github_repo
+        source.webhook_secret_ref = None if host.github_app else "GITLAB_WEBHOOK_SECRET"
+        # Deliveries and polls seen on the old host say nothing about the new one.
+        source.webhook_verified_at = source.webhook_failed_at = source.last_polled_at = None
     try:
         async with session.begin_nested():  # savepoint — see create_project
             await session.flush()
@@ -541,7 +763,9 @@ async def update_project(project_id: int, payload: ProjectPatch, session: Sessio
             detail=f"A project named {fields.get('name')!r} already exists.",
         ) from exc
     await session.refresh(project)
-    return ProjectOut.model_validate(project)
+    answer = ProjectPatched.model_validate(project)
+    answer.removed_secrets = removed
+    return answer
 
 
 @router.put("/projects/{project_id}/active", response_model=ProjectOut)
@@ -609,19 +833,69 @@ async def get_ticket_source(project_id: int, session: SessionDep) -> TicketSourc
 @router.put("/projects/{project_id}/ticket-source", response_model=TicketSourceOut)
 @needs(Permission.PROJECTS_MANAGE)
 async def put_ticket_source(
-    project_id: int, payload: TicketSourceIn, session: SessionDep
+    project_id: int, payload: TicketSourceIn, session: SessionDep, principal: PrincipalDep
 ) -> TicketSourceOut:
     """Set (or replace) what the project reacts to. One source per project — the unique
     constraint on `ticket_source.project_id` — so this is an upsert, not a create.
 
     `last_polled_at` is the worker's column and is left alone; resetting it here would make the
     API look like it had observed something.
+
+    A code host's issues come only from the Git source's host. A tracker that hosts no code pairs
+    with either, and the Git source's host is pinned in `settings.forge`, which alone names it
+    once the ticket source does not (`forge_kind_of`).
+
+    A ticket is read where its source points, so a change of kind or reference would move it onto
+    another issue with the same key. The change is refused while the project has an open ticket.
+    An exited ticket is still leased, and would re-enter on the new reference's issue, so the
+    change quarantines each one (decision 31) and writes nothing to either repository. A done
+    ticket is never leased again. A change of kind deletes the old tracker's stored credentials.
     """
     # Locked like any project edit, so a GitHub connection save sees a moved intake repo. Not
     # FOR UPDATE: a verified webhook holds this source's row, then inserts an event naming the
     # project, and the two would deadlock.
-    await _require_project(session, project_id, key_share=True)
+    project = await _require_project(session, project_id, key_share=True)
     source = await ticket_source(session, project_id)
+    host = host_of(project, source)
+    code_host = is_code_host(payload.kind)
+    if code_host and payload.kind != host.kind:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"This project's Git source is {host.name}, so its tickets come from {host.name} "
+            f"Issues. Tickets from another host are not supported yet.",
+        )
+    # A repository's name matches in any case, as `ticket_in_code_repo` compares it.
+    if source is not None and (
+        source.kind != payload.kind
+        or intake_repo(project, source).lower() != payload.external_ref.lower()
+    ):
+        open_ticket = await session.scalar(
+            select(Ticket.id)
+            .where(Ticket.project_id == project_id, Ticket.closed_at.is_(None))
+            .limit(1)
+        )
+        if open_ticket is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "The ticket source stays while this project has open tickets: each one reads "
+                "its issue where the source points. Finish or exit them first.",
+            )
+        await _quarantine_exited(
+            session,
+            source,
+            Actor.dashboard(principal),
+            moved_from=intake_repo(project, source),
+            moved_to=payload.external_ref,
+        )
+    if source is not None and source.kind != payload.kind:
+        # The old tracker's connection goes with it, as a GitHub connection's secrets go when it
+        # stops being one: a row left behind is withheld from runs only while its tracker stays
+        # installed.
+        for name in sorted(tracker_credentials(str(source.kind))):
+            await store.delete(session, project_id, name)
+        source.tracker_webhook_verified_at = source.tracker_webhook_failed_at = None
+    if not code_host and forge_kind_for(project, payload.kind) != host.kind:
+        project.settings = {**(project.settings or {}), "forge": host.kind}
     if source is None:
         source = TicketSource(project_id=project_id, kind=payload.kind)
         session.add(source)
@@ -632,6 +906,40 @@ async def put_ticket_source(
     await session.flush()
     await session.refresh(source)
     return TicketSourceOut.model_validate(source)
+
+
+async def _quarantine_exited(
+    session: AsyncSession, source: TicketSource, actor: Actor, *, moved_from: str, moved_to: str
+) -> None:
+    """Take `source`'s exited tickets out of the loop, one `ticket_quarantined` each. The loop's
+    courtesy comment (`loop._announce_quarantine`) follows only a quarantine it stamps itself,
+    so nothing is written on either repository."""
+    exited = await session.scalars(
+        select(Ticket)
+        .where(
+            Ticket.ticket_source_id == source.id,
+            Ticket.status == TicketStatus.EXITED,
+            Ticket.quarantined_at.is_(None),
+        )
+        .order_by(Ticket.id)
+    )
+    for ticket in exited.all():
+        ticket.quarantined_at = func.now()
+        await append(
+            session,
+            type=EventType.TICKET_QUARANTINED,
+            project_id=ticket.project_id,
+            ticket_id=ticket.id,
+            step_run_id=None,
+            **actor.fields(),
+            reason="ticket_source_moved",
+            moved_from=moved_from,
+            moved_to=moved_to,
+            error=f"The ticket source moved from {moved_from} to {moved_to} after this ticket "
+            "exited, so Factorial stopped picking it up. Requeue re-enters the ticket on the "
+            f"issue with the same key in {moved_to}.",
+        )
+    await session.flush()
 
 
 # ----------------------------------------------------------------------- github connection
@@ -661,10 +969,12 @@ async def put_github_connection(
     settings: SettingsDep,
     client_for: ConnectionClientDep,
     principal: PrincipalDep,
+    person: DashboardPersonDep,
 ) -> GitHubConnectionOut:
     """Save the project's GitHub credentials. The credential is tried against GitHub first, so
     a saved connection always has its bot login and its installations. Secrets are write-only: a
-    blank one keeps what is stored, and no read returns one."""
+    blank one keeps what is stored, and no read returns one. Mode `factorial` stores no credential
+    and needs the caller's own sign-in to GitHub, which no token stands in for."""
     project = await _require_project(session, project_id)
     return await connection_service.save_github_connection(
         session,
@@ -673,6 +983,137 @@ async def put_github_connection(
         client_for=client_for,
         by=principal,
         base_url=_dashboard_base(settings),
+        shared_app=settings.github_app,
+        person=person,
+    )
+
+
+# ---------------------------------------------------------------------- tracker connection
+
+
+async def _connected_tracker(session: AsyncSession, project: Project) -> TrackerEntry:
+    """The project's tracker, when its connection is stored here: a code host's is set on Git
+    source, and a tracker that is not installed declares nothing to store."""
+    kind = await tracker_kind_for(session, project)
+    entry = registered_trackers().get(kind)
+    if entry is None:
+        raise Conflict(f"No tracker named {kind} is installed on this deployment.")
+    if entry.code_host:
+        raise Conflict(f"{entry.name}'s connection is set on Git source.")
+    return entry
+
+
+def _tracker_bag(project: Project, entry: TrackerEntry) -> dict[str, object]:
+    if entry.settings is None or not isinstance(project.settings, dict):
+        return {}
+    bag = project.settings.get(entry.settings.key)
+    return dict(bag) if isinstance(bag, dict) else {}
+
+
+async def _tracker_connection_out(
+    session: AsyncSession, project: Project, entry: TrackerEntry, settings: Settings
+) -> TrackerConnectionOut:
+    stored = set(await store.list_names(session, project.id))
+    return TrackerConnectionOut(
+        kind=entry.kind,
+        stored={name: name in stored for name in sorted(entry.credentials)},
+        settings=_tracker_bag(project, entry),
+        webhook_url=tracker_webhook_url(_dashboard_base(settings), project.id, entry),
+    )
+
+
+@secret_router.get(
+    "/projects/{project_id}/tracker-connection", response_model=TrackerConnectionOut
+)
+@needs(Permission.PROJECTS_READ)
+async def get_tracker_connection(
+    project_id: int, session: SessionDep, settings: SettingsDep
+) -> TrackerConnectionOut:
+    project = await _require_project(session, project_id)
+    return await _tracker_connection_out(
+        session, project, await _connected_tracker(session, project), settings
+    )
+
+
+@secret_router.put(
+    "/projects/{project_id}/tracker-connection", response_model=TrackerConnectionOut
+)
+@needs(Permission.PROJECTS_MANAGE)
+async def put_tracker_connection(
+    project_id: int, payload: TrackerConnectionIn, session: SessionDep, settings: SettingsDep
+) -> TrackerConnectionOut:
+    """Store the credentials of a tracker that is not the project's code host, every one at
+    once. Write-only, as a GitHub connection's are: no read returns a value. None reaches a run
+    (`TrackerPort.withheld_secrets`), so a run asks Factorial to act on the tracker for it.
+
+    A tracker that keeps non-secret settings checks their shape, then asks the tracker whether the
+    credentials work, before anything is stored: a refused connection stores nothing."""
+    project = await _require_project(session, project_id)
+    entry = await _connected_tracker(session, project)
+    values = {name: value.get_secret_value() for name, value in payload.values.items()}
+    if set(values) != entry.credentials or not all(value.strip() for value in values.values()):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"{entry.name}'s connection takes {', '.join(sorted(entry.credentials))}, each with "
+            "a value.",
+        )
+    bag: dict[str, object] | None = None
+    if entry.settings is not None:
+        given = payload.settings if payload.settings is not None else _tracker_bag(project, entry)
+        try:
+            checked = entry.settings.check(given)
+            bag = await entry.settings.connect(checked, payload.values)
+        except (ValueError, ConnectionRefused) as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
+        except Exception as exc:
+            if host_failure(exc) is None:
+                raise
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, f"{entry.name} did not answer the connection check."
+            ) from None
+    for name, value in values.items():
+        await store.put(session, project.id, name, value)
+    if entry.settings is not None and bag is not None:
+        project.settings = {**(project.settings or {}), entry.settings.key: bag}
+    return await _tracker_connection_out(session, project, entry, settings)
+
+
+@router.get("/trackers", response_model=list[TrackerOut])
+@needs(SIGNED_IN)
+async def list_trackers() -> list[TrackerOut]:
+    """The installed trackers, as the ticket-source form draws them: which hold code, what a
+    reference looks like, and what a connection takes. No project is needed."""
+    return [_tracker_out(entry) for _, entry in sorted(registered_trackers().items())]
+
+
+def _tracker_out(entry: TrackerEntry) -> TrackerOut:
+    spec = entry.settings
+    return TrackerOut(
+        kind=entry.kind,
+        name=entry.name,
+        code_host=entry.code_host,
+        ref_label=entry.ref_label,
+        ref_example=entry.ref_example,
+        credentials=sorted(entry.credentials),
+        settings_key=None if spec is None else spec.key,
+        fields=[]
+        if spec is None
+        else [
+            SettingFieldOut(
+                name=field.name,
+                label=field.label,
+                kind=field.kind,
+                required=field.required,
+                help=field.help,
+                choices=list(field.choices),
+                default=field.default,
+            )
+            for field in spec.fields
+        ],
+        webhook=entry.webhook is not None,
+        webhook_credential=entry.webhook_credential,
+        max_assignees=entry.max_assignees,
+        labels_defined_on_use=entry.labels.defined_on_use,
     )
 
 
@@ -692,13 +1133,15 @@ async def put_secret(
     name: str,
     payload: SecretValueIn,
     session: SessionDep,
+    settings: SettingsDep,
 ) -> SecretName | JSONResponse:
     # The body is a plaintext credential: never log, echo, or put it in an event (design.md §7.1).
     refuse_bad_name(name, "secret")
     _refuse_connection_secret(name)
-    project = await _require_project(session, project_id)
+    # The GitLab ones wait for a move of the server under way, which removes them.
+    project = await _require_project(session, project_id, key_share=name in SERVER_SECRETS)
     try:
-        delivery = _delivery(project, payload)
+        delivery = _delivery(project, payload, deployment=settings.runtime.allowed_egress)
     except _HostRefused as exc:
         return _host_refused(exc)
     await store.put(session, project_id, name, payload.value, delivery)
@@ -706,20 +1149,30 @@ async def put_secret(
 
 
 def _refuse_connection_secret(name: str) -> None:
+    """A connection's credential is written only by its connection route. Any registered
+    tracker's, on every project: a row a former ticket source left is still a tracker's
+    credential, and the generic route would put it within a run's reach."""
     if name in CONNECTION_SECRETS:
-        raise Conflict(f"{name} is the GitHub connection's. Set it on Ticket source.")
+        raise Conflict(f"{name} is the GitHub connection's. Set it on Git source.")
+    tracker = credential_tracker(name)
+    if tracker is not None:
+        raise Conflict(f"{name} is the {tracker.name} connection's. Set it on Tickets.")
 
 
 @router.patch("/projects/{project_id}/secrets/{name}", response_model=SecretDeliveryOut)
 @needs(Permission.PROJECTS_MANAGE)
 async def patch_secret_delivery(
-    project_id: int, name: str, payload: SecretDeliveryIn, session: SessionDep
+    project_id: int,
+    name: str,
+    payload: SecretDeliveryIn,
+    session: SessionDep,
+    settings: SettingsDep,
 ) -> SecretDeliveryOut | JSONResponse:
     """Change how a run is supplied a stored secret without writing its value again."""
     _refuse_connection_secret(name)
     project = await _require_project(session, project_id)
     try:
-        delivery = _delivery(project, payload)
+        delivery = _delivery(project, payload, deployment=settings.runtime.allowed_egress)
     except _HostRefused as exc:
         return _host_refused(exc)
     if not await store.set_delivery(session, project_id, name, delivery):
@@ -746,15 +1199,16 @@ class _HostRefused(ValueError):
 _FACTORIAL_HOSTS = ("github.com", "githubusercontent.com")
 
 
-def _delivery(project: Project, payload: SecretDeliveryIn) -> store.Delivery:
-    """How a write asks for the secret to be supplied. A header goes only to one of the project's
-    egress hosts: the operator permits where a credential may travel, in one place (decision
-    75)."""
+def _delivery(
+    project: Project, payload: SecretDeliveryIn, *, deployment: Sequence[str]
+) -> store.Delivery:
+    """How a write asks for the secret to be supplied. A header goes only to an egress host the
+    operator permits, the project's or the deployment's, and never the repo (decision 75)."""
     if payload.sandbox_delivery == "env":
         return store.Delivery(mode="env")
     assert payload.egress_host is not None and payload.egress_header is not None
     try:
-        allowed = egress_allowlist(project.settings)
+        allowed = (*deployment, *egress_allowlist(project.settings))
     except SettingsInvalid as exc:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, detail=as_sentence(str(exc))
@@ -765,9 +1219,18 @@ def _delivery(project: Project, payload: SecretDeliveryIn) -> store.Delivery:
         raise _HostRefused(str(exc)) from exc
     if host.startswith("*."):
         raise _HostRefused(f"{host} is a wildcard. Name the one host the header goes to.")
-    if any(host == domain or host.endswith(f".{domain}") for domain in _FACTORIAL_HOSTS):
+    forges = {
+        urlsplit(found.web_origin).hostname
+        for found in (
+            github_host(project.settings),
+            forge_host_for_settings("gitlab", project.settings),
+        )
+    }
+    if host in forges or any(
+        host == domain or host.endswith(f".{domain}") for domain in _FACTORIAL_HOSTS
+    ):
         raise _HostRefused(
-            f"{host} receives the run's own GitHub credential, so a project secret cannot be "
+            f"{host} receives the run's own forge credential, so a project secret cannot be "
             "sent to it."
         )
     if not egress_covers(allowed, host):
@@ -783,16 +1246,16 @@ def _delivery(project: Project, payload: SecretDeliveryIn) -> store.Delivery:
 async def list_secrets(project_id: int, session: SessionDep) -> SecretList:
     """Names and sandbox deliveries; `orchestrator.secrets.store` has no "list values" call."""
     await _require_project(session, project_id)
-    # The connection's secrets are set and shown on Ticket source, never on the Secrets page.
+    # A connection's secrets are set and shown where the connection is, never on the Secrets
+    # page.
+    hidden = CONNECTION_SECRETS | every_tracker_credential()
     return SecretList(
-        names=[
-            n for n in await store.list_names(session, project_id) if n not in CONNECTION_SECRETS
-        ],
+        names=[n for n in await store.list_names(session, project_id) if n not in hidden],
         deliveries=_delivery_rows(
             {
                 n: d
                 for n, d in (await store.deliveries(session, project_id)).items()
-                if n not in CONNECTION_SECRETS
+                if n not in hidden
             }
         ),
     )
@@ -856,8 +1319,8 @@ async def sync_process_versions(
 
     A parse error still fails the whole call — a folder that does not parse is not a partial
     state worth committing. This endpoint's repo I/O is the request itself, so it fails closed
-    where the readiness probes degrade. A GitLab ticket source reads that repo through GitLab,
-    not the GitHub App. No ticket already in flight changes.
+    where the readiness probes degrade. A GitLab project reads that repo through GitLab, not
+    the GitHub App. No ticket already in flight changes.
     """
     project = await _require_project(session, project_id)
     return _sync_out(
@@ -926,10 +1389,160 @@ async def change_permits(
         removed = {e.strip().lower() if key == EGRESS_KEY else e for e in change.remove}
         settings[key] = [e for e in dict.fromkeys([*entries, *added]) if e not in removed]
     try:
+        settings = _change_egress_notes(settings, payload.egress_notes)
         validate_settings(settings)
     except SettingsInvalid as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     project.settings = settings
+    await session.flush()
+    await session.refresh(project)
+    return ProjectOut.model_validate(project)
+
+
+def _change_egress_notes(
+    settings: dict[str, Any], change: NotesChange | None
+) -> dict[str, Any]:
+    """Apply `change`, then drop the note of every host the list no longer holds, so removing
+    a host takes its note with it. A note this request sets on a host the list lacks is refused
+    rather than dropped."""
+    hosts = settings.get(EGRESS_KEY)
+    if not isinstance(hosts, list):
+        hosts = []
+    listed = {h.strip().lower() for h in hosts if isinstance(h, str)}
+    if change is not None:
+        unlisted = sorted({h.strip().lower() for h in change.set} - listed)
+        if unlisted:
+            raise SettingsInvalid(
+                f"No note can be set on {', '.join(unlisted)}: the egress list lacks it."
+            )
+    current = settings.get(EGRESS_NOTES_KEY)
+    notes = dict(current) if isinstance(current, dict) else {}
+    if change is not None:
+        for host in change.remove:
+            notes.pop(host.strip().lower(), None)
+        for host, note in change.set.items():
+            key = host.strip().lower()
+            if note.strip():
+                notes[key] = note.strip()
+            else:
+                notes.pop(key, None)
+    return without_stale_notes({**settings, EGRESS_NOTES_KEY: notes})
+
+
+async def _people_tracker(
+    session: AsyncSession, project_id: int
+) -> tuple[Project, TrackerEntry | None, str]:
+    """The project, its tracker's registration and the ticket source's reference, refusing a
+    tracker that is the code host: its people are its logins, which a person types."""
+    project = await _require_project(session, project_id)
+    kind = await tracker_kind_for(session, project)
+    if people_of(project, kind).identity:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"This project's tickets are on {display_of(project, kind).name}, which is also its "
+            "code host, so its people are its logins.",
+        )
+    ref = intake_repo(project, await ticket_source(session, project_id))
+    return project, registered_trackers().get(kind), ref
+
+
+@router.get("/projects/{project_id}/tracker-users", response_model=TrackerUsersOut)
+@needs(Permission.PROJECTS_READ)
+async def list_tracker_users(
+    project_id: int, session: SessionDep, tracker: TrackerDep
+) -> TrackerUsersOut:
+    """The map, each tracker user with the name the tracker gives it. The names are a courtesy:
+    a tracker that is not connected, fails or is slow leaves them None, and the map still
+    lists."""
+    project, _, ref = await _people_tracker(session, project_id)
+    stored = project.settings.get(TRACKER_USERS_KEY)
+    pairs = sorted(
+        (login, user)
+        for login, user in (stored.items() if isinstance(stored, dict) else ())
+        if isinstance(login, str) and isinstance(user, str)
+    )
+    names: Mapping[str, str] = {}
+    if tracker is not None and pairs:
+        try:
+            names = await asyncio.wait_for(
+                tracker.name_people(ref, [user for _, user in pairs]), TRACKER_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            log.warning(
+                "naming the tracker users of project %s failed (%s)",
+                project_id,
+                type(exc).__name__,
+            )
+    return TrackerUsersOut(
+        entries=[
+            TrackerUserOut(login=login, user=user, name=names.get(user)) for login, user in pairs
+        ]
+    )
+
+
+@router.get("/projects/{project_id}/tracker-users/search", response_model=list[TrackerPersonOut])
+@needs(Permission.PROJECTS_MANAGE)
+async def search_tracker_users(
+    project_id: int,
+    session: SessionDep,
+    tracker: TrackerDep,
+    q: Annotated[str, Query(min_length=1, max_length=100)],
+) -> list[TrackerPersonOut]:
+    """People the tracker can assign at the ticket source whose name matches `q`, for the map's
+    editor."""
+    _, entry, ref = await _people_tracker(session, project_id)
+    if tracker is None or entry is None:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "This project's tracker is not connected."
+        )
+    try:
+        found = await asyncio.wait_for(tracker.find_people(ref, q), TRACKER_TIMEOUT_SECONDS)
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, f"{tracker_unanswered(entry, exc)}."
+        ) from None
+    return [TrackerPersonOut(id=person.id, name=person.name) for person in found]
+
+
+@router.patch("/projects/{project_id}/tracker-users", response_model=ProjectOut)
+@needs(Permission.PROJECTS_MANAGE)
+async def change_tracker_users(
+    project_id: int, payload: TrackerUsersChange, session: SessionDep
+) -> ProjectOut:
+    """Give code-host logins their users on the project's tracker, and take them away, against
+    the map as it stands (`adapters.people`). The row is locked, as `change_permits` locks it.
+
+    Refused for a tracker that is also the code host, whose users are its logins. Refused too
+    when two logins would name one tracker user: the tracker's first assignee is read back as
+    one login, `{ticket_owner}`, who approves gates.
+    """
+    project = await _require_project(session, project_id, for_update=True)
+    kind = await tracker_kind_for(session, project)
+    if people_of(project, kind).identity:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"This project's tickets are on {display_of(project, kind).name}, which is also its "
+            "code host, so each login is already its own tracker user.",
+        )
+    stored = project.settings.get(TRACKER_USERS_KEY)
+    current = stored if isinstance(stored, dict) else {}
+    dropped = {login.strip().casefold() for login in (*payload.remove, *payload.set)}
+    users = {
+        login: user
+        for login, user in current.items()
+        if not (isinstance(login, str) and login.casefold() in dropped)
+    }
+    users.update({login.strip(): user.strip() for login, user in payload.set.items()})
+    try:
+        checked = checked_tracker_users(users)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, as_sentence(str(exc))) from exc
+    settings = dict(project.settings)
+    if checked:
+        settings[TRACKER_USERS_KEY] = checked
+    else:
+        settings.pop(TRACKER_USERS_KEY, None)
+    project.settings = without_stale_notes(settings)
     await session.flush()
     await session.refresh(project)
     return ProjectOut.model_validate(project)
@@ -966,7 +1579,7 @@ async def set_default_process(
                 ),
             )
         settings[DEFAULT_KEY] = payload.process_key
-    project.settings = settings
+    project.settings = without_stale_notes(settings)
     await session.flush()
     await session.refresh(project)
     return ProjectOut.model_validate(project)
@@ -1070,21 +1683,29 @@ async def get_process_version_raw(
     """The version as editable YAML. Prefers the repo file at the pinned commit — the stored
     snapshot is comment-stripped, and an editor prefilled from it would silently discard what
     a human wrote in the file.
-
-    Which file that is comes from the commit, not from today's layout: a version registered
-    under `processes/` reads its own file there, and one registered before the folder existed
-    reads the root `process.yaml` (`process_path_at`).
     """
     await _require_project(session, project_id)
     row = await _require_version(session, project_id, version_id)
     if config_source is not None:
+        path = ""
         try:
-            path = await config_source.process_path_at(
-                row.source_repo, row.process_key, row.source_commit_sha
-            )
+            path = config_source.process_path(row.process_key)
             text = await config_source.read_process_text(
                 row.source_repo, path, row.source_commit_sha
             )
+        except (ContentsNotFound, ConfigError) as exc:
+            if not config_service.is_missing(exc):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Factorial couldn't read the pinned process file from "
+                    f"{row.source_repo}. Try again.",
+                ) from exc
+            missing = await config_service.pinned_file_missing(
+                config_source, row.source_repo, path, row.source_commit_sha
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=missing.message
+            ) from exc
         except Exception as exc:
             # Loud, not degraded: an editor seeded from the comment-stripped snapshot would
             # delete every hand-written comment on its next PR — the loss this route exists
@@ -1197,8 +1818,7 @@ def _agent_detail(resolution: AgentResolution) -> AgentDetailOut:
         max_turns=manifest.limits.max_turns,
         skills_local=list(manifest.skills.local),
         skills_shared=list(manifest.skills.shared),
-        mcp_local=list(manifest.mcp.local),
-        mcp_shared=list(manifest.mcp.shared),
+        mcp=list(manifest.mcp_names),
         secrets=[declaration.key for declaration in manifest.secrets],
         permissions=(
             None
@@ -1231,15 +1851,18 @@ async def list_process_version_agents(
 async def list_project_labels(
     project_id: int, session: SessionDep, read_labels: LabelReaderDep
 ) -> LabelsListOut:
-    """Every label the pinned process reads or writes, with its role — and, when the App can
-    look, whether the repo defines it. The same palette the create endpoint writes from."""
+    """Every label the pinned process reads or writes, with its role — and, when the tracker
+    can be read, whether it defines it where the tickets are. The same palette and place the
+    create endpoint writes to."""
     project, configs = await _require_configs(session, project_id)
+    source = await ticket_source(session, project_id)
+    ref = intake_repo(project, source)
     existing: frozenset[str] | None = None
-    if read_labels is not None:
+    if read_labels is not None and not _labels_defined_on_use(project, source):
         try:
-            existing = await read_labels(project.github_repo)
+            existing = await read_labels(ref)
         except Exception:  # same degrade contract as the readiness row: unknown, never a 500
-            log.warning("label read failed for %s; listing as unverified", project.github_repo)
+            log.warning("label read failed for %s; listing as unverified", ref)
     palette = all_label_palettes(configs)
     return LabelsListOut(
         labels=[
@@ -1278,12 +1901,28 @@ def _validate_text(content: str, project_id: int) -> ProcessValidateOut:
     try:
         config = parse_process(content, origin=f"project {project_id} (unsaved)")
     except ConfigError as exc:
-        return ProcessValidateOut(valid=False, errors=[exc.detail])
+        issues = [
+            ConfigIssueOut(
+                message=issue.message, where=issue.where, line=issue.line, end_line=issue.end_line
+            )
+            for issue in locate_issues(content, exc.issues)
+        ]
+        return ProcessValidateOut(valid=False, errors=[exc.detail], issues=issues)
     return ProcessValidateOut(
         valid=True,
-        warnings=lint_process(config),
+        warnings=_located_warnings(content, lint_process(config)),
         content=config.model_dump(mode="json", by_alias=True, exclude_none=True),
     )
+
+
+def _located_warnings(text: str, warnings: list[LintWarning]) -> list[LocatedWarningOut]:
+    locator = Locator(text)
+    located = []
+    for warning in warnings:
+        span = locator.lines(parse_loc(warning.loc))
+        line, end_line = span if span is not None else (None, None)
+        located.append(LocatedWarningOut(**warning.model_dump(), line=line, end_line=end_line))
+    return located
 
 
 def _file_out(file: FileProposal) -> FileProposalOut:
@@ -1331,9 +1970,8 @@ async def create_config_branch(
     seed: ConfigBranchSeederDep,
     payload: ConfigBranchIn | None = None,
 ) -> ConfigBranchOut:
-    """Create the `factorial` branch config is read from, as an orphan commit holding the default
-    branch's config folder unchanged, or only a README when it has none or the operator starts
-    from a template (issue #248).
+    """Create the `factorial` branch config is read from, empty but for a README. Templates and
+    the editor fill it; the default branch's config is never copied.
 
     The event is what lets the sync guard accept this commit, which no pull request produced. It
     is committed before the ref exists: an event naming a sha no branch points at is harmless,
@@ -1361,9 +1999,7 @@ async def create_config_branch(
         await session.commit()
 
     try:
-        sha = await seed(
-            project.github_repo, record, payload is not None and payload.from_ == "empty"
-        )
+        sha = await seed(project.github_repo, record)
     except ConfigBranchExists as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail=as_sentence(str(exc))
@@ -1374,52 +2010,6 @@ async def create_config_branch(
             detail=f"GitLab refused to create the {CONFIG_BRANCH} branch: " + as_sentence(str(exc)),
         ) from exc
     return ConfigBranchOut(branch=CONFIG_BRANCH, sha=sha)
-
-
-@router.get(
-    "/projects/{project_id}/default-branch-config",
-    response_model=DefaultBranchConfigOut | None,
-)
-@needs(Permission.PROJECTS_READ)
-async def default_branch_config(
-    project_id: int, session: SessionDep, source: ConfigSourceDep
-) -> DefaultBranchConfigOut | None:
-    """What a seed from the default branch would copy, for the gallery's preview. Null when that
-    branch has no config folder. Read-only: nothing is synced, so the sync guard does not apply;
-    the seed that follows reads the head again itself."""
-    project = await _require_project(session, project_id)
-    repo = project.github_repo
-    try:
-        branch, sha = await source.default_head(repo)
-        folder = await source.present_dir(repo, sha)
-    except RepoNotVisible as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail=as_sentence(str(exc))
-        ) from exc
-    except ContentsNotFound as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail=f"{as_sentence(str(exc))} Try again."
-        ) from exc
-    if folder is None:
-        return None
-    try:
-        configs = await source.load_processes(repo, sha)
-    except (ConfigError, ContentsNotFound) as exc:
-        detail = exc.detail if isinstance(exc, ConfigError) else str(exc)
-        return DefaultBranchConfigOut(
-            branch=branch, sha=sha, config_dir=folder, lanes=[], error=detail
-        )
-    lanes = [
-        LanePreviewOut(
-            key=key,
-            content=config.model_dump(mode="json", by_alias=True),
-            agents=[
-                _agent_detail(agent) for agent in await resolve_agents(source, repo, sha, config)
-            ],
-        )
-        for key, config in sorted(configs.items())
-    ]
-    return DefaultBranchConfigOut(branch=branch, sha=sha, config_dir=folder, lanes=lanes)
 
 
 @router.post("/projects/{project_id}/config-preview", response_model=ConfigPreviewOut)
@@ -1435,11 +2025,31 @@ async def preview_config_bundle(
     `config-commits`.
     """
     project = await _require_project(session, project_id)
-    forge = forge_of(await ticket_source(session, project_id))
+    forge = await project_forge(session, project)
     proposal = await config_service.preview_config(source, project, payload.content, forge=forge)
     return ConfigPreviewOut(
         files=[_file_out(f) for f in proposal.files.values()],
         components=[_component_out(c) for c in proposal.components],
+    )
+
+
+@router.get(
+    "/projects/{project_id}/config-branch/files/{path:path}", response_model=ConfigFileContentOut
+)
+@needs(Permission.PROJECTS_READ)
+async def read_config_branch_file(
+    project_id: int, path: str, session: SessionDep, source: ConfigSourceDep
+) -> ConfigFileContentOut:
+    """One config file's text at the `factorial` head. A sync refusal has no pinned version to
+    read from, and a change made from it must start from the head it commits on."""
+    project = await _require_project(session, project_id)
+    read = await config_service.read_config(session, source, project, process=None, path=path)
+    assert read.file is not None
+    return ConfigFileContentOut(
+        path=read.file.path,
+        content=read.file.content,
+        head_sha=read.file.head_sha,
+        blob_sha=read.file.blob_sha,
     )
 
 
@@ -1533,6 +2143,7 @@ async def commit_config(
         _draft_of(payload),
         actor=Actor.dashboard(principal),
         message=None,
+        expected_head=payload.expected_head,
     )
     return _commit_out(result)
 
@@ -1634,13 +2245,29 @@ async def check_config_draft(
     )
     return DraftCheckOut(
         valid=check.valid,
-        problems=[
-            DraftProblemOut(path=p.path, message=p.message, hint=p.hint) for p in check.problems
-        ],
-        warnings=check.warnings,
+        problems=[out for problem in check.problems for out in _problem_out(problem)],
+        warnings=_located_warnings(payload.content, check.warnings),
         would_write=[write.path for write in check.would_write],
         would_delete=check.would_delete,
     )
+
+
+def _problem_out(problem: ConfigProblem) -> list[DraftProblemOut]:
+    """One row per problem the parser found, each with its lines; a refusal it did not split
+    stays one row."""
+    if not problem.issues:
+        return [DraftProblemOut(path=problem.path, message=problem.message, hint=problem.hint)]
+    return [
+        DraftProblemOut(
+            path=problem.path,
+            message=issue.message,
+            hint=problem.hint,
+            where=issue.where,
+            line=issue.line,
+            end_line=issue.end_line,
+        )
+        for issue in problem.issues
+    ]
 
 
 def _draft_of(payload: ConfigCommitIn) -> ConfigDraft:
@@ -1684,6 +2311,17 @@ async def process_templates() -> ProcessTemplatesOut:
     return ProcessTemplatesOut(
         templates=out, shells={kind: dict(files) for kind, files in CONFIG_SHELLS.items()}
     )
+
+
+@router.get("/github-permissions", response_model=list[GitHubPermissionOut])
+@needs(SIGNED_IN)
+async def github_permissions() -> list[GitHubPermissionOut]:
+    """What a project's GitHub App or token must grant: the profile every mint requests. No
+    project is needed, so Create project can show it before one exists."""
+    return [
+        GitHubPermissionOut(scope=scope, access=str(access))
+        for scope, access in APP_PERMISSIONS.items()
+    ]
 
 
 @router.get("/vocabulary", response_model=VocabularyOut)

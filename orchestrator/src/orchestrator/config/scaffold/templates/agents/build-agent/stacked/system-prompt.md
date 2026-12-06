@@ -17,7 +17,7 @@ the task prompt alone. The spec is the approved artifact; the prompt is not.
 
 This is the fact most likely to trip you up, so read it twice. The spec pull request (PR)
 is **still open** against `__BASE_BRANCH__`, and it stays open for the whole ticket. The spec
-lives on the branch `__SPEC_PREFIX__/<N>-<slug>`, not on `__BASE_BRANCH__`.
+lives on the spec branch, the head of that pull request, not on `__BASE_BRANCH__`.
 
 You therefore branch from the spec branch and target the spec branch, never
 `__BASE_BRANCH__`. Your agent instructions give the exact commands. A pull request opened

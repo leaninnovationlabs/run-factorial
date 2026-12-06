@@ -116,7 +116,7 @@ export function PreviewPane({
 }: {
   run: StepRun;
   step: string;
-  forge?: ForgeHost;
+  forge: ForgeHost;
   /** The step's latest attempt: showing the live tab starts its preview without a click. */
   autoStart: boolean;
   /** The tab the reader chose, kept by the drawer across attempts; the first when absent. */
@@ -228,7 +228,13 @@ export function PreviewPane({
           hidden={!liveShown}
           className="flex min-h-0 flex-1 flex-col"
         >
-          <LivePreview preview={preview} run={run} step={step} autoStart={autoStart} />
+          <LivePreview
+            preview={preview}
+            run={run}
+            step={step}
+            autoStart={autoStart}
+            forge={forge}
+          />
         </div>
       )}
       {entry && (
@@ -350,7 +356,7 @@ function CappedNotice({
 }: {
   entry: OutputEntry;
   entries: OutputEntry[];
-  forge?: ForgeHost;
+  forge: ForgeHost;
 }) {
   const pattern = patternOf(entry);
   if (pattern === null || entry.status !== "published" || entry.group_total === null) return null;
@@ -377,11 +383,13 @@ function LivePreview({
   run,
   step,
   autoStart,
+  forge,
 }: {
   /** The pane's own query: a second observer mounting later would refetch on mount. */
   preview: ReturnType<typeof useRunPreview>;
   run: StepRun;
   step: string;
+  forge: ForgeHost;
   /** The step's latest attempt: showing it starts its preview without a click. */
   autoStart: boolean;
 }) {
@@ -508,27 +516,33 @@ function LivePreview({
           title="The sandbox has uncommitted changes"
           className="m-4"
         >
-          This preview can show files that are not in the pull request
+          This preview can show files that are not in the {pullName(forge)}
           {data.head_sha && (
             <>
               {" "}
               (sandbox at <Code>{shortSha(data.head_sha)}</Code>)
             </>
           )}
-          . The pull request's diff is what merges.
+          . The {pullName(forge)}'s diff is what merges.
         </SectionMessage>
       )}
       {data?.status === "failed" && data.reason && (
         <SectionMessage appearance="warning" title="The preview couldn't start" className="m-4">
-          {data.restartable
-            ? "Press Restart to try again."
-            : data.startable
-              ? "Press Start preview to try again."
-              : null}
-          <details className="mt-2">
-            <summary className="cursor-pointer text-body-sm">Details</summary>
-            <pre className="mt-1 whitespace-pre-wrap font-mono text-body-sm">{data.reason}</pre>
-          </details>
+          {data.code === "no_hours" || data.code === "no_plan" ? (
+            asSentence(data.reason)
+          ) : (
+            <>
+              {data.restartable
+                ? "Press Restart to try again."
+                : data.startable
+                  ? "Press Start preview to try again."
+                  : null}
+              <details className="mt-2">
+                <summary className="cursor-pointer text-body-sm">Details</summary>
+                <pre className="mt-1 whitespace-pre-wrap font-mono text-body-sm">{data.reason}</pre>
+              </details>
+            </>
+          )}
         </SectionMessage>
       )}
       {framed ? (
@@ -597,7 +611,7 @@ export function ChangeRequestForm({
   gate: string;
   /** The pull request the gate decides, when known, which the text is also posted to. */
   pr?: string | null;
-  forge?: ForgeHost;
+  forge: ForgeHost;
   /** Open at once: the reviewer pressed Request changes before the drawer opened. */
   startOpen?: boolean;
   onSent: (run: StepRun) => void;
@@ -637,7 +651,7 @@ export function ChangeRequestForm({
               if (result.outcome === "refused") {
                 setRefusal(
                   result.reason
-                    ? asSentence(changesRefused(result.reason, null, run.step_name))
+                    ? asSentence(changesRefused(result.reason, null, run.step_name, forge))
                     : "No reason was given.",
                 );
                 return;

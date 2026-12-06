@@ -10,7 +10,7 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.36",
     "asyncpg>=0.30",
     "alembic>=1.14",
-    "pydantic>=2.10",
+    "pydantic>=2.12",
     "pydantic-settings>=2.7",
     "pyyaml>=6.0",
     # auth-app pulls PyJWT — required for the App JWT -> installation token flow
@@ -28,6 +28,7 @@ dependencies = [
     # Account passwords, argon2id (tech-stack decision 80).
     "argon2-cffi>=23.1",
     "factorial-runtime",
+    "stripe>=12",
 ]
 
 [project.scripts]

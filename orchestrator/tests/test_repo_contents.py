@@ -49,6 +49,7 @@ class _DirItem:
     name: str
     path: str
     type: str
+    sha: str = ""
 
 
 @dataclass

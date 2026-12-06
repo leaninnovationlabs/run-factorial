@@ -3,10 +3,10 @@ by the dashboard routes and the MCP config tools (design.md §7.7, §7.17).
 
 `_prepare` is the one gate every surface passes, so a validate answers exactly what a commit
 would. On every surface but the dashboard (the MCP server, and the assistant's approved
-proposals) it also refuses what a model must not rewrite: any file the commit would write or edit
-under `agents/`, where the prompt-level prohibitions live, or under `skills/`, which load into
-agents' context the same way, any new file, any deletion, and any change to who approves a gate
-(`_refuse_approver_changes`). Those stay behind a person.
+proposals) it also refuses any new file outside `agents/` and `skills/`, any deletion, and any
+change to who approves a gate (`_refuse_approver_changes`). Those stay behind a person. Both
+surfaces may write agent and skill files; a commit that drops an agent's prohibition sentence is
+warned, not refused (tech-stack decision 107).
 """
 
 from __future__ import annotations
@@ -14,15 +14,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import posixpath
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
+import yaml
 from githubkit.exception import RequestFailed
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.adapters.registry import forge_of
+from orchestrator.adapters.display import HostDisplay
+from orchestrator.adapters.registry import project_display
 from orchestrator.api.deps import ConfigCommitWriter
 from orchestrator.api.readiness import (
     default_or_note,
@@ -39,7 +42,6 @@ from orchestrator.api.services.errors import (
     as_sentence,
     render,
 )
-from orchestrator.api.services.refs import ticket_source
 from orchestrator.config import (
     KNOWN_PLACEHOLDERS,
     ConfigError,
@@ -54,14 +56,15 @@ from orchestrator.config.lint import LintWarning, lint_process
 from orchestrator.config.loader import (
     AGENT_FILE,
     AGENTS_DIR,
-    MCP_DIR,
-    MCP_SUFFIX,
+    MCP_JSON_FILE,
     PROCESS_FILE,
     PROCESS_PREFIX,
     PROCESS_SUFFIX,
     PROCESSES_DIR,
     SKILLS_DIR,
+    legacy_mcp_note,
 )
+from orchestrator.config.locate import LocatedIssue, locate_issues
 from orchestrator.config.scaffold import ScaffoldBundle
 from orchestrator.config.scaffold.assemble import (
     CONFIG_DIR,
@@ -75,7 +78,7 @@ from orchestrator.config.scaffold.assemble import (
 from orchestrator.config.scaffold.catalog import Forge
 from orchestrator.config.scaffold.propose import ComponentProposal, Proposal, propose
 from orchestrator.config.scaffold.validate import validate_bundle
-from orchestrator.db.models import ProcessVersion, Project, TicketSource, TicketSourceKind
+from orchestrator.db.models import ProcessVersion, Project
 from orchestrator.events import EventType, append
 from orchestrator.events.types import RequestedVia
 from orchestrator.factorial import (
@@ -97,10 +100,9 @@ from orchestrator.factorial.registry import (
     known_base,
     latest_process_versions,
 )
-from orchestrator.github import ConfigBranchMoved, ContentsNotFound, TreeEntry
+from orchestrator.github import ConfigBranchMoved, ContentsNotFound, TreeEntry, TreeTruncated
 from orchestrator.github.client import refusal_reason
 from orchestrator.gitlab.client import GitLabError
-from orchestrator.gitlab.urls import gitlab_commit_url
 
 __all__ = [
     "ConfigCheck",
@@ -135,7 +137,32 @@ WriteOrigin = Literal["process", "file", "edit", "stub"]
 
 _AGENTS_PREFIX = f"{CONFIG_DIR}/{AGENTS_DIR}/"
 _SKILLS_PREFIX = f"{CONFIG_DIR}/{SKILLS_DIR}/"
-_DASHBOARD_ONLY = (_AGENTS_PREFIX, _SKILLS_PREFIX)
+_AGENT_PATHS = (_AGENTS_PREFIX, _SKILLS_PREFIX)
+
+#: The sentence that is the only control on what an agent may do (design.md §7.1, §7.17).
+PROHIBITION: Final = "never merge, self-approve, add labels, or push to main"
+#: One mark per clause, matched as the shipped prompts word them: "approve" or "self-approve",
+#: and "push to" any branch, since a prompt names `main`, `develop` or `__BASE_BRANCH__`.
+_PROHIBITION_MARKS: Final = tuple(
+    re.compile(mark, re.IGNORECASE) for mark in (r"merge", r"approve", r"label", r"push\s+to\b")
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _SurfacePolicy:
+    #: Dashboard-only checks (approvers, deletions, new files) are skipped.
+    trusted: bool
+    #: A commit warns when an agent file drops the prohibition sentence (tech-stack decision 107).
+    warns_on_prohibition: bool
+
+
+#: Every surface may write agents and skills; an MCP client's commits pass no human diff,
+#: an accepted cost (tech-stack decision 107).
+_POLICIES: Final[Mapping[Surface, _SurfacePolicy]] = {
+    "dashboard": _SurfacePolicy(trusted=True, warns_on_prohibition=False),
+    "mcp": _SurfacePolicy(trusted=False, warns_on_prohibition=True),
+    "chat": _SurfacePolicy(trusted=False, warns_on_prohibition=True),
+}
 
 #: Every placeholder kept as written, so expanding an approver list resolves its roles and
 #: nothing else.
@@ -173,6 +200,9 @@ class ConfigProblem:
     #: The config file the problem is in, when it is in one.
     path: str | None = None
     hint: str | None = None
+    #: `message` split into the parser's problems, each with its lines in the file, when the
+    #: draft holds the text it was read from.
+    issues: tuple[LocatedIssue, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +240,8 @@ class ConfigCommitResult:
     sync: SyncedConfig | None
     sync_error: str | None
     deleted: list[str] = field(default_factory=list)
+    #: Agent files that said the prohibition sentence before this commit and do not after.
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,21 +282,13 @@ class _Prepared:
     proposal: Proposal
     bundle: ScaffoldBundle
     blobs: Mapping[str, str]
+    host: HostDisplay
 
 
 def git_blob_sha(text: str) -> str:
     """The sha git gives a blob holding `text`, as a tree listing reports it."""
     data = text.encode()
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-
-
-def _commit_url(
-    repo: str, sha: str, *, project: Project | None = None, source: TicketSource | None = None
-) -> str:
-    if source is not None and source.kind == TicketSourceKind.GITLAB:
-        settings = project.settings if project is not None else {}
-        return gitlab_commit_url(settings, repo, sha)
-    return f"https://github.com/{repo}/commit/{sha}"
 
 
 def _parse_draft(content: str, project: Project) -> ProcessConfig:
@@ -286,8 +310,7 @@ async def _propose_at(
     source: RepoConfigSource, project: Project, config: ProcessConfig, sha: str, *, forge: Forge
 ) -> Proposal:
     """Preview and commit must offer the same proposal: commit's membership check (§7.7, decision
-    33) recomputes what preview showed. So both take `forge` from `forge_of` on the project's
-    ticket source."""
+    33) recomputes what preview showed. So both take `forge` from the project's host."""
     repo = project.github_repo
     agents, skills, mcp = await asyncio.gather(
         source.agent_names(repo, sha),
@@ -311,9 +334,8 @@ async def preview_config(
 async def _refuse_legacy_layout(source: RepoConfigSource, project: Project, base_sha: str) -> None:
     """Refuse any edit to a repo still carrying the root `.factorial/process.yaml`.
 
-    The writer emits `processes/process-<name>.yaml` and nothing else (decision 37), so writing
-    beside the old file would create the mixed layout the loader refuses at sync — every edit,
-    not only one that adds a second lane. Migration is one `git mv` the operator makes
+    Sync no longer reads that file, so an edit beside it would leave a process the operator
+    believes is live sitting unread. Migration is one `git mv` the operator makes
     deliberately; there is no automatic move and no button that makes one.
 
     Checked against the ACTUAL base commit. The bundle validator works in a temp directory
@@ -326,9 +348,9 @@ async def _refuse_legacy_layout(source: RepoConfigSource, project: Project, base
     except ContentsNotFound:
         return
     raise Conflict(
-        f"{project.github_repo} still keeps its process at {legacy}. The editor writes "
-        f"{root}/{PROCESSES_DIR}/{PROCESS_PREFIX}<name>{PROCESS_SUFFIX}, and a repository "
-        f"that holds both layouts is refused at sync. Move it first:\n"
+        f"{project.github_repo} still keeps its process at {legacy}, which Factorial no "
+        f"longer reads. The editor writes {root}/{PROCESSES_DIR}/"
+        f"{PROCESS_PREFIX}<name>{PROCESS_SUFFIX}. Move it first:\n"
         f"  git mv {legacy} {root}/{PROCESSES_DIR}/"
         f"{PROCESS_PREFIX}<name>{PROCESS_SUFFIX}\n"
         "Here <name> is the file's own `name:` field."
@@ -340,16 +362,16 @@ def _parsed_by_loader(path: str) -> bool:
     parts = path.split("/")[1:]
     match len(parts):
         case 1:
-            return parts[0] == PROCESS_FILE
+            return parts[0] in (PROCESS_FILE, MCP_JSON_FILE)
         case 2:
             folder, name = parts
-            if folder == PROCESSES_DIR:
-                return name.startswith(PROCESS_PREFIX) and name.endswith(PROCESS_SUFFIX)
-            return folder == MCP_DIR and name.endswith(MCP_SUFFIX)
+            return (
+                folder == PROCESSES_DIR
+                and name.startswith(PROCESS_PREFIX)
+                and name.endswith(PROCESS_SUFFIX)
+            )
         case 3:
             return parts[0] == AGENTS_DIR and parts[2] == AGENT_FILE
-        case 4:
-            return parts[0] == AGENTS_DIR and parts[2] == MCP_DIR and parts[3].endswith(MCP_SUFFIX)
         case _:
             return False
 
@@ -381,23 +403,6 @@ async def _read_files(
     except ContentsNotFound as exc:
         raise UpstreamFailed(f"{as_sentence(str(exc))} Try again.") from exc
     return {entry.path: text for entry, text in zip(listing, texts, strict=True)}
-
-
-def _refuse_agent_paths(draft: ConfigDraft) -> None:
-    for path in sorted({f.path for f in draft.files} | {e.path for e in draft.edits}):
-        if path.startswith(_AGENTS_PREFIX):
-            raise Invalid(
-                f"{path} is dashboard-only. The files under {_AGENTS_PREFIX} hold the rules an "
-                "agent works under, so a person commits them.",
-                hint="Drop it from files and edits. Add or change agents from the dashboard.",
-            )
-        if path.startswith(_SKILLS_PREFIX):
-            raise Invalid(
-                f"{path} is dashboard-only. Shared skills under {_SKILLS_PREFIX} load into "
-                "agents' context like their prompts, so a person commits them.",
-                hint="Drop it from files and edits. Add or change shared skills from the "
-                "dashboard.",
-            )
 
 
 def _approver_view(config: ProcessConfig) -> dict[str, tuple[tuple[str, ...], str | None]]:
@@ -476,6 +481,7 @@ _PROPOSAL_MOVED: Final = (
     f"The {CONFIG_BRANCH} branch moved since this was proposed. "
     "Ask the assistant to read it again and propose again."
 )
+_READ_MOVED: Final = "The file changed since it was read. Try again."
 
 
 async def _known_head(
@@ -516,13 +522,19 @@ async def _prepare(
         check_process_key(config.name, f"project {project.id} config-commit")
     except ConfigError as exc:
         raise Invalid(exc.detail) from exc
-    if surface != "dashboard":
-        _refuse_agent_paths(draft)
-        if draft.created:
+    policy = _POLICIES[surface]
+    if not policy.trusted:
+        invented = sorted(
+            path
+            for path in draft.created
+            if not path.startswith(_AGENT_PATHS)
+        )
+        if invented:
             raise Invalid(
-                f"{min(draft.created)} is a new file, and new files are dashboard-only, "
+                f"{invented[0]} is a new file, and new files are dashboard-only, "
                 "because a person names every path the commit invents.",
-                hint="Drop it, and create files from the dashboard's config editor.",
+                hint="Drop it, and create files from the dashboard's config editor. "
+                f"New files under {_AGENTS_PREFIX} and {_SKILLS_PREFIX} may be committed here.",
             )
         if draft.deleted:
             raise Invalid(
@@ -533,9 +545,11 @@ async def _prepare(
 
     repo = project.github_repo
     # One sha for every read and the commit's parent: they must never see different states.
-    base_sha = await _known_head(session, source, project, expected_head, moved=_PROPOSAL_MOVED)
+    moved = _READ_MOVED if surface == "dashboard" else _PROPOSAL_MOVED
+    base_sha = await _known_head(session, source, project, expected_head, moved=moved)
     await _refuse_legacy_layout(source, project, base_sha)
-    forge = forge_of(await ticket_source(session, project.id))
+    host = await project_display(session, project)
+    forge: Forge = "gitlab" if host.kind == "gitlab" else "github"
     proposal = await _propose_at(source, project, config, base_sha, forge=forge)
     listing = await source.list_files(repo, base_sha)
     blobs = {entry.path: entry.sha for entry in listing}
@@ -566,14 +580,6 @@ async def _prepare(
     except ConfigError as exc:
         in_folder = exc.origin.startswith(f"{CONFIG_DIR}/")
         raise Invalid(exc.detail, path=exc.origin if in_folder else None) from exc
-    if surface != "dashboard" and bundle.stub_paths:
-        # The stubs `assemble` adds for a newly named agent are writes under agents/ too.
-        stub = min(bundle.stub_paths)
-        raise Invalid(
-            f"{stub} is dashboard-only. The files under {_AGENTS_PREFIX} hold the rules "
-            "an agent works under, so a person commits them.",
-            hint="Add the agent from the dashboard first, then commit the process here.",
-        )
     try:
         if whole:
             await check_folder_runtime_bindings(
@@ -584,8 +590,8 @@ async def _prepare(
     except RuntimeBindingInvalid as exc:
         raise Invalid(str(exc)) from exc
 
-    prepared = _Prepared(config, base_sha, proposal, bundle, blobs)
-    if surface != "dashboard":
+    prepared = _Prepared(config, base_sha, proposal, bundle, blobs, host)
+    if not policy.trusted:
         await _refuse_approver_changes(source, repo, prepared)
     return prepared
 
@@ -610,9 +616,8 @@ def _planned(prepared: _Prepared, draft: ConfigDraft) -> list[PlannedWrite]:
     return [PlannedWrite(path, origin(path)) for path in sorted(prepared.bundle.files)]
 
 
-def _offered(proposal: Proposal, surface: Surface) -> list[str]:
-    """The catalog files a draft may add to `files`. Off the dashboard, no variant that writes
-    under `agents/` or `skills/`: the commit would refuse it."""
+def _offered(proposal: Proposal) -> list[str]:
+    """The catalog files a draft may add to `files`."""
     return sorted(
         {
             path
@@ -620,7 +625,6 @@ def _offered(proposal: Proposal, surface: Surface) -> list[str]:
             if not component.present_in_repo
             for offer in component.variants
             if offer.offered
-            if surface == "dashboard" or not any(p.startswith(_DASHBOARD_ONLY) for p in offer.paths)
             for path in offer.paths
         }
     )
@@ -639,18 +643,18 @@ async def check_config(
     try:
         config = _parse_draft(draft.content, project)
     except Invalid as exc:
-        return ConfigCheck(
-            valid=False, errors=[exc.message], problems=[ConfigProblem(exc.message)]
-        )
+        problem = ConfigProblem(exc.message, issues=_located(exc, draft.content))
+        return ConfigCheck(valid=False, errors=[exc.message], problems=[problem])
     warnings = lint_process(config)
     try:
         prepared = await _prepare(session, source, project, draft, surface=surface)
     except (Conflict, Invalid) as exc:
+        located = _located(exc, _draft_text(draft, exc.path)) if exc.path else ()
         return ConfigCheck(
             valid=False,
             warnings=warnings,
             blockers=[render(exc)],
-            problems=[ConfigProblem(exc.message, path=exc.path, hint=exc.hint)],
+            problems=[ConfigProblem(exc.message, path=exc.path, hint=exc.hint, issues=located)],
         )
     return ConfigCheck(
         valid=True,
@@ -658,8 +662,30 @@ async def check_config(
         base_sha=prepared.base_sha,
         would_write=_planned(prepared, draft),
         would_delete=sorted(prepared.bundle.deleted),
-        offered=_offered(prepared.proposal, surface),
+        offered=_offered(prepared.proposal),
     )
+
+
+def _located(exc: Exception, text: str | None) -> tuple[LocatedIssue, ...]:
+    """The parser's problems behind a refusal, each with its lines in `text`."""
+    cause = exc.__cause__
+    if text is None or not isinstance(cause, ConfigError):
+        return ()
+    return tuple(locate_issues(text, cause.issues))
+
+
+def _draft_text(draft: ConfigDraft, path: str) -> str | None:
+    """The text the draft gives `path`, when it gives one. A file the draft does not carry is
+    the branch's, and lines in it would not be the lines on screen."""
+    if path in draft.created:
+        return draft.created[path]
+    for edit in draft.edits:
+        if edit.path == path:
+            return edit.body
+    for file in draft.files:
+        if file.path == path:
+            return file.body
+    return None
 
 
 async def _synced(result: ProcessSyncResult, source: RepoConfigSource, repo: str) -> SyncedConfig:
@@ -674,6 +700,12 @@ async def _synced(result: ProcessSyncResult, source: RepoConfigSource, repo: str
             continue
         for gap in await agent_gaps(source, repo, result.sha, config):
             warnings[gap.line()] = None
+    try:
+        note = legacy_mcp_note(await source.legacy_mcp_paths(repo, result.sha))
+    except TreeTruncated:
+        note = None
+    if note:
+        warnings[note] = None
     return SyncedConfig(result=result, agent_warnings=sorted(warnings))
 
 
@@ -818,10 +850,7 @@ async def commit_config(
         expected_head=expected_head,
     )
     repo = project.github_repo
-    config, bundle = prepared.config, prepared.bundle
-    ticket_source = (
-        await session.execute(select(TicketSource).where(TicketSource.project_id == project.id))
-    ).scalar_one_or_none()
+    config, bundle, host = prepared.config, prepared.bundle, prepared.host
     removed = sorted(bundle.deleted)
     held = all(
         prepared.blobs.get(path) == git_blob_sha(text) for path, text in bundle.files.items()
@@ -830,7 +859,7 @@ async def commit_config(
         synced = await sync_config(session, source, project, sha=prepared.base_sha)
         return ConfigCommitResult(
             sha=prepared.base_sha,
-            url=_commit_url(repo, prepared.base_sha, project=project, source=ticket_source),
+            url=host.commit_href(repo, prepared.base_sha),
             committed=False,
             components=prepared.proposal.components,
             written=[],
@@ -838,6 +867,11 @@ async def commit_config(
             sync_error=None,
         )
 
+    warnings = (
+        await _dropped_prohibition(source, repo, prepared)
+        if _POLICIES[_SURFACES[actor.via]].warns_on_prohibition
+        else []
+    )
     sha, sync, sync_error = await _write_and_sync(
         session,
         source,
@@ -859,14 +893,75 @@ async def commit_config(
     )
     return ConfigCommitResult(
         sha=sha,
-        url=_commit_url(repo, sha, project=project, source=ticket_source),
+        url=host.commit_href(repo, sha),
         committed=True,
         components=prepared.proposal.components,
         written=sorted(bundle.files),
         sync=sync,
         sync_error=sync_error,
         deleted=removed,
+        warnings=warnings,
     )
+
+
+def _says_prohibition(text: str) -> bool:
+    return all(mark.search(text) for mark in _PROHIBITION_MARKS)
+
+
+async def _dropped_prohibition(
+    source: RepoConfigSource, repo: str, prepared: _Prepared
+) -> list[str]:
+    """One line per agent file whose text at the base says the prohibition sentence and whose
+    committed text does not, and one per changed or new manifest whose prompts do not say it.
+    Warn-only by owner decision (tech-stack decision 107)."""
+    files = prepared.bundle.files
+    candidates = [
+        path
+        for path, text in sorted(files.items())
+        if path.startswith(_AGENTS_PREFIX)
+        and path in prepared.blobs
+        and not _says_prohibition(text)
+    ]
+    bases = await asyncio.gather(
+        *(source.read_file(repo, path, prepared.base_sha) for path in candidates)
+    )
+    dropped = [
+        path for path, base in zip(candidates, bases, strict=True) if _says_prohibition(base)
+    ]
+    warnings = [f"{path} no longer says agents {PROHIBITION}." for path in dropped]
+    # A manifest repointed at a new prompt drops the sentence without editing any old file.
+    manifests = [
+        (path, _prompt_paths(path, text))
+        for path, text in sorted(files.items())
+        if path.startswith(_AGENTS_PREFIX)
+        and path.endswith("/agent.yaml")
+        and prepared.blobs.get(path) != git_blob_sha(text)
+    ]
+    for manifest, prompts in manifests:
+        if not prompts or any(p in dropped for p in prompts):
+            continue
+        texts = await asyncio.gather(*(_text_of(source, repo, prepared, p) for p in prompts))
+        if not any(_says_prohibition(text) for text in texts):
+            warnings.append(f"{manifest} points at prompts that do not say agents {PROHIBITION}.")
+    return warnings
+
+
+def _prompt_paths(manifest: str, text: str) -> list[str]:
+    try:
+        prompts = yaml.safe_load(text).get("prompts") or {}
+        names = [prompts["system"], prompts["instructions"]]
+    except (yaml.YAMLError, AttributeError, KeyError, TypeError):
+        return []
+    folder = manifest.rsplit("/", 1)[0]
+    return [posixpath.normpath(f"{folder}/{name}") for name in names if isinstance(name, str)]
+
+
+async def _text_of(source: RepoConfigSource, repo: str, prepared: _Prepared, path: str) -> str:
+    if path in prepared.bundle.files:
+        return prepared.bundle.files[path]
+    if path not in prepared.blobs:
+        return ""
+    return await source.read_file(repo, path, prepared.base_sha)
 
 
 _HISTORY_MOVED: Final = (
@@ -952,14 +1047,12 @@ async def restore_config(
     """
     plan = await plan_restore(session, source, project, version_id, expected_head=expected_head)
     repo = project.github_repo
-    ticket_source = (
-        await session.execute(select(TicketSource).where(TicketSource.project_id == project.id))
-    ).scalar_one_or_none()
+    host = await project_display(session, project)
     if plan.unchanged:
         synced = await sync_config(session, source, project, sha=plan.head_sha)
         return ConfigCommitResult(
             sha=plan.head_sha,
-            url=_commit_url(repo, plan.head_sha, project=project, source=ticket_source),
+            url=host.commit_href(repo, plan.head_sha),
             committed=False,
             components=(),
             written=[],
@@ -1000,7 +1093,7 @@ async def restore_config(
     )
     return ConfigCommitResult(
         sha=sha,
-        url=_commit_url(repo, sha, project=project, source=ticket_source),
+        url=host.commit_href(repo, sha),
         committed=True,
         components=(),
         written=plan.writes,
@@ -1015,9 +1108,20 @@ async def _lane_config(
 ) -> LaneConfig:
     repo, sha = row.source_repo, row.source_commit_sha
     try:
-        path = await source.process_path_at(repo, row.process_key, sha)
+        path = source.process_path(row.process_key)
+    except ValueError as exc:
+        raise UpstreamFailed(
+            "Factorial couldn't read the pinned process file from the repository. Try again."
+        ) from exc
+    try:
         text = await source.read_process_text(repo, path, sha)
-    except (ContentsNotFound, ConfigError, ValueError, RequestFailed) as exc:
+    except (ContentsNotFound, ConfigError) as exc:
+        if is_missing(exc):
+            raise await pinned_file_missing(source, repo, path, sha) from exc
+        raise UpstreamFailed(
+            "Factorial couldn't read the pinned process file from the repository. Try again."
+        ) from exc
+    except (ValueError, RequestFailed, GitLabError) as exc:
         raise UpstreamFailed(
             "Factorial couldn't read the pinned process file from the repository. Try again."
         ) from exc
@@ -1025,6 +1129,20 @@ async def _lane_config(
     inventory = await config_inventory(source, repo, pinned_sha=sha, config=config)
     agents = await resolve_agents(source, repo, sha, config) if config is not None else []
     return LaneConfig(row=row, yaml=text, inventory=inventory, agents=agents)
+
+
+def is_missing(exc: BaseException) -> bool:
+    """A read that found no file, as against one that failed: `_read` wraps the miss."""
+    return isinstance(exc, ContentsNotFound) or isinstance(exc.__cause__, ContentsNotFound)
+
+
+async def pinned_file_missing(
+    source: RepoConfigSource, repo: str, path: str, sha: str
+) -> Conflict:
+    """A pinned commit that holds no file at `path` is the repository's state, not an outage:
+    retrying cannot help, and a legacy layout there says what to move."""
+    legacy = await source.legacy_layout(repo, sha)
+    return Conflict(legacy or f"{repo} has no {path} at {sha[:7]}.")
 
 
 async def _head_file(source: RepoConfigSource, project: Project, path: str) -> FileText:

@@ -11,30 +11,43 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import timedelta
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from orchestrator.adapters.bindings import Bindings, ProjectBindings
+from orchestrator.adapters.keys import NUMERIC_KEYS
+from orchestrator.adapters.registry import TrackerEntry
 from orchestrator.config import AgentManifest
-from orchestrator.db.models import Project, Runtime, StepRunStatus, TicketStatus
+from orchestrator.db.models import (
+    Project,
+    Runtime,
+    StepRunStatus,
+    TicketStatus,
+)
 from orchestrator.events import EventType, append
 from orchestrator.factorial.sandbox_team import SandboxTeam
 from orchestrator.github import LABEL_BLOCKED, LABEL_EXIT, LABEL_INTERRUPTED
+from orchestrator.gitlab.host import GitLabForge, GitLabTracker
 from orchestrator.secrets import store
 from orchestrator.secrets.crypto import DecryptionError
-from orchestrator.settings import ManagedSandbox
+from orchestrator.settings import GitHubAppSettings, ManagedSandbox
 from orchestrator.worker import agent_steps as agent_steps_module
 from orchestrator.worker import runtime_adapters as runtime_adapters_module
-from orchestrator.worker.context import SessionPolicy
+from orchestrator.worker.context import HOST_REFUSED, SessionPolicy, production_deps
+from orchestrator.worker.inputs import run_secrets
+from orchestrator.worker.loop import _log_spawn_refusals  # pyright: ignore[reportPrivateUsage]
 from orchestrator.worker.runtime_adapters import (
     RuntimeAdapters,
     RuntimeRefused,
     registry_build,
 )
 from runtime.contract import AdapterUnavailable, SecretRoute
+from runtime.ticket_command import TICKET_ENV
 from tests.api_harness import TOKEN, build_app, client_for, make_settings
 from tests.reconcile_world import (
     MANIFEST,
@@ -47,11 +60,13 @@ from tests.reconcile_world import (
     event_rows,
     event_types,
     interactive_world,
+    interrupt_then_release,
     remove_label,
     run_tick,
     step_runs,
     ticket_row,
 )
+from tests.tracker_entries import SilentWebhook, registered
 
 
 def postgres(test: Any) -> Any:
@@ -456,23 +471,6 @@ CODEX_KEY_MANIFEST = AgentManifest.model_validate(
 CODEX_KEY_AGENT = replace(RESOLVED_AGENT, manifest=CODEX_KEY_MANIFEST)
 
 
-async def _interrupt_then_release(world: World) -> None:
-    (run,) = await step_runs(world)
-    async with world.sessions() as session:
-        await append(
-            session,
-            type=EventType.INTERRUPT_REQUESTED,
-            project_id=world.project_id,
-            ticket_id=world.ticket_id,
-            step_run_id=run.id,
-            requested_via="dashboard",
-        )
-    await run_tick(world)
-    world.github.issue = replace(
-        world.github.issue, labels=world.github.issue.labels - {LABEL_INTERRUPTED}
-    )
-
-
 @postgres
 async def test_a_bound_runtime_is_the_sole_owner_of_its_vendor_key(
     maker: async_sessionmaker[AsyncSession], master_key: None
@@ -512,7 +510,7 @@ async def test_a_bound_runtime_without_its_key_leaves_the_project_copy_unread(
     assert "OPENAI_API_KEY" not in spec.secrets
     assert "GH_TOKEN" in spec.secrets
 
-    await _interrupt_then_release(world)
+    await interrupt_then_release(world)
     await run_tick(world)
 
     assert "OPENAI_API_KEY" not in adapter.resumed_secrets
@@ -708,9 +706,9 @@ async def test_a_managed_runtime_spawns_on_the_deployments_key_which_nothing_rec
     [
         (
             ManagedSandbox(api_key=SecretStr(MANAGED_KEY), templates={}),
-            "The Factorial-managed key no longer covers runtime",
+            "The Factorial Managed Key no longer covers runtime",
         ),
-        (ManagedSandbox(), "The Factorial-managed key is not available on this deployment"),
+        (ManagedSandbox(), "The Factorial Managed Key is not available on this deployment"),
     ],
     ids=["no-template", "no-key"],
 )
@@ -739,13 +737,20 @@ RAILWAY_MANIFEST = AgentManifest.model_validate(
         ]
     }
 )
+GITLAB_MANIFEST = AgentManifest.model_validate(
+    CODEX_MANIFEST.model_dump(mode="json", by_alias=True)
+    | {"secrets": [{"key": k} for k in ("DB_PASSWORD", "GITLAB_TOKEN", "GITLAB_WEBHOOK_SECRET")]}
+)
 RAILWAY_ROUTE = SecretRoute(
     name="RAILWAY_TOKEN_X", host="backboard.railway.com", header="project-access-token"
 )
 
 
 async def _delivering_world(
-    maker: async_sessionmaker[AsyncSession], *, sandbox: bool
+    maker: async_sessionmaker[AsyncSession],
+    *,
+    sandbox: bool,
+    manifest: AgentManifest = RAILWAY_MANIFEST,
 ) -> tuple[World, FakeAdapter]:
     """A routed key, an exposed key, and three keys that are never the project's to deliver: a
     GitLab run's `GITLAB_TOKEN` is the minted project token, like `GH_TOKEN`."""
@@ -753,7 +758,7 @@ async def _delivering_world(
     adapter = FakeAdapter()
     world = await _build_world(
         maker,
-        resolved_agent=replace(RESOLVED_AGENT, manifest=RAILWAY_MANIFEST),
+        resolved_agent=replace(RESOLVED_AGENT, manifest=manifest),
         config=_process_on_runtime(f"proc-{slug}", slug),
         runtimes={slug: ("codex_api", adapter)},
     )
@@ -796,6 +801,153 @@ async def test_a_host_run_carries_no_sandbox_delivery(
     (spec,) = adapter.spawns
     assert spec.secret_routes == () and spec.secret_env == ()
     assert spec.secrets["DB_PASSWORD"].get_secret_value() == "db-value"
+    # A GitHub project's own, which its agent may use against a GitLab registry.
+    assert spec.secrets["GITLAB_TOKEN"].get_secret_value() == "pat"
+
+
+_RAILWAY = RAILWAY_MANIFEST.model_dump(mode="json", by_alias=True)
+
+#: Declares every ticket value, so nothing but `sandbox_delivery`'s own keys keeps a sandbox
+#: from routing or exposing one as a project secret.
+TICKET_NAMING_MANIFEST = AgentManifest.model_validate(
+    _RAILWAY
+    | {"secrets": [*_RAILWAY["secrets"], *({"key": key} for key in sorted(TICKET_ENV))]}
+)
+
+
+@postgres
+async def test_a_sandbox_never_delivers_a_ticket_value_as_a_project_secret(
+    maker: async_sessionmaker[AsyncSession], master_key: None
+) -> None:
+    """The ticket values reach the agent's environment as the worker's own: no operator route
+    puts one on a header, and none is exposed as a project secret."""
+    world, adapter = await _delivering_world(
+        maker, sandbox=True, manifest=TICKET_NAMING_MANIFEST
+    )
+    header = store.Delivery(mode="header", host=RAILWAY_ROUTE.host, header="x-ticket-path")
+    async with world.sessions() as session:
+        await store.put(session, world.project_id, "FACTORIAL_TICKET_PATH", "none", header)
+        await store.put(session, world.project_id, "FACTORIAL_TICKET_KEY", "99")
+
+    await run_tick(world)
+
+    (spec,) = adapter.spawns
+    assert spec.secret_routes == (RAILWAY_ROUTE,)
+    assert spec.secret_env == ("DB_PASSWORD",)
+    assert spec.secrets["FACTORIAL_TICKET_PATH"].get_secret_value() == "forge"
+    assert spec.secrets["FACTORIAL_TICKET_KEY"].get_secret_value() == "12"
+
+
+#: Declares the tracker's credentials, so nothing but the withholding keeps them from a run.
+CHIME_MANIFEST = AgentManifest.model_validate(
+    _RAILWAY
+    | {
+        "secrets": [
+            *_RAILWAY["secrets"],
+            {"key": "CHIME_TOKEN"},
+            {"key": "CHIME_WEBHOOK_SECRET"},
+        ]
+    }
+)
+#: A tracker whose webhook verifies with one of its credentials.
+CHIME_HOOKED = TrackerEntry(
+    kind="chime",
+    name="Chime",
+    keys=NUMERIC_KEYS,
+    code_host=False,
+    connection="chime",
+    build=lambda _connection: cast("Any", None),
+    failure=lambda _exc: None,
+    webhook=SilentWebhook(),
+    credentials=frozenset({"CHIME_TOKEN", "CHIME_WEBHOOK_SECRET"}),
+    webhook_credential="CHIME_WEBHOOK_SECRET",
+)
+
+
+@postgres
+@pytest.mark.parametrize("sandbox", [False, True], ids=["host", "sandbox"])
+async def test_a_trackers_credential_never_reaches_a_run(
+    maker: async_sessionmaker[AsyncSession], master_key: None, sandbox: bool
+) -> None:
+    """The manifest declares them and the store holds them. Factorial acts for the run on the
+    tracker (design.md §7.1 item 9), so the run, its sandbox delivery and the events never see
+    one: not its token, and not the secret its webhook verifies with, which a run could sign a
+    delivery with."""
+    world, adapter = await _delivering_world(maker, sandbox=sandbox, manifest=CHIME_MANIFEST)
+    world.use_tracker(withheld_secrets=CHIME_HOOKED.credentials)
+    async with world.sessions() as session:
+        await store.put(session, world.project_id, "CHIME_TOKEN", "tracker-secret")
+        await store.put(session, world.project_id, "CHIME_WEBHOOK_SECRET", "tracker-hook-secret")
+
+    with registered(CHIME_HOOKED):
+        await run_tick(world)
+
+    (spec,) = adapter.spawns
+    assert CHIME_HOOKED.credentials & {*spec.secrets, *spec.secret_env} == set()
+    assert spec.secrets["DB_PASSWORD"].get_secret_value() == "db-value"
+    details = json.dumps([e.details for e in await event_rows(world)], default=str)
+    assert "tracker-secret" not in details and "tracker-hook-secret" not in details
+
+
+@postgres
+async def test_a_credential_another_tracker_left_behind_never_reaches_a_run(
+    maker: async_sessionmaker[AsyncSession], master_key: None
+) -> None:
+    """The project's tracker is GitHub now, but the row an earlier chime source stored is still
+    a chime credential: a run never gets any registered tracker's."""
+    chime = TrackerEntry(
+        kind="chime",
+        name="Chime",
+        keys=NUMERIC_KEYS,
+        code_host=False,
+        connection="chime",
+        build=lambda _connection: cast("Any", None),
+        failure=lambda _exc: None,
+        credentials=frozenset({"CHIME_TOKEN"}),
+    )
+    world, adapter = await _delivering_world(maker, sandbox=False, manifest=CHIME_MANIFEST)
+    async with world.sessions() as session:
+        await store.put(session, world.project_id, "CHIME_TOKEN", "tracker-secret")
+
+    with registered(chime):
+        await run_tick(world)
+
+    (spec,) = adapter.spawns
+    assert "CHIME_TOKEN" not in spec.secrets
+    assert spec.secrets["DB_PASSWORD"].get_secret_value() == "db-value"
+
+
+@postgres
+async def test_a_gitlab_run_gets_neither_stored_gitlab_secret(
+    maker: async_sessionmaker[AsyncSession],
+    master_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def nothing(*_: object, **__: object) -> dict[str, SecretStr]:
+        return {}
+
+    world, _ = await _delivering_world(maker, sandbox=False)
+    monkeypatch.setattr(GitLabForge, "grant_run_secrets", nothing)
+    forge = GitLabForge(cast("Any", None))
+    tracker = GitLabTracker(cast("Any", None))
+    async with world.sessions() as session:
+        await store.put(session, world.project_id, "GITLAB_WEBHOOK_SECRET", "hook")
+        host = ProjectBindings(
+            Bindings(tracker, forge), code_repo="acme/app", tracker_ref="acme/app"
+        )
+        tick = SimpleNamespace(
+            session=session,
+            ticket=SimpleNamespace(project_id=world.project_id, external_key="12"),
+            host=lambda: host,
+            now=world.clock.now,
+        )
+        given = await run_secrets(
+            cast("Any", tick),
+            replace(RESOLVED_AGENT, manifest=GITLAB_MANIFEST),
+            "acme/app",
+            run_id=1,
+        )
+    assert set(given.values) == {"DB_PASSWORD", *TICKET_ENV}
 
 
 # ----------------------------------------------------------------- interactive sessions
@@ -875,6 +1027,99 @@ async def test_a_refused_spawn_blocks_with_its_fix_and_spends_no_attempt(
     assert ".." not in comment
     assert "every 5 minutes" in comment
     assert EventType.ESCALATED not in await event_types(world)
+
+
+_HOST = "this deployment runs agents in cloud sandboxes only"
+
+
+@postgres
+async def test_a_host_runtime_spawns_nothing_while_the_deployment_holds_its_app_key(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The offers gate creating a runtime only: one made before still names the host, whatever
+    connection its project uses."""
+    world, adapter = await interactive_world(maker)
+    world.deps = replace(world.deps, host_refusal=HOST_REFUSED)
+    for _ in range(3):
+        await run_tick(world)
+        world.clock.advance(world.deps.sessions.parked_recheck)
+    remove_label(world, LABEL_BLOCKED)
+    for _ in range(3):
+        await run_tick(world)
+
+    assert adapter.spawns == [] and world.minted == []
+    assert await step_runs(world) == []
+    assert (await ticket_row(world)).status == TicketStatus.BLOCKED
+    # One for the block, one for the person's release of it: held, not repeated per tick.
+    comments = [body for body in _comments(world) if "can't start" in body]
+    assert len(comments) == 2 and all(_HOST in body for body in comments)
+
+    world.deps = replace(world.deps, host_refusal=None)
+    world.clock.advance(world.deps.sessions.parked_recheck)
+    await run_tick(world)
+    await run_tick(world)
+    assert len(adapter.spawns) == 1
+
+
+@postgres
+async def test_the_spawn_itself_refuses_a_host_the_first_ask_let_through(
+    maker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def none(*_: object) -> None:
+        return None
+
+    world, adapter = await interactive_world(maker)
+    world.deps = replace(world.deps, host_refusal=HOST_REFUSED)
+    monkeypatch.setattr(agent_steps_module, "_spawn_refusal", none)
+    await run_tick(world)
+    await run_tick(world)
+
+    assert adapter.spawns == [] and world.minted == []
+    assert EventType.ESCALATED in await event_types(world)
+    (run,) = await step_runs(world)
+    assert run.failure_reason is not None and _HOST in run.failure_reason
+
+
+@postgres
+async def test_a_sandbox_runtime_still_spawns_while_the_host_is_refused(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    slug = _runtime_slug()
+    adapter = _Sandboxed()
+    world = await _build_world(
+        maker,
+        resolved_agent=CODEX_AGENT,
+        config=_process_on_runtime(f"proc-{slug}", slug),
+        runtimes={slug: ("codex_api", adapter)},
+    )
+    await _on_e2b(world, slug, permit=True)
+    world.deps = replace(world.deps, host_refusal=HOST_REFUSED)
+    await run_tick(world)
+    assert len(adapter.spawns) == 1
+
+
+def test_the_worker_refuses_the_host_exactly_when_the_app_is_configured() -> None:
+    app = GitHubAppSettings(
+        app_id="1",
+        slug="s",
+        private_key=SecretStr("-----BEGIN PRIVATE KEY-----"),
+        webhook_secret=SecretStr("w"),
+        client_id="c",
+        client_secret=SecretStr("s"),
+    )
+    on = make_settings().model_copy(update={"github_app": app})
+    assert production_deps(on).host_refusal == HOST_REFUSED
+    assert production_deps(make_settings()).host_refusal is None
+
+
+async def test_the_worker_says_at_boot_that_the_host_is_refused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _log_spawn_refusals([], HOST_REFUSED)
+    assert HOST_REFUSED in caplog.text
+    caplog.clear()
+    await _log_spawn_refusals([], None)
+    assert caplog.text == ""
 
 
 @postgres

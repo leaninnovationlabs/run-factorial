@@ -3,7 +3,8 @@
  * organization and, inside a project, the project, each a link to its home with a chevron beside
  * it that opens the menu that switches it — and the search in the middle. A ticket's page is inside its project. The side navigation lists
  * the pages of the place the bar names; the assistant is one of them, and anything new is created
- * from the list it belongs to.
+ * from the list it belongs to. While a page in a project holds the whole window, the side
+ * navigation is gone, so the bar's right end holds the assistant instead.
  *
  * Below 1024px the search is an icon at the right (`JumpSearch`'s `collapsible`), so the names keep
  * the bar, and opened it takes the room they held. On a phone the bar names the place as labels,
@@ -14,8 +15,9 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import logoUrl from "../../../logo.svg";
-import { useOrganizationDetail } from "../../api/organizationQueries";
+import { useCan, useOrganizationDetail } from "../../api/organizationQueries";
 import { useProject } from "../../api/projectQueries";
+import { useAssistant } from "../assistant/AssistantProvider";
 import { ProjectSwitcher, useProjectPlace } from "../project";
 import { cx, IconButton } from "../ui";
 import { BELOW_LG, useIsPhone, useMedia } from "../ui/media";
@@ -27,6 +29,7 @@ export function TopNav({
   navLabel,
   navExpanded,
   onToggleNav,
+  showAssistant = false,
 }: {
   /** What pressing the menu button does, in words: "Collapse navigation", "Open navigation". */
   navLabel: string;
@@ -34,8 +37,15 @@ export function TopNav({
   /** Absent while a page holds the whole window (`useFocusMode`): there is no navigation to
    *  toggle. Absent on a phone too, where the tab bar's Menu opens it. */
   onToggleNav?: () => void;
+  /** Set while a page holds the whole window, which hides the navigation's assistant entry. */
+  showAssistant?: boolean;
 }) {
   const phone = useIsPhone();
+  const canAsk = useCan("assistant:use");
+  const place = useProjectPlace();
+  const assistant = useAssistant();
+  // Outside a project (creating an organization) the drawer would have no project to ask about.
+  const asks = showAssistant && canAsk && place !== null;
   const folds = useMedia(BELOW_LG);
   const [searching, setSearching] = useState(false);
   const named = !(folds && searching);
@@ -68,8 +78,19 @@ export function TopNav({
       <div className={folds ? (searching ? "min-w-0 flex-1" : "shrink-0") : "min-w-0"}>
         <JumpSearch collapsible={folds} unfolded={searching} onUnfoldedChange={setSearching} />
       </div>
-      {/* The third column holds nothing; it is what keeps the search on the centre line. */}
-      <div aria-hidden="true" className="hidden lg:block" />
+      {/* The third column keeps the search on the centre line, whether or not it holds a button. */}
+      {asks ? (
+        <div className="flex shrink-0 justify-end">
+          <IconButton
+            icon="sparkles"
+            label="Assistant"
+            aria-haspopup="dialog"
+            onClick={assistant.openDrawer}
+          />
+        </div>
+      ) : (
+        <div aria-hidden="true" className="hidden lg:block" />
+      )}
     </header>
   );
 }

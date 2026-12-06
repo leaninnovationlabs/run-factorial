@@ -34,15 +34,15 @@ class GitLabProjector:
         self._client = client
         self._pid = quote_project(repo)
 
-    async def set_labels(self, issue_number: int, labels: Iterable[str]) -> None:
+    async def set_labels(self, key: str, labels: Iterable[str]) -> None:
         await self._client.request(
             "PUT",
-            f"/projects/{self._pid}/issues/{issue_number}",
+            f"/projects/{self._pid}/issues/{key}",
             json={"labels": ",".join(labels)},
         )
 
-    async def set_assignees(self, issue_number: int, logins: Iterable[str]) -> None:
-        usernames = [login for login in logins if login]
+    async def set_assignees(self, key: str, users: Iterable[str]) -> None:
+        usernames = [user for user in users if user]
         ids: list[int] = []
         for username in usernames:
             rows = await self._client.paginate(
@@ -62,31 +62,38 @@ class GitLabProjector:
                 ids.append(member_id)
             else:
                 raise GitLabError(
-                    f"cannot assign issue {issue_number}: {username!r} is not a project member"
+                    f"cannot assign issue {key}: {username!r} is not a project member"
                 )
         await self._client.request(
             "PUT",
-            f"/projects/{self._pid}/issues/{issue_number}",
+            f"/projects/{self._pid}/issues/{key}",
             json={"assignee_ids": ids},
         )
 
-    async def comment(self, issue_number: int, body: str) -> None:
+    async def comment(self, key: str, body: str) -> None:
         await self._client.request(
             "POST",
-            f"/projects/{self._pid}/issues/{issue_number}/notes",
+            f"/projects/{self._pid}/issues/{key}/notes",
             json={"body": body},
         )
 
-    async def close_issue(self, issue_number: int) -> None:
+    async def close(self, key: str) -> None:
         await self._client.request(
             "PUT",
-            f"/projects/{self._pid}/issues/{issue_number}",
+            f"/projects/{self._pid}/issues/{key}",
             json={"state_event": "close"},
+        )
+
+    async def comment_pr(self, number: int, body: str) -> None:
+        await self._client.request(
+            "POST",
+            f"/projects/{self._pid}/merge_requests/{number}/notes",
+            json={"body": body},
         )
 
     async def merge_pr(
         self,
-        pr_number: int,
+        number: int,
         *,
         merge_method: Literal["merge", "squash", "rebase"] = "squash",
         commit_title: str | None = None,
@@ -95,7 +102,7 @@ class GitLabProjector:
         if merge_method == "rebase":
             await self._client.request(
                 "PUT",
-                f"/projects/{self._pid}/merge_requests/{pr_number}/rebase",
+                f"/projects/{self._pid}/merge_requests/{number}/rebase",
             )
         payload: dict[str, object] = {"squash": merge_method == "squash"}
         if commit_title:
@@ -106,7 +113,7 @@ class GitLabProjector:
         try:
             result = await self._client.request(
                 "PUT",
-                f"/projects/{self._pid}/merge_requests/{pr_number}/merge",
+                f"/projects/{self._pid}/merge_requests/{number}/merge",
                 json=payload,
             )
         except GitLabError as exc:

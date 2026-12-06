@@ -195,12 +195,12 @@ async def factorial_editor_open(
     tc: ToolContext = Depends(tool_context),
 ) -> ToolResult:
     """Hand a process draft to the dashboard's process editor: the person gets a chip that opens
-    it there, to review and commit with Commit and sync. Use it for a change under agents/ or
-    skills/ or to a gate's approvers, which only a person may commit. The YAML must parse."""
+    it there, to review and commit with Commit and sync. Use it for a change to a gate's
+    approvers, which only a person may commit. The YAML must parse."""
     scope = await chat_scope(tc)
     row = await resolve_project(tc.session, tc.organization_id, project)
     # The dashboard's verdict: the person commits this draft from the editor, so the chat
-    # surface's refusals of agents/, skills/ and approvers are the reason to be here.
+    # surface's refusal of an approver change is the reason to be here.
     check = await check_config(
         tc.session,
         await forge_config_source(tc, row),

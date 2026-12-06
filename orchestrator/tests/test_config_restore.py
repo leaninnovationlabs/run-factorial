@@ -231,15 +231,3 @@ async def test_a_target_naming_a_runtime_that_no_longer_exists_refuses_before_an
     assert response.status_code == 422, response.text
     assert slug in response.json()["detail"]
     assert api.trees == []
-
-
-async def test_a_version_in_the_root_process_file_layout_cannot_be_restored(
-    async_session: AsyncSession,
-) -> None:
-    app, api, project, version_id = await restorable(
-        async_session, old={".factorial/process.yaml": lane()}, head=HEAD
-    )
-    response = await _restore(app, project, version_id)
-    assert response.status_code == 422, response.text
-    assert "layout the editor no longer writes" in response.json()["detail"]
-    assert api.trees == []

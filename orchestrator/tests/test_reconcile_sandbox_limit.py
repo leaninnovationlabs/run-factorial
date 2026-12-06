@@ -1,4 +1,4 @@
-"""The Factorial-managed key's limit: a start that would run more sandboxes than an organization or
+"""The Factorial Managed Key's limit: a start that would run more sandboxes than an organization or
 the pool may hold waits on its step, says why once, and spends nothing.
 
 Every failure here is silent. A start past the limit runs on the deployment's bill. A held start
@@ -510,6 +510,23 @@ async def test_an_own_key_runtime_is_never_counted_or_gated(
     for world in (own, on_managed, own_again):
         assert [run.status for run in await step_runs(world)] == [StepRunStatus.RUNNING]
         assert await _waits(world) == []
+
+
+async def test_a_spawn_records_whose_sandbox_key_it_ran_on(
+    maker: async_sessionmaker[AsyncSession], worlds: list[World], master_key: None
+) -> None:
+    """The weekly hours sum this column: the runtime's own row can change or go afterwards."""
+    org, _ = await _organization(maker)
+    on_managed = await _world(maker, worlds, org, _managed(pool_limit=1000))
+    own = await _world(maker, worlds, org, _managed(pool_limit=1000), own_key="e2b_own")
+    host = await _build_world(maker)
+    worlds.append(host)
+
+    for world in (on_managed, own, host):
+        await run_tick(world)
+
+    stamps = [[run.sandbox_key for run in await step_runs(w)] for w in (on_managed, own, host)]
+    assert stamps == [["managed"], ["own"], [None]]
 
 
 async def test_a_persons_retry_at_the_limit_is_refused_with_its_reason(

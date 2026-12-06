@@ -4,10 +4,11 @@ The fourth entrypoint (tech-stack decision 3): a chat turn holds a `claude` chil
 it runs apart from the API, which a stuck child must not degrade. The local image runs it as its
 own OS user, `factorial-assistant`, which cannot read `/app/.env` (design.md §7.18).
 
-It holds no master key: the API hands it each turn's credential, and its chat tools read GitHub
-on entries the API hands it too, so every stored secret is opaque to it. In the image a master
-key stops it at start (`drop_master_key`). `make dev` runs it as the developer, from the `.env`
-the API reads, so there it blanks the key for itself instead; a laptop has no OS-user boundary.
+It holds no master key and none of the deployment's GitHub App settings: the API hands it each
+turn's credential, and its chat tools read GitHub on entries the API hands it too, so every stored
+secret is opaque to it. In the image a master key or the App's private key stops it at start.
+`make dev` runs it as the developer, from the `.env` the API reads, so there it blanks them for
+itself instead; a laptop has no OS-user boundary.
 """
 
 from __future__ import annotations
@@ -33,11 +34,11 @@ from orchestrator.db.session import dispose_engine, session_scope
 from orchestrator.logs import configure_logging
 from orchestrator.mcp_server.context import McpDeps
 from orchestrator.secrets.crypto import load_keyring
-from orchestrator.settings import ENV_PREFIX, Settings, get_settings
+from orchestrator.settings import ENV_PREFIX, GitHubAppSettings, Settings, get_settings
 from runtime.assistant.adapters import create_backend
 from runtime.assistant.contract import ChatBackend
 
-__all__ = ["backend_options", "drop_master_key", "main"]
+__all__ = ["backend_options", "drop_github_app", "drop_master_key", "main"]
 
 _MASTER_KEY = f"{ENV_PREFIX}MASTER_KEY"
 
@@ -57,6 +58,24 @@ def drop_master_key() -> None:
     os.environ[_MASTER_KEY] = ""
     get_settings.cache_clear()
     load_keyring.cache_clear()
+
+
+def drop_github_app() -> None:
+    """As `drop_master_key`, for the deployment's GitHub App, whose key reaches every
+    installation."""
+    settings = get_settings()
+    if not settings.github_app.configured:
+        return
+    prefix = f"{ENV_PREFIX}GITHUB_APP__"
+    if settings.assistant.own_user:
+        sys.exit(
+            f"factorial: the assistant holds {prefix}PRIVATE_KEY, which reaches every "
+            "installation of the App; init writes it none, so remove it from "
+            "/run/factorial-assistant/.env and the assistant's environment"
+        )
+    for name in GitHubAppSettings.model_fields:
+        os.environ[f"{prefix}{name.upper()}"] = ""
+    get_settings.cache_clear()
 
 
 def backend_options(kind: str, settings: Settings) -> dict[str, object]:
@@ -104,6 +123,7 @@ async def _run(settings: Settings) -> None:
 def main() -> None:
     configure_logging("assistant")
     drop_master_key()
+    drop_github_app()
     asyncio.run(_run(get_settings()))
 
 

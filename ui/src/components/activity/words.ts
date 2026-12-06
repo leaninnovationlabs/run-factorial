@@ -1,6 +1,9 @@
 /** The words a row is written in: an event's label, the ways out and back, and the snippet a
  *  long fact is cut to. `facts.ts` decides which of them a row shows. */
 
+import { type ForgeHost, inForgeTerms } from "../../forge";
+import { plural, resetDateText } from "../../format";
+
 /** The first paragraph, capped — enough to tell two summaries apart, never enough to fill a row. */
 export function snippet(text: string, max = 120): string {
   const firstLine =
@@ -27,6 +30,7 @@ export const HUMANISED: Record<string, string> = {
   gate_merge_refused: "Merge refused",
   gate_review_ignored: "Review not counted",
   gate_pr_closed: "Pull request closed",
+  gate_merger_unknown: "Merger not reported",
   step_completed: "Step completed",
   retry_scheduled: "Retry scheduled",
   escalated: "Escalated",
@@ -73,6 +77,7 @@ export const HUMANISED: Record<string, string> = {
   preview_kept: "Preview kept running",
   preview_page_observed: "Page observed",
   run_outputs_observed: "Outputs recorded",
+  run_outputs_progress: "Outputs so far",
   step_changes_requested: "Change request sent",
   step_changes_refused: "Change request refused",
   gate_mergeability: "Pull request mergeability",
@@ -99,6 +104,7 @@ export const HUMANISED: Record<string, string> = {
   shadow_accepted: "Accepted without running",
   dry_run_write_suppressed: "Skipped (dry run)",
   webhook_received: "GitHub update",
+  gateway_called: "Agent called Factorial",
 };
 
 /** How a run's transcript says its agent's session ended (`api/activity.py`): Claude's
@@ -170,7 +176,7 @@ export const EXIT_CAUSES: Record<string, string> = {
 export const REFUSAL_REASONS: Record<string, string> = {
   issue_closed: "the issue is closed; reopen it first",
   no_retry_policy: "this step's process has no retry rule",
-  parked: "the session is paused; press Resume",
+  parked: "the session is paused; press Open session",
   stale: "the ticket escalated again after the request",
   no_default: "no default process, and the issue names none",
   unknown_process: "the issue's process label names no process this project offers",
@@ -216,7 +222,7 @@ export const RETRY_REFUSALS: Record<string, string> = {
   preconditions_unmet: "the step can't start yet",
   spawn_refused: "the runtime can't run a session now",
   spawn_failed: "the runtime failed to start the attempt; the ticket is as it was",
-  sandbox_limit: "No sandbox is free on the Factorial-managed key. Try again when one frees.",
+  sandbox_limit: "No sandbox is free on the Factorial Managed Key. Try again when one frees.",
   unavailable: "The forge couldn't be read. Try again.",
   conflict_fixed: "the pull request needs no fix now; the ticket went back to its gate",
 };
@@ -243,6 +249,7 @@ export function previewStop(reason: string): { said: string; more: string | null
 export const CONFLICT_FIX_REFUSALS: Record<string, string> = {
   mergeable: "the pull request can already merge",
   already_merged: "the pull request was already merged",
+  forced: "a person forced the gate complete, so the pull request stays unmerged",
   no_pull_request: "the gate has no open pull request",
   no_fix_step: "this lane has no step that can fix it",
   newer_attempt: "the gate had already moved on",
@@ -259,12 +266,51 @@ export function asSentence(text: string): string {
 /** Why a Resume was refused (`worker/interrupts.py::ResumeRefusal`). A refusal an exception or
  *  the runtime words is stored as that text, and an older event's reason is a sentence: both
  *  show as they are. */
-export const RESUME_REFUSALS: Record<string, string> = {
+export const NO_PLAN = "this organization has no active trial or subscription";
+
+const RESUME_REFUSALS: Record<string, string> = {
   not_parked: "the run it named is no longer the paused one",
   no_session: "this run never started a session, so there is none to continue",
   no_attachments: "this runtime can't pass on the images in the comments",
   no_agent_source: "this agent's settings couldn't be loaded",
+  no_plan: NO_PLAN,
 };
+
+/** Why work on the Factorial Managed Key waits or is refused (decision 105). */
+export function creditWords(details: Record<string, unknown>): string {
+  const reset = resetDateText(details.resets_at);
+  if (!reset) return "the Factorial Managed Key is not available on this deployment";
+  const limit = typeof details.limit === "number" ? `$${details.limit.toFixed(2)} ` : "";
+  return `this organization used its ${limit}model credit for the month; work starts again on ${reset}`;
+}
+
+const KEY_NOT_AVAILABLE = "the Factorial Managed Key is not available to this organization";
+
+/** "this organization used its 20 hours", or without the figure where the event has none. */
+function usedHours(limit: unknown, what: string): string {
+  return `this organization used its ${typeof limit === "number" ? plural(limit, "hour") + what : "compute time"} for the week`;
+}
+
+/** Why a start waits for hours (`sandbox_limit_waiting`, scope `compute`). */
+export function computeWait(details: Record<string, unknown>): string {
+  const reset = resetDateText(details.resets_at);
+  const used = usedHours(details.limit, "");
+  return reset ? `${used}; work starts again on ${reset}` : used;
+}
+
+/** Why a Retry, a Resume or a session view was refused for hours. A Retry names the limit, the
+ *  others do not; without a reset no week brings the key back. */
+export function computeRefused(details: Record<string, unknown>): string {
+  const reset = resetDateText(details.resets_at);
+  if (!reset) return KEY_NOT_AVAILABLE;
+  return `${usedHours(details.limit, " of compute time")}; try again after ${reset}`;
+}
+
+/** A refused Resume's reason in words. */
+export function resumeRefused(reason: string, details: Record<string, unknown>): string {
+  if (reason === "no_credit") return creditWords(details);
+  return reason === "no_hours" ? computeRefused(details) : (RESUME_REFUSALS[reason] ?? reason);
+}
 
 /** Why an open session closed or was refused (`worker/inspect.py::ViewClosed`). */
 const VIEW_CLOSED: Record<string, string> = {
@@ -278,6 +324,7 @@ const VIEW_CLOSED: Record<string, string> = {
   no_credential: "no model credential is stored for this run's runtime; store one on its page",
   unsupported: "this run's runtime can't open a session",
   no_session: "this run never started, so there is no session to open",
+  no_plan: NO_PLAN,
   unreachable: "the sandbox couldn't be reached",
   gone: "this run's files were cleaned up",
   closed: "someone closed it",
@@ -302,6 +349,7 @@ function span(seconds: unknown): string | null {
 export function viewClosed(reason: string, details: Record<string, unknown> = {}): string {
   const by = typeof details.closed_by === "string" ? details.closed_by : null;
   if (reason === "closed" && by) return `${by} closed it`;
+  if (reason === "no_hours") return computeRefused(details);
   const limit = span(details.limit_seconds);
   if (reason === "limit" && limit) return `it reached its time limit of ${limit}`;
   const idle = span(details.after_seconds);
@@ -320,18 +368,21 @@ export function changesRefused(
   reason: string,
   gate?: string | null,
   reviewed?: string | null,
+  forge?: ForgeHost,
 ): string {
   switch (reason) {
     case "no_pull_request":
-      return "no pull request was found for this review";
+      return inForgeTerms("no pull request was found for this review", forge);
     case "already_merged":
-      return "the pull request is already merged";
+      return inForgeTerms("the pull request is already merged", forge);
     case "not_sent_back":
       return `${gate ?? "this review"} can't send work back to ${reviewed ?? "that step"}`;
     case "newer_attempt":
       return `a newer attempt of ${reviewed ?? "this step"} exists; review that one instead`;
     case "redone":
       return "the step was redone";
+    case "forced":
+      return "a person forced the gate complete";
     default:
       return reason;
   }

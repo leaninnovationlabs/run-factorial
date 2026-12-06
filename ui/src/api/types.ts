@@ -45,9 +45,21 @@ export interface Organization {
   updated_at: string;
   /** The reader's role in it; null for the operator's token, and while multi-org is off. */
   role: string | null;
-  /** Runs it may have active at one time on the Factorial-managed key: null when the deployment
+  /** Runs it may have active at one time on the Factorial Managed Key: null when the deployment
    *  provides none, 0 when the key is not available to this organization. */
   managed_sandbox_limit: number | null;
+  /** Hours a week on that key: null when the deployment sets no limit. Optional, with
+   *  `free_compute`: a page loaded mid-deploy can be newer than the API that answers it. */
+  managed_weekly_hours?: number | null;
+  /** Whether it gets the deployment's weekly hours: the first organization an account creates. */
+  free_compute?: boolean;
+  /** With billing on, what lets its work start; null or absent while billing is off, as are
+   *  the two dates. */
+  billing_access?: "trial" | "paid" | "none" | null;
+  trial_ends_at?: string | null;
+  paid_until?: string | null;
+  billing_customer?: boolean | null;
+  trial_days?: number | null;
 }
 
 /** One organization with what the reader may do in it (`GET /api/orgs/{org}`): the dashboard
@@ -119,10 +131,18 @@ export interface ForgeDisplay {
   name: string;
   origin: string;
   pull_noun: string;
-  issue_path: string;
   pull_path: string;
   tree_path: string;
   commit_path: string;
+}
+
+/** Where a project's tickets live: `ticket_url` holds `{key}`. Null on a route that does not fill it. */
+export interface TrackerDisplay {
+  kind: string;
+  name: string;
+  ticket_noun: string;
+  ticket_url: string;
+  new_ticket_url: string | null;
 }
 
 export interface Project {
@@ -134,21 +154,42 @@ export interface Project {
   active: boolean;
   created_at: string;
   forge?: ForgeDisplay | null;
+  tracker?: TrackerDisplay | null;
 }
 
-/** The runtime a project's latest process version names. `name` is null when no Runtime row
- *  carries the slug any more: the list still shows what the process says, unlinked. */
-export interface ProjectRuntimeRef {
-  slug: string;
-  name: string | null;
+/** `PATCH /api/projects/{id}`. */
+export interface ProjectPatched extends Project {
+  /** The GitLab secrets removed because the save named another server. */
+  removed_secrets?: string[];
 }
 
-/** `GET /api/orgs/{org}/projects`: a project plus its bound runtime, the one column the list draws that
- *  the detail read does not carry. */
+/** `GET /api/orgs/{org}/projects`: a project and where its tickets come from. */
 export interface ProjectListItem extends Project {
-  runtime: ProjectRuntimeRef | null;
   /** Absent on a payload from before the list carried it; that reads as GitHub. */
   ticket_source?: TicketSource | null;
+}
+
+/** One project's sums over its whole life, counted as its dashboard counts them under
+ *  `span=all` (`api.schemas.ProjectUsageOut`). */
+export interface ProjectUsage {
+  project_id: number;
+  /** Distinct tickets done. */
+  done: number;
+  /** Done tickets a week since the first admission; null under a day and before any ticket. */
+  velocity_per_week: number | null;
+  /** The last eight UTC weeks, oldest first; the last is the current week, not over yet. */
+  done_by_week: { week_start: string; done: number }[];
+  /** Serialized as a string: `Decimal` over JSON, so it keeps its exact scale. */
+  cost_usd: string;
+  cost_estimated: boolean;
+  /** When a run last started or ended; null before the first. */
+  last_run_at: string | null;
+}
+
+/** `GET /api/orgs/{org}/projects/usage`: the Projects page's sums, as of one clock read. */
+export interface ProjectsUsage {
+  as_of: string;
+  projects: ProjectUsage[];
 }
 
 export interface TicketSource {
@@ -334,6 +375,20 @@ export interface ProjectDetail extends Project {
    *  never read for it, so the section labels the row instead of asking for a value. */
   runtime_provided_secrets: RuntimeProvidedSecret[];
   secret_deliveries: SecretDelivery[];
+  /** The hosts every sandbox run of this deployment may reach. No project can remove one. */
+  allowed_egress: string[];
+  /** What a new project's egress list starts with; an operator may remove any of them. */
+  default_egress: string[];
+  /** Each known host's label, by host (the deployment's `egress_host` table). */
+  egress_purposes: Record<string, string>;
+  /** The project's own note on a host it lists, by host: display text, shown over the purpose. */
+  egress_notes: Record<string, string>;
+  /** The Add menu's entries: hosts added together, in the table's order. */
+  egress_menu: { label: string; hosts: string[] }[];
+  /** The forge, model API, permitted MCP and gateway hosts this project's sandbox runs reach
+   *  beyond its egress list; `when_used` marks one reached only when an agent uses it. Empty
+   *  when no lane runs in a sandbox. */
+  always_egress: { host: string; purpose: string; when_used: boolean }[];
   /** Empty means the project can be activated. The server computes this the same way it
    *  enforces it, so the Activate button and the API can never disagree. */
   blockers: string[];
@@ -439,6 +494,11 @@ export interface DraftProblem {
   path: string | null;
   message: string;
   hint: string | null;
+  /** The path into the file the problem names, and its lines there (1-based, inclusive), when
+   *  the server found them. */
+  where?: string | null;
+  line?: number | null;
+  end_line?: number | null;
 }
 
 /** A commit's own checks on a draft, as a verdict (`api.schemas.DraftCheckOut`). */
@@ -475,31 +535,10 @@ export interface ConfigCommitResult {
   sync_error: string | null;
 }
 
-/** The branch `POST /config-branch` seeded: a copy of the default branch's config folder, or
- *  only a README for an operator starting from a template. */
+/** The branch `POST /config-branch` seeded, empty but for a README. */
 export interface ConfigBranchResult {
   branch: string;
   sha: string;
-}
-
-export type SeedSource = "default_branch" | "empty";
-
-/** One lane of a config the gallery previews, in a version snapshot's shape. */
-export interface LanePreview {
-  key: string;
-  content: Record<string, unknown>;
-  agents: AgentDetail[];
-}
-
-/** What a seed from the default branch would copy (`GET /default-branch-config`). */
-export interface DefaultBranchConfig {
-  branch: string;
-  sha: string;
-  config_dir: string;
-  /** Empty when `error` is set. */
-  lanes: LanePreview[];
-  /** Why the folder does not parse. Copying is still allowed; the editor fixes it. */
-  error: string | null;
 }
 
 export type ReadinessKey =
@@ -509,6 +548,9 @@ export type ReadinessKey =
   | "config_branch"
   | "config_branch_rules"
   | "ticket_source"
+  | "tracker"
+  | "tracker_webhook"
+  | "tracker_users"
   | "process_config"
   | "secrets"
   | "labels"
@@ -517,10 +559,13 @@ export type ReadinessKey =
   | "gate_approvers"
   | "runtime";
 
+/** A project's own App, its own token, or the deployment's App (`factorial`). */
+export type GitHubMode = "app" | "token" | "factorial";
+
 /** A project's GitHub credentials as the API reads them back: whether each secret is stored, never
  *  its value. `mode` is null before one is chosen. */
 export interface GitHubConnection {
-  mode: "app" | "token" | null;
+  mode: GitHubMode | null;
   app_id: string;
   bot_login: string;
   installations: Record<string, number>;
@@ -529,16 +574,62 @@ export interface GitHubConnection {
   token_set: boolean;
   /** Where GitHub is told to deliver this project's webhooks; empty before a mode is chosen. */
   webhook_url: string;
+  /** A GitHub Enterprise Server origin; empty is github.com. */
+  base_url?: string;
+  ca_bundle_set?: boolean;
+}
+
+/** One scope a project's GitHub App or token must grant, from the profile every mint requests. */
+export interface GitHubPermission {
+  scope: string;
+  access: string;
 }
 
 /** A blank secret keeps the stored one, so a field the operator did not type is left out. */
 export interface GitHubConnectionIn {
-  mode: "app" | "token";
+  mode: GitHubMode;
   app_id?: string;
   private_key?: string;
   webhook_secret?: string;
   token?: string;
   bot_login?: string;
+  /** Empty restores github.com; left out keeps the stored one. */
+  base_url?: string;
+  /** PEM; empty clears it, left out keeps the stored one. */
+  ca_bundle?: string;
+  /** `factorial` only: the repositories the person chose, each on their own GitHub sign-in's
+   *  list. Issues come from `repository` when the second is null. */
+  repository?: string;
+  intake_repository?: string | null;
+}
+
+/** The deployment's GitHub App, and what the reader's own sign-in to it proved. */
+export interface GitHubApp {
+  available: boolean;
+  slug: string;
+  /** Null without a current sign-in. */
+  login: string | null;
+  repositories: { id: number; full_name: string }[];
+  /** GitHub listed more than was read. */
+  truncated: boolean;
+  expires_at: string | null;
+}
+
+/** A credential to list repositories with: typed beside its host, or a project's stored one, with
+ *  `project_id` and nothing else. */
+export interface RepositorySearchIn {
+  kind: "app" | "token" | "gitlab";
+  project_id?: number;
+  base_url?: string;
+  ca_bundle?: string;
+  app_id?: string;
+  private_key?: string;
+  token?: string;
+}
+
+export interface RepositorySearch {
+  repositories: { full_name: string; private: boolean; default_branch: string | null }[];
+  truncated: boolean;
 }
 
 /** One configuration requirement's verdict.
@@ -553,6 +644,10 @@ export interface ReadinessItem {
   process: string | null;
   /** The slug that process names. Only `runtime` rows set one. */
   runtime_slug: string | null;
+  /** The slug again, set only when no runtime has it: the row offers a switch. */
+  missing_runtime?: string | null;
+  /** The logins with no tracker user. Only a `tracker_users` row that warns sets them. */
+  missing_logins?: string[] | null;
   state: "ok" | "blocked" | "warn" | "unknown";
   summary: string;
   detail: string | null;
@@ -561,8 +656,9 @@ export interface ReadinessItem {
   /** A GitHub settings page, when the fix lives there rather than in a command. Only
    *  `app_access` sets one — and only an account owner can open it. */
   link: string | null;
-  /** The rules this row is the verdict of, one by one. Only the two branch rows carry any, and
-   *  only once their read succeeded; the rows the pages make up themselves leave it out. */
+  /** The rules this row is the verdict of, one by one. The two branch rows carry them once their
+   *  read succeeded, and `app_access` one per repository when the project reads two; the rows
+   *  the pages make up themselves leave it out. */
   checks?: ReadinessCheck[];
 }
 
@@ -603,6 +699,10 @@ export interface TicketListItem {
    *  processes per project, a step name no longer says which process it belongs to. */
   process_key: string;
   attempts: number;
+  /** Attempt at the step it is on now, counted from the ticket's last restart, or null before
+   *  its first run there. Over 1 means Retrying. See `OverviewTicket.attempt`: the same figure,
+   *  so a lane filter here files a ticket where the board does. Optional: an older API omits it. */
+  attempt?: number | null;
   /** The same three figures `StepRun` carries per attempt, summed over the ticket's. Zero rather
    *  than null for a ticket that has not run — see `ProjectSpend`. */
   input_tokens: number;
@@ -789,7 +889,7 @@ export interface TicketDetail {
   /** The current step's preconditions from the pinned config, in words, with the ticket's own
    *  values filled in; empty when the step has none. Optional only for an API older than it. */
   waiting_on?: string[];
-  /** Set while the ticket's start waits on the Factorial-managed key's limit; null otherwise. */
+  /** Set while the ticket's start waits on the Factorial Managed Key's limit; null otherwise. */
   sandbox_wait?: SandboxWait | null;
   step_runs: StepRun[];
 }
@@ -886,7 +986,8 @@ export interface TicketProcess {
 export interface TicketIssue {
   ticket_id: number;
   repo: string;
-  number: number;
+  /** The ticket's key as its tracker writes it. */
+  key: string;
   title: string;
   /** The body verbatim, markdown and all. Empty string for an issue with no description. */
   body: string;
@@ -1283,15 +1384,20 @@ export interface OverviewProject {
  * One ticket as the factory board draws it (`GET /api/orgs/{org}/overview`).
  */
 /** Why a ticket waits for a sandbox now (`events.sandbox_waits`). A `limit` of 0 means the
- *  Factorial-managed key is not available to the organization; scope `pool` means every managed
- *  sandbox the deployment allows is in use. */
+ *  Factorial Managed Key is not available to the organization; scope `pool` means every managed
+ *  sandbox the deployment allows is in use; scope `compute`, that the organization used its
+ *  hours for the week; scope `billing`, that it has no active trial or subscription. */
 export interface SandboxWait {
-  scope: "organization" | "pool";
+  scope: "billing" | "organization" | "pool" | "compute" | "credit";
+  /** Runs, hours for `compute`, or dollars for `credit`. */
   limit: number;
   running: number;
   /** The waiting runtime's slug, and its id while it exists. */
   runtime: string;
   runtime_id: number | null;
+  /** When the week's hours or the month's credit come back; `compute` and `credit` only.
+   *  Optional: an older API omits it. */
+  resets_at?: string | null;
 }
 
 export interface OverviewTicket {
@@ -1372,8 +1478,8 @@ export interface Runtime {
   metadata: Record<string, string>;
   credential_names: string[];
   credentials: RuntimeCredential[];
-  /** Projects whose latest process version names this slug — the same rule the projects
-   *  list's Runtime column and `GET /api/runtimes/{id}/projects` read. */
+  /** Projects whose latest process version names this slug — the same rule
+   *  `GET /api/runtimes/{id}/projects` reads. */
   connected_projects: number;
   /** The newest run on this runtime that failed or idled on a refused credential. */
   last_auth_failure: AuthFailure | null;
@@ -1469,6 +1575,8 @@ export interface RuntimeOptions {
   /** The `<type>@e2b` offers the Factorial-managed sandbox key covers; empty when the deployment
    *  provides none. */
   managed_sandbox: string[];
+  /** Whether a claude_api runtime may use the Factorial Claude key. */
+  managed_model?: boolean;
 }
 
 /** A present `details` or `metadata` replaces the whole map. */
@@ -1512,9 +1620,16 @@ export interface ListChange {
   remove?: string[];
 }
 
+/** Notes to set by host (an empty note deletes one), and hosts whose note to delete. */
+export interface NotesChange {
+  set?: Record<string, string>;
+  remove?: string[];
+}
+
 export interface PermitsChange {
   runtime_allowlist?: ListChange;
   egress_allowlist?: ListChange;
+  egress_notes?: NotesChange;
 }
 
 export interface ProjectPatch {
@@ -1525,9 +1640,80 @@ export interface ProjectPatch {
 }
 
 export interface TicketSourceIn {
-  kind?: "github" | "gitlab";
+  /** Any installed tracker's kind (`GET /api/trackers`); `github` when absent. */
+  kind?: string;
   external_ref: string;
   webhook_secret_ref?: string | null;
+}
+
+/** One input of a tracker's connection form, as the tracker states it. */
+export interface SettingFieldOut {
+  name: string;
+  label: string;
+  kind: "url" | "text" | "email" | "choice" | "pem";
+  required: boolean;
+  help: string;
+  choices: string[];
+  default: string | null;
+}
+
+/** An installed tracker, as the ticket-source form draws it (`GET /api/trackers`). */
+export interface TrackerOut {
+  kind: string;
+  name: string;
+  code_host: boolean;
+  ref_label: string;
+  ref_example: string;
+  /** The secrets its connection stores, each by name. */
+  credentials: string[];
+  settings_key: string | null;
+  fields: SettingFieldOut[];
+  webhook: boolean;
+  /** Which of `credentials` signs its webhook deliveries; null without a webhook. */
+  webhook_credential: string | null;
+  /** How many assignees one ticket holds; null for no limit. */
+  max_assignees: number | null;
+  labels_defined_on_use: boolean;
+}
+
+/** Which of a tracker's credentials are stored, never a value; its non-secret settings; and the
+ *  URL its webhook is registered at, empty when it has none or the deployment has no address. */
+export interface TrackerConnectionOut {
+  kind: string;
+  stored: Record<string, boolean>;
+  settings: Record<string, unknown>;
+  webhook_url: string;
+}
+
+/** `PUT /api/projects/{id}/tracker-connection`: every credential at once, and the settings;
+ *  `settings` absent keeps the stored ones. */
+export interface TrackerConnectionIn {
+  values: Record<string, string>;
+  settings?: Record<string, unknown> | null;
+}
+
+/** A code-host login, its user on the tracker, and the tracker's name for that user (null when
+ *  the tracker does not know the id or did not answer). */
+export interface TrackerUserOut {
+  login: string;
+  user: string;
+  name: string | null;
+}
+
+export interface TrackerUsersOut {
+  entries: TrackerUserOut[];
+}
+
+/** Someone the tracker can assign, as a search finds them. */
+export interface TrackerPersonOut {
+  id: string;
+  name: string;
+}
+
+/** `PATCH /api/projects/{id}/tracker-users`, applied to the map as it stands. */
+export interface TrackerUsersChange {
+  set?: Record<string, string>;
+  remove?: string[];
 }
 
 export interface ToolCall {
@@ -1614,6 +1800,8 @@ export interface RunPreview {
   status: PreviewStatus;
   /** Why it failed or stopped. It may quote the sandbox's output: show it as text. */
   reason: string | null;
+  /** Set when the organization's hours or plan refused the start. Optional: an older API omits it. */
+  code?: "no_hours" | "no_plan" | null;
   /** The run's own sandbox serves this step's preview (`preview.services`). */
   served_by_runtime: boolean;
   startable: boolean;
@@ -1641,7 +1829,7 @@ export interface ChangeRequestResult extends RequestResult {
 }
 
 /** `POST /step-runs/{id}/conflict-fix`: `outcome` and `reason` as for a change request, with the
- *  reasons `no_fix_step`, `no_pull_request`, `already_merged`, `mergeable`, `newer_attempt` and
+ *  reasons `no_fix_step`, `no_pull_request`, `already_merged`, `forced`, `mergeable`, `newer_attempt` and
  *  `unsafe_branch`. */
 export type ConflictFixResult = ChangeRequestResult;
 
@@ -1696,13 +1884,27 @@ export interface LintWarning {
   code: string;
   loc: string;
   msg: string;
+  /** The lines `loc` names in the text that was checked (1-based, inclusive), when found. */
+  line?: number | null;
+  end_line?: number | null;
+}
+
+/** One of the parser's problems, with the lines it is about (`api.schemas.ConfigIssueOut`). */
+export interface ConfigIssue {
+  message: string;
+  /** The path into the YAML it names, for a problem with no line. */
+  where: string | null;
+  line: number | null;
+  end_line: number | null;
 }
 
 /** Verdict from the validate-only endpoint: errors are the parser's (unusable), warnings the
- *  lint layer's (parses green, would misbehave). */
+ *  lint layer's (parses green, would misbehave). `issues` is `errors` split into its problems,
+ *  each with its lines; a server older than this client sends none. */
 export interface ProcessValidateResult {
   valid: boolean;
   errors: string[];
+  issues?: ConfigIssue[];
   warnings: LintWarning[];
   /** The server's parsed read of the text, when valid — what previews draw from. */
   content?: Record<string, unknown> | null;
@@ -1754,6 +1956,9 @@ export interface ConfigFiles {
 export interface ConfigFileContent {
   path: string;
   content: string;
+  /** Set only for a read at the `factorial` head: that head, and the file's blob there. */
+  head_sha?: string | null;
+  blob_sha?: string | null;
 }
 
 /** `GET /process-versions/{id}/agents`: one agent a version's process names, read at its pinned
@@ -1765,8 +1970,8 @@ export interface AgentDetail {
   max_turns: number | null;
   skills_local: string[];
   skills_shared: string[];
-  mcp_local: string[];
-  mcp_shared: string[];
+  /** Server names from `.mcp.json`. */
+  mcp: string[];
   secrets: string[];
   /** Null when the manifest asks for nothing, which means the default profile — not no access. */
   permissions: Record<string, string> | null;
@@ -2032,10 +2237,34 @@ export interface ProposalPayload {
   result: Record<string, unknown> | null;
 }
 
-/** What Approve and Decline answer (`mcp_server/chat/twins.py::ProposalOut`). */
+/** One argument of a pending proposal its owner may rewrite (`mcp_server/chat/edits.py`). A
+ *  `code` field holds the file at `path`. */
+export interface EditableField {
+  key: string;
+  label: string;
+  kind: "line" | "text" | "code";
+  value: string | null;
+  path: string | null;
+  nullable: boolean;
+  max_length: number | null;
+}
+
+export interface EditableProposal {
+  proposal_id: number;
+  tool: string;
+  fields: EditableField[];
+}
+
+/** What Approve, Decline and an edit answer (`mcp_server/chat/twins.py::ProposalOut`). */
 export interface ProposalDecision {
   proposal_id: number;
   status: ProposalStatus;
   card_item_id: number;
   result: Record<string, unknown> | null;
+}
+
+/** `GET /api/orgs/{org}/runtimes/managed`. */
+export interface ManagedRuntimeState {
+  offered: boolean;
+  present: boolean;
 }

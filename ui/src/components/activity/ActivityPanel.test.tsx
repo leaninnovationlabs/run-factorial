@@ -17,7 +17,7 @@ import { api } from "../../api/client";
 import type { StepRun, TimelineEntry } from "../../api/types";
 import { run as fixtureRun } from "../../pages/TicketPage.fixture";
 import { ROLE_BOLD, ROLE_SUBTLE, ROLE_TEXT } from "../../status";
-import { byText, click, mount, pointerDown } from "../../testDom";
+import { byText, click, GITHUB_FORGE, mount, pointerDown } from "../../testDom";
 import { ActivityPanel, type Waiting } from "./ActivityPanel";
 import {
   type ActivityOrder,
@@ -55,6 +55,7 @@ function panel(
 ) {
   return (
     <ActivityPanel
+      forge={GITHUB_FORGE}
       retry={retry}
       segments={segmentsFrom(entries, runs)}
       order="oldest"
@@ -207,6 +208,7 @@ describe("ActivityPanel, Focused", () => {
   const shown = (focused: boolean) =>
     renderToString(
       <ActivityPanel
+        forge={GITHUB_FORGE}
         segments={segmentsFrom(LOG, RUNS)}
         order="oldest"
         repo={REPO}
@@ -281,6 +283,7 @@ describe("ActivityPanel while an agent works", () => {
     const logged = segmentsFrom(log, RUNS);
     return renderToString(
       <ActivityPanel
+        forge={GITHUB_FORGE}
         segments={order === "oldest" ? logged : sortSegments(logged, order)}
         order={order}
         repo={REPO}
@@ -717,6 +720,7 @@ describe("the latest event", () => {
     vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(900);
     const at = (toLatest: number | null, order: ActivityOrder = "oldest") => (
       <ActivityPanel
+        forge={GITHUB_FORGE}
         segments={segmentsFrom(
           [ev(1, "step_started", { step: "build", attempt: 1, kind: "agent" })],
           [run("build", 1, "succeeded", "agent")],

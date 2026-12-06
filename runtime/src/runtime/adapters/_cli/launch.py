@@ -7,6 +7,7 @@ and the session conf keeps the dead pane, so its exit status can be read.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -26,6 +27,7 @@ __all__ = [
     "VIEW_ENV_FILE",
     "launch_argv",
     "launch_prefix",
+    "on_path",
     "render_env_file",
     "write_env_file",
     "write_launch_files",
@@ -135,6 +137,14 @@ def write_launch_files(root: Path, scripts: Mapping[str, str] | None = None) -> 
     for name, text in {LAUNCH_FILE: LAUNCH_SH, **(scripts or {})}.items():
         write_new(folder / name, text.encode(), 0o700)
     return folder
+
+
+def on_path(env: Mapping[str, str], folder: Path) -> dict[str, str]:
+    """`env` with `folder` first on its PATH and nowhere else on it."""
+    first = str(folder)
+    path = env.get("PATH", "")
+    rest = [entry for entry in path.split(os.pathsep) if entry != first] if path else []
+    return {**env, "PATH": os.pathsep.join([first, *rest])}
 
 
 def launch_argv(root: Path, env_file: Path, argv: Sequence[str]) -> list[str]:

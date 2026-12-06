@@ -52,7 +52,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class IssueState:
-    number: int
+    key: str
     title: str
     body: str
     state: str  # "open" | "closed"
@@ -206,6 +206,8 @@ class StateSource(Protocol):
     async def pr_review_verdict(self, number: int) -> ReviewVerdict: ...
     #: whether one PR merges into its target as it stands — lazy and keyed, one forge GET.
     async def pr_mergeability(self, number: int) -> Mergeability: ...
+    #: the login that merged one PR, or None when unmerged or the forge does not say — one GET.
+    async def pr_merged_by(self, number: int) -> str | None: ...
     #: Whether a review approves the head it was given on (GitHub) or the merge request as a
     #: whole (GitLab, whose approvals the push does not retire by itself).
     @property
@@ -314,6 +316,7 @@ class SnapshotState:
     review_verdicts_by_number: Mapping[int, ReviewVerdict] = field(default_factory=dict)
     permissions_by_login: Mapping[str, RepoPermission] = field(default_factory=dict)
     mergeability_by_number: Mapping[int, Mergeability] = field(default_factory=dict)
+    merged_by_number: Mapping[int, str] = field(default_factory=dict)
     approvals_bound_to_head: bool = True
 
     async def issue(self) -> IssueState:
@@ -350,6 +353,9 @@ class SnapshotState:
 
     async def pr_mergeability(self, number: int) -> Mergeability:
         return self.mergeability_by_number.get(number, Mergeability.CLEAN)
+
+    async def pr_merged_by(self, number: int) -> str | None:
+        return self.merged_by_number.get(number)
 
     async def repo_permission(self, login: str) -> RepoPermission:
         folded = login.casefold()
@@ -417,6 +423,9 @@ class SeededIssue:
 
     async def pr_mergeability(self, number: int) -> Mergeability:
         return await self.inner.pr_mergeability(number)
+
+    async def pr_merged_by(self, number: int) -> str | None:
+        return await self.inner.pr_merged_by(number)
 
     @property
     def approvals_bound_to_head(self) -> bool:

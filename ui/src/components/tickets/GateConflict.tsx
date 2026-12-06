@@ -2,6 +2,7 @@ import { useState } from "react";
 import { newIdempotencyKey } from "../../api/idempotency";
 import { useRequestConflictFix } from "../../api/queries";
 import type { StepRun } from "../../api/types";
+import { type ForgeHost, inForgeTerms, pullName } from "../../forge";
 import { CONFLICT_FIX_REFUSALS } from "../activity/words";
 import { Button, ErrorMessage, Lozenge } from "../ui";
 
@@ -10,15 +11,23 @@ import { Button, ErrorMessage, Lozenge } from "../ui";
  * an agent to fix it. The key is made once and kept through a failed send, so a retried press is
  * the same request to the API; an answer, even a refusal, gets the next press a new key.
  */
-export function GateConflict({ ticketId, run }: { ticketId: number; run: StepRun }) {
+export function GateConflict({
+  ticketId,
+  run,
+  forge,
+}: {
+  ticketId: number;
+  run: StepRun;
+  forge: ForgeHost;
+}) {
   const [key, setKey] = useState(newIdempotencyKey);
   const [refusal, setRefusal] = useState<string | null>(null);
   const request = useRequestConflictFix(ticketId, (result) => {
     setKey(newIdempotencyKey());
     if (result.outcome === "refused" && result.reason) {
-      setRefusal(
-        `Conflict fix not started: ${CONFLICT_FIX_REFUSALS[result.reason] ?? result.reason}.`,
-      );
+      const known = CONFLICT_FIX_REFUSALS[result.reason];
+      const why = known === undefined ? result.reason : inForgeTerms(known, forge);
+      setRefusal(`Conflict fix not started: ${why}.`);
     }
   });
   if (run.status !== "waiting" || run.mergeability === null) return null;
@@ -45,14 +54,14 @@ export function GateConflict({ ticketId, run }: { ticketId: number; run: StepRun
             </Button>
             {waiting && (
               <span role="status" className="text-body-sm text-subtle">
-                Waiting for the next check of the pull request.
+                Waiting for the next check of the {pullName(forge)}.
               </span>
             )}
           </>
         ) : (
           <span className="text-body-sm text-subtle">
-            This lane has no step that can fix it. Merge the target branch into the pull request by
-            hand.
+            This lane has no step that can fix it. Merge the target branch into the{" "}
+            {pullName(forge)} by hand.
           </span>
         )}
       </div>

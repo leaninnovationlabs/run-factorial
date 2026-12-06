@@ -11,10 +11,10 @@ from typing import Final
 
 from runtime.adapters._cli.environment import (
     attachment_lines,
-    config_lines,
     files_lines,
     refuse_model_alias,
     refuse_unverifiable_expectations,
+    workspace_lines,
 )
 from runtime.adapters.codex_cli.cli import (
     CONFIG_APPROVAL_POLICY,
@@ -206,17 +206,7 @@ def build_prompt(spec: RunSpec, attachment_paths: Mapping[str, str] | None = Non
     verify must reach the agent as text. Nothing about labels, promotion or merging appears here
     — that is the orchestrator's.
     """
-    sections = [
-        "# Workspace",
-        f"- repo: {spec.workspace.repo}",
-        f"- base branch: {spec.workspace.base}",
-        f"- branch to push: {spec.workspace.branch}",
-        *config_lines(spec.workspace),
-        "",
-        "`{slug}` in the branch name is yours to choose; keep the rest exactly as written. You "
-        "are in a checkout of the repo at the base branch. Push the branch and open the PR "
-        "yourself (`gh` is authenticated).",
-    ]
+    sections = workspace_lines(spec.workspace)
     sections += files_lines(spec)
     if spec.prompts.instructions.strip():
         sections += ["", "# Instructions", spec.prompts.instructions.strip()]

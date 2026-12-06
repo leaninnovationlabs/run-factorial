@@ -45,7 +45,7 @@ dashboard (see [What guards the branch](https://www.runfactorial.com/docs/connec
     process-standard.yaml
     process-hotfix.yaml
   agents/<name>/agent.yaml
-  mcp/<name>.yaml
+  .mcp.json
 ```
 
 **The stem minus its `process-` prefix IS the process name**, and must equal the file's own
@@ -62,12 +62,9 @@ A project may have as many lanes as it likes. Each carries its own history of co
 sync writes every lane at the same commit. So `(project, process, commit)` identifies a
 snapshot, and a snapshot is addressed by its row ID wherever the API needs one value.
 
-**The legacy layout still works.** A repo keeping one process at `.factorial/process.yaml` is read
-forever, under whatever `name:` it carries. The slug rule above binds new files only.
-What a repo may NOT have is both: a repo carrying the root file *and* a `processes/` folder is
-refused at sync, naming the file to delete. The config editor and the process builder's commit write only
-`processes/`, so they refuse **any** edit to a repo still on the root file, and tell you the one
-`git mv` that fixes it.
+**Only `processes/` is read.** A sync reads `.factorial/processes/` on the `factorial` branch and
+nothing else: a root `.factorial/process.yaml` or an `.adlc/` folder is not read. A pinned
+snapshot from either layout still runs, because it is stored, not read from the repo again.
 
 ---
 
@@ -125,9 +122,10 @@ terminal:                     # the virtual step a ticket ends on
   step: done
 ```
 
-Five more are optional:
+Six more are optional:
 
 - `description`: free text.
+- `vars`: strings that the parser puts in place of `{name}` everywhere (see below).
 - `roles`: named lists referenced by `assign` and `approvers`.
 - `defaults`: timeout, retry and escalation for every agent step.
 - `policy`: what this process expects of the repository (see below).
@@ -135,7 +133,7 @@ Five more are optional:
 
 **Unknown keys are fatal, everywhere.** Every model sets `extra="forbid"`, because a typo in a file that governs a ticket for its whole life must fail loudly at admission rather than silently do nothing. `on_success` where you meant `onSuccess` is a parse error, not a default.
 
-**Keys are camelCase in this file.** `ticketLabel`, `maxAttempts`, `onSuccess`, `onFailure`, `onApprove`, `onReject`, `rerunStep`, `closeTicket`, `specVersion`. `agent.yaml` and `mcp/*.yaml` are snake_case, on purpose (a different base class). `specVersion` is the one key spelled the same way in all three.
+**Keys are camelCase in this file.** `ticketLabel`, `maxAttempts`, `onSuccess`, `onFailure`, `onApprove`, `onReject`, `rerunStep`, `closeTicket`, `specVersion`. `agent.yaml` is snake_case, on purpose (a different base class), and `.mcp.json` uses the keys other MCP clients use. `specVersion` is the one key spelled the same way in `agent.yaml` and the process files.
 
 ---
 
@@ -152,7 +150,7 @@ entry:
 
 `when` is evaluated against each open issue that selected THIS process (see above). An issue that satisfies it is admitted, pins this process's current snapshot, and starts at `entry.step`.
 
-Only three template values exist at admission (`{ticket}`, `{repo}` and `{ticket_owner}`), because no ticket row exists yet. `{ticket_owner}` is read off the issue's first assignee here and then recorded, which is what makes it stable for the rest of the ticket's life. There is no `{slug}` and no `{pr_url}` at admission, so do not write one into `entry.when`.
+Only three template values exist at admission (`{ticket}`, `{repo}` and `{ticket_owner}`), because no ticket row exists yet. `{ticket_owner}` is read off the issue's first assignee here and then recorded, which is what makes it stable for the rest of the ticket's life. On a tracker that is not the code host, that assignee is a tracker user, and `{ticket_owner}` is the code-host login the project's `tracker_users` setting maps to it. It is empty when no login maps to it. There is no `{slug}` and no `{pr_url}` at admission, so do not write one into `entry.when`.
 
 `entry.step` must name a step in `steps[]`. Admission is idempotent: a finished ticket is never re-admitted.
 
@@ -208,7 +206,7 @@ Waits for a person to approve or reject a PR. All controls live under `gate:`.
   description: Reviewer approves the spec pull request
   next: build
   gate:
-    type: pr_approval                              # the only type
+    type: pr_approval                              # or merge
     pr: { head: "spec/{ticket}-*", base: "main" }  # both globbed
     approvers: ["{roles.spec_reviewers}"]          # optional; empty means any person's approval counts
     approverPermission: write                      # optional; also anyone with write, maintain or admin
@@ -226,7 +224,7 @@ Waits for a person to approve or reject a PR. All controls live under `gate:`.
       rerunStep: build
 ```
 
-`pr_approval` is the only gate type. Anything a person must approve is expressed as a gate on a PR, or it is not expressed at all. Ordering between gates comes from the graph, not from a condition.
+There are two gate types. `pr_approval` advances on a qualifying approval of the pull request, or on a merge by a login other than the App's. `merge` advances on any merge of the pull request, by any login, and ignores approvals. Use it on a token project, where the one person cannot approve their own pull request. A `merge` gate cannot set `onApprove.merge: true` or `onConflict`. It still rejects on a qualifying "Request changes" and holds a pull request closed without a merge. An agent that holds the token can merge its own pull request and pass a `merge` gate. Anything a person must approve is expressed as a gate on a PR, or it is not expressed at all. Ordering between gates comes from the graph, not from a condition.
 
 `approvers` and `approverPermission` are a filter, not a requirement to collect: **one** qualifying approval advances the gate. A review qualifies when its author is named in `approvers`, or holds `approverPermission` on the repository or a stronger role (`write` < `maintain` < `admin`), as GitHub reports it on each poll. With neither set, any person qualifies. With `approverPermission` set and `approvers` empty, only people with that role qualify. A bot's review counts only when `approvers` names it, and the App's own review never counts, because agents act as the App. A review that does not qualify decides nothing in either direction. While the gate waits, the ticket gets one comment and a `gate_review_ignored` event for each such review, naming why it did not count. A qualifying reviewer's latest review requesting changes fires `onReject`. A PR closed without a merge does not: the gate holds, and the ticket gets one comment and a `gate_pr_closed` event. Reopen the PR to continue the review, or use Redo or **Close and exit** on the dashboard. A changes-requested review fires `onReject` one time only. GitHub keeps that review after the rework pushes, so after a rework the gate waits for a new review. Approval wins over an outstanding changes-requested review from someone else. `.factorial/` cannot change that.
 
@@ -503,7 +501,9 @@ how to write a good summary. The agent commits each file on its branch with the 
 work, so the file merges when its PR merges.
 
 **What the worker records.** When a run ends, the worker reads the run's branch on GitHub and
-records every file that the step's attempts changed there. A step whose postconditions call
+records every file that the step's attempts changed there. While a run works, the worker reads
+the branch again each time it moves, so a file such as a plan shows its ticks as the agent pushes
+them. A step whose postconditions call
 `request_approval()` is also read each time its session stops at its prompt with them unmet, so
 its files show while a person reviews them. A run that has delivered no branch yet takes its
 `{slug}` from the one branch its `workspace.branch` matches. The record
@@ -555,6 +555,14 @@ Seven places take the same three-key block: `onStart` (agent steps), `onSuccess`
 (`{roles.spec_reviewers}`). A role reference must be the entire entry. `"{roles.x}-bot"` is a
 `TemplateError`, because there is nothing sensible to splice a list into. Roles may reference
 roles; a cycle is an error.
+
+Every name in `assign`, `approvers` and `roles` is a login on the code host, as the authors of
+reviews are. A tracker that is not the code host has its own users, so the project's
+`tracker_users` setting maps each login to one, such as a Jira username, and `assign` sets the
+tracker users of the logins it names. A login with no entry there is not assigned and approves
+no gate. The project's readiness lists each literal login that has no entry. A tracker that is
+the code host needs no map. A tracker that holds one assignee, as Jira does, gets the first
+login of the list that has a tracker user.
 
 Two blocks carry extra template values beyond the tick's own:
 
@@ -734,6 +742,41 @@ readiness blocker on the project page. `codex_bedrock` is ready without a stored
 
 ---
 
+## `vars`: write a branch once [Reference]
+
+```yaml
+vars:
+  base: main
+  spec_branch: "spec/{ticket}"
+  impl_branch: "impl/{ticket}"
+
+steps:
+  - name: plan
+    workspace: { repo: "{repo}", base: "{base}", branch: "{spec_branch}-{slug}" }
+    postconditions:
+      all:
+        - branch_exists("{spec_branch}-*")
+        - pr_open("{spec_branch}-*", "{base}")
+```
+
+`vars` is a map of names to strings. Optional. The parser puts each value in place of its
+`{name}` in every string under `entry`, `steps` and `terminal`, before it checks anything else.
+Nothing after the parser sees a var: lint, predicates and `{slug}` resolution see only the
+result. A placeholder that Factorial supplies, such as `{ticket}` or `{slug}`, stays as written
+in a value, and Factorial fills it in later as usual.
+
+The parser refuses:
+
+- a var name that is not a name (letters, digits and `_`, not starting with a digit);
+- a var name that Factorial supplies (see [Templates](#templates-reference)), or `roles`;
+- a var value that uses another var. Write each value in full.
+
+Use a var for each branch and for the base of a lane. A lane with two branches uses two names,
+such as `spec_branch` and `impl_branch`. Do not put `{slug}` in a var: a predicate argument
+needs `*` where `workspace.branch` needs `{slug}`, so write `-{slug}` and `-*` after the var.
+
+---
+
 ## Conditions [Reference]
 
 A condition is one predicate call, or a composition:
@@ -768,7 +811,7 @@ a parse error naming the malformed call.
 | `ticket_has_assignee()` | 0 | The issue has at least one assignee. |
 | `issue_comment_contains(marker)` | 1 | The issue has a comment **by the App's own bot login** containing `marker`. |
 | `pr_comment_contains(head, marker)` | 2 | A matching PR has such a comment. A change request that the orchestrator posts from the dashboard does not count. |
-| `request_approval()` | 0 | A person pressed **Approve** in the dashboard for this step's current run, at the commit the step's branch ends on now. See [Waiting for a person's approval](#waiting-for-a-persons-approval). |
+| `request_approval()` | 0 | A person pressed **Approve Output** in the dashboard for this step's current run, at the commit the step's branch ends on now. See [Waiting for a person's approval](#waiting-for-a-persons-approval). |
 | `checklist_done(path, ref)` | 2 | Every file matching `path` on every branch matching `ref` has at least one task box and none open, and at least one file matches. |
 
 Notes:
@@ -818,12 +861,12 @@ Notes:
 - **The step waits for a person.** When the agent stops at its prompt with this unmet, the
   session parks under `factorial:waiting`, however it stopped, and costs no attempt. The person
   reads the work, which the Files view shows as of the session's latest stop, and presses
-  **Approve** in the run's Output drawer: in the footer under Files or Preview when the step has
+  **Approve Output** in the run's Output drawer: in the footer under Files or Preview when the step has
   them, in the terminal otherwise. The loop accepts the run once
   every other postcondition holds too.
-- **Approve waits for the files to catch up.** When the branch moves while the session waits (a
+- **Approve Output waits for the files to catch up.** When the branch moves while the session waits (a
   push, a bot, **Update branch**), the files are read again at the next tick, or at a parked
-  run's next re-check. Until then Approve is refused with `files_stale`, because the person would
+  run's next re-check. Until then Approve Output is refused with `files_stale`, because the person would
   approve a commit whose files they never saw. A step with no `preview.files` is not held.
 - **To ask for changes, answer the agent** in the same session: **Resume** with an answer, or
   type in its terminal. It pushes, and the person approves the new commit. **Redo** starts the
@@ -833,15 +876,16 @@ Notes:
   within 60 seconds records nothing. After that it records a new approval, which counts over an
   issue comment posted before it.
 - **The wait has a limit.** The `timeout` does not count it, but past the workspace retention (7
-  days by default) Approve is refused and Redo is the way on.
-- **Put `branch_exists` beside it.** Approve needs exactly one branch matching
+  days by default) Approve Output is refused and Redo is the way on.
+- **Put `branch_exists` beside it.** Approve Output needs exactly one branch matching
   `workspace.branch`, and `request_approval()` tells the runtime nothing to look for.
 - **It is not a gate.** Nothing merges, and only a `human_gate` reaches `main`. A person who may
-  operate the ticket presses Approve, on the dashboard only: never through MCP or the assistant.
+  operate the ticket presses Approve Output, on the dashboard only: never through MCP or the assistant.
 
 `docs/samples/factorial-superpowers/` is a whole lane built this way: `brainstorm` and `plan`
-wait for an approval, `build` waits for `checklist_done` on the plan, `review` reads the whole
-branch, and `code_review_gate` merges.
+wait for an approval, `review` ends when its verdict is posted, `build` waits for
+`checklist_done` on the plan, and
+`code_review_gate` merges. The simple lane's `plan` step waits for one too.
 
 ### Globs
 
@@ -867,7 +911,7 @@ string may carry JSON-like braces safely.
 |---|---|---|
 | `{ticket}` | everywhere | The issue number. |
 | `{repo}` | everywhere | The target repo, `owner/name`. |
-| `{ticket_owner}` | everywhere | The assignee **at admission**. It does not change after a later reassignment. |
+| `{ticket_owner}` | everywhere | The assignee **at admission**, as a code-host login (`tracker_users` translates a tracker user). It does not change after a later reassignment. |
 | `{slug}` | directives only | The agent-chosen part of a branch name. |
 | `{pr_url}` | `onSuccess`, `gate.*` | The step's PR, resolved from observed state. |
 | `{step}`, `{attempt}`, `{failure_summary}`, `{failure_reason}` | `onFailure.escalate` | Which step failed, on which attempt, and why: `{failure_summary}` in one plain sentence, `{failure_reason}` in full. |
@@ -891,9 +935,52 @@ templates that disagree (a build whose slug is not its plan's) stay ambiguous. S
 that reports two names under one template. Both leave `{slug}` literal.
 
 Resolution is recomputed every tick and is **not** monotonic, so it can revert. Write predicates
-that hold either way. That is what `branch_exists("spec/{ticket}-*")` is for. Keep the template
-and its predicate glob consistent: a `branch: "spec/{ticket}-{slug}"` pairs with
-`branch_exists("spec/{ticket}-*")`, never with a literal name.
+that hold either way. That is what `branch_exists("{spec_branch}-*")` is for. Keep the template
+and its predicate glob consistent: declare the fixed part of the branch once in
+[`vars`](#vars-write-a-branch-once-reference), then write `branch: "{spec_branch}-{slug}"` and
+`branch_exists("{spec_branch}-*")`. Never pair a template with a literal name.
+
+## Ticket values in an agent's instructions [Reference]
+
+An agent's `instructions.md` can name its ticket in three ways. Factorial writes each value from
+the project's tracker when a run starts, so one prompt works on every tracker.
+
+| Placeholder | Issue 12 of the code repository | Issue 12 of another repository, `acme/issues` | A tracker with its own keys, ticket `REF-12` |
+|---|---|---|---|
+| `{ticket_display}` | `#12` | `acme/issues#12` | `REF-12` |
+| `{pr_title_prefix}` | `[Issue #12]` | `[Issue acme/issues#12]` | `[REF-12]` (the tracker's own prefix) |
+| `{pr_closing_line}` | `Closes #12.` | Empty | Empty |
+
+Factorial replaces them in `agents/<name>/instructions.md` when a run starts, and nowhere else.
+It does not replace them in `system-prompt.md`, in skills or in this file. `{ticket}`, `{slug}`
+and every other brace in instructions stay as written, so a prompt written before these values
+reads as it did.
+
+An issue of another repository on the same code host is named with its repository. In a pull
+request of the code repository, a bare `#12` names that repository's issue 12: GitHub and GitLab
+link it, and note the pull request on that issue.
+
+`{pr_closing_line}` is empty in two cases. The first is a ticket that is not in the code
+repository: a bare reference in a pull request there would close a different issue. The second is
+a tracker that writes no closing line. In both cases a merge does not close the ticket. Factorial
+closes it at the end of the process when the process's `terminal.actions` sets
+`closeTicket: true` (see [`terminal`](#terminal-reference)).
+
+An agent reads and comments on its ticket with `factorial-ticket`. Factorial picks the path for
+the run, and the agent does not choose it:
+
+- `factorial-ticket view` prints the run's ticket, with its comments, as JSON.
+- `factorial-ticket view <key>` prints another ticket of the project.
+- `factorial-ticket comment --body-file <file>` comments on the run's ticket. The file is a new
+  file from `mktemp`. `-` reads the comment from stdin.
+
+The command exits 1 when Factorial refuses, and says why. To read, the agent needs the `issues`
+permission at `read`. To comment, it needs `write`. A ticket outside the code repository (a
+separate issues repository, or a tracker that hosts no code) is out of the run's reach:
+`factorial-ticket` refuses with a reason. The agent then has only what its step declares in
+`inputs:`, such as `ticket_body` and `ticket_comments`. To move an existing prompt to the
+command, see
+[Move agent prompts to the ticket command](bootstrap.md#move-agent-prompts-to-the-ticket-command--procedure).
 
 ---
 
@@ -985,12 +1072,60 @@ ticket gets `factorial:done`.
 
 ## What YAML the parser accepts [Reference]
 
-The parser reads every file under `.factorial/` with the same rules: process files, agent
-manifests and MCP server files. It refuses two things before it reads a field:
+The parser reads every YAML file under `.factorial/` with the same rules: process files and agent
+manifests. It refuses two things before it reads a field:
 
 - **Anchors and aliases.** The parser refuses `&name`, `*name` and the merge key `<<: *name`.
   A small file of nested aliases can expand to gigabytes, so write each value out in full.
-- **A file larger than 128 KiB.** The largest sample is less than 13 KiB.
+- **A file larger than 128 KiB.** The largest sample is less than 13 KiB. This limit also
+  applies to `.mcp.json`.
+
+---
+
+## MCP servers: `.mcp.json` [Reference]
+
+`.factorial/.mcp.json` holds every MCP server of the repository, in the shape that Claude Code and
+other MCP clients read:
+
+```json
+{
+  "mcpServers": {
+    "product-docs": {
+      "type": "http",
+      "url": "https://mcp.example.com/product-docs/mcp",
+      "headers": { "Authorization": "Bearer {secrets.PRODUCT_DOCS_TOKEN}" },
+      "factorial": {
+        "description": "Search over the product documentation",
+        "secrets": [{ "key": "PRODUCT_DOCS_TOKEN", "description": "Read-only token" }],
+        "tools": ["search_docs", "get_doc"],
+        "required": true
+      }
+    }
+  }
+}
+```
+
+- **The key is the server name.** Use lowercase letters, digits and dashes. The name becomes the
+  tool prefix, `mcp__<server>__<tool>`.
+- **An http server** has `type` `http` or `sse`, a `url` and optional `headers`. The URL must
+  use `https://`.
+- **A stdio server** has no `type`, or `type` `stdio`, and `command`, `args` and `env`. Each
+  package version in `args` must be exact. The parser refuses `@latest` and other floating tags.
+- **`{secrets.KEY}`** is the only substitution in a header, an env value or the URL. Declare
+  each key in `factorial.secrets`. The parser refuses the keys that Factorial makes for the run
+  gateway.
+- **`factorial`** holds the fields that the standard shape does not have: `description`,
+  `secrets`, `tools` (the `fnmatch` patterns of the tools an agent can call; empty means all)
+  and `required` (default `true`: a server that does not connect fails the run).
+
+An agent selects servers by name in `agent.yaml`: `mcp: [product-docs]`. A name that is not in
+`.mcp.json` is a configuration error. A server also needs an entry in the project's MCP
+allowlist before an agent can use it.
+
+A `mcp/` folder is the old layout. Factorial does not read it for new configuration, and the
+dashboard shows a warning on each file in it. A ticket that started on a commit with the old
+layout continues to use it. The old `mcp: {local, shared}` form in `agent.yaml` is refused in
+new configuration.
 
 ---
 
@@ -1054,7 +1189,7 @@ for key, p in load_processes(Path('<repo>/.factorial')).items():
 ```
 
 Parse the whole folder, which also resolves each `agent:` name, every declared prompt and skill
-path, and each MCP server file:
+path, and `.mcp.json`:
 
 ```bash
 uv run python -c "

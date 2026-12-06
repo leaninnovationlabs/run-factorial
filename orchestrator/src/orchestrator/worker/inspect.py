@@ -39,9 +39,16 @@ from orchestrator.events.previews import (
 from orchestrator.events.read_models import is_one_of
 from orchestrator.events.types import aware_time
 from orchestrator.events.workspaces import kept_workspaces
+from orchestrator.plans import Plans
+from orchestrator.settings import ManagedModel, ManagedSandbox
 from orchestrator.worker.context import ReconcileDeps, SessionPolicy
 from orchestrator.worker.inputs import view_credentials
 from orchestrator.worker.runtime_adapters import RuntimeRefused
+from orchestrator.worker.sandbox_limit import (
+    compute_details,
+    run_compute_exhausted,
+    run_without_access,
+)
 from runtime.contract import (
     InspectHost,
     InspectLoginRefused,
@@ -73,6 +80,8 @@ REQUEST_EXPIRES_AFTER: Final = timedelta(minutes=10)
 _OVERDUE_AFTER: Final = INSPECT_LIMIT + timedelta(minutes=5)
 
 AdapterForRun = Callable[[AsyncSession, StepRun], Awaitable[RuntimeAdapter]]
+#: Why a run may start no process on the worker's host, or None.
+HostRefusal = Callable[[AsyncSession, StepRun], Awaitable[str | None]]
 
 _MAX_REASON_CHARS: Final = 500
 
@@ -95,6 +104,11 @@ class ViewClosed(StrEnum):
     TOO_MANY_AWAKE = "too_many_awake"
     #: No model credential is stored for the run's runtime.
     NO_CREDENTIAL = "no_credential"
+    #: The run's organization used its hours of the Factorial Managed Key, until `resets_at`; the
+    #: key is not available to it at all where that is absent.
+    NO_HOURS = "no_hours"
+    #: The run's organization has no plan: no active trial or subscription.
+    NO_PLAN = "no_plan"
     #: The run's adapter cannot open a session at all.
     UNSUPPORTED = "unsupported"
     #: The run never got a substrate id.
@@ -139,7 +153,11 @@ async def reconcile_inspect_shells(
     *,
     adapter_for_run: AdapterForRun,
     policy: SessionPolicy,
+    managed: ManagedSandbox,
     now: datetime,
+    host_refusal: HostRefusal,
+    plans: Plans,
+    managed_model: ManagedModel | None = None,
 ) -> None:
     """Answer every unanswered request and watch every open shell, then commit each run.
 
@@ -156,7 +174,17 @@ async def reconcile_inspect_shells(
             )
         ).scalar_one_or_none()
         if run is not None:
-            await _one(session, run, adapter_for_run, policy, now)
+            await _one(
+                session,
+                run,
+                adapter_for_run,
+                policy,
+                managed,
+                now,
+                host_refusal,
+                plans,
+                managed_model or ManagedModel(),
+            )
         await session.commit()
 
 
@@ -182,7 +210,11 @@ async def _one(
     run: StepRun,
     adapter_for_run: AdapterForRun,
     policy: SessionPolicy,
+    managed: ManagedSandbox,
     now: datetime,
+    host_refusal: HostRefusal,
+    plans: Plans,
+    managed_model: ManagedModel,
 ) -> None:
     # Read again under the lock: the list was read before it.
     status, latest = await inspect_lifecycle(session, run)
@@ -197,7 +229,19 @@ async def _one(
             if ticket.status != TicketStatus.DONE and not await _lease_free(session, ticket):
                 raise _Deferred
             if requested:
-                await _answer(session, ticket, run, latest, adapter_for_run, policy, now)
+                await _answer(
+                    session,
+                    ticket,
+                    run,
+                    latest,
+                    adapter_for_run,
+                    policy,
+                    managed,
+                    now,
+                    host_refusal,
+                    plans,
+                    managed_model,
+                )
             else:
                 await _watch(session, ticket, run, latest, adapter_for_run, policy, now)
     except _Deferred:
@@ -235,7 +279,11 @@ async def _answer(
     request: Event,
     adapter_for_run: AdapterForRun,
     policy: SessionPolicy,
+    managed: ManagedSandbox,
     now: datetime,
+    host_refusal: HostRefusal,
+    plans: Plans,
+    managed_model: ManagedModel,
 ) -> None:
     if now - request.created_at >= REQUEST_EXPIRES_AFTER:
         raise _Refused(ViewClosed.REQUEST_EXPIRED, after_seconds=_seconds(REQUEST_EXPIRES_AFTER))
@@ -259,9 +307,16 @@ async def _answer(
     token = str(request.id)
     state = await host.inspect_status(run_id)
     if state.token != token:
+        if (refused := await host_refusal(session, run)) is not None:
+            raise RuntimeRefused(refused)
+        if await run_without_access(session, run, plans, now=now):
+            raise _Refused(ViewClosed.NO_PLAN)
+        compute = await run_compute_exhausted(session, run, managed, now=now, plans=plans)
+        if compute is not None:
+            raise _Refused(ViewClosed.NO_HOURS, **compute_details(compute))
         if len(await awake_workspaces(session) - {run.id}) >= MAX_AWAKE_WORKSPACES:
             raise _Refused(ViewClosed.TOO_MANY_AWAKE, limit=MAX_AWAKE_WORKSPACES)
-        credentials = await view_credentials(session, run)
+        credentials = await view_credentials(session, run, managed_model)
         if not credentials:
             raise _Refused(ViewClosed.NO_CREDENTIAL)
         state = await host.inspect_start(
@@ -453,7 +508,11 @@ async def inspect_forever(
                     session,
                     adapter_for_run=deps.adapter_for_run,
                     policy=deps.sessions,
+                    managed=deps.managed_sandbox,
+                    plans=deps.plans,
+                    managed_model=deps.managed_model,
                     now=deps.now(),
+                    host_refusal=deps.host_refusal_for,
                 )
         except Exception:
             # A missed pass only delays an answer; the next one reads the same log.

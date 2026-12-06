@@ -50,7 +50,6 @@ const OTHER: ProjectListItem = {
   id: 2,
   name: "Anchor ledgers",
   github_repo: "northwind/anchor-ledgers",
-  runtime: null,
 };
 
 /** The window's width, as the media queries a browser of that width would answer. */

@@ -6,14 +6,15 @@ import { keys, LIVE_MS } from "./keys";
 import type {
   GitHubConnectionIn,
   PermitsChange,
-  ProjectIn,
   ProjectPatch,
+  RepositorySearchIn,
   SecretDeliveryWrite,
   SecretWrite,
-  SeedSource,
   Span,
   TicketSourceIn,
   TicketStatus,
+  TrackerConnectionIn,
+  TrackerUsersChange,
 } from "./types";
 
 /** `live` is the list page's: admission changes under it. The project switcher in the top bar
@@ -25,6 +26,15 @@ export function useProjects({ live = true }: { live?: boolean } = {}) {
     queryFn: api.listProjects,
     refetchInterval: live ? LIVE_MS : false,
   });
+}
+
+/**
+ * Each project's all-time sums, for the Projects page's cards. No interval, for the dashboard's
+ * reason (`useDashboard`): it fetches when the page opens and again on the page's Refresh
+ * (`useRefreshFleet` refetches it last), a reload, or a return to the window.
+ */
+export function useProjectsUsage() {
+  return useQuery({ queryKey: keys.projectsUsage, queryFn: api.getProjectsUsage });
 }
 
 /** `id` may be 0 while a parent query is still resolving which project this is; that is not a
@@ -135,14 +145,6 @@ export function useOverview({ enabled = true }: { enabled?: boolean } = {}) {
 // reimplement the server's readiness rules in the client, which is the one thing `blockers`
 // exists to avoid.
 
-export function useCreateProject() {
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: (body: ProjectIn) => api.createProject(body),
-    onSuccess: () => client.invalidateQueries({ queryKey: keys.projects }),
-  });
-}
-
 /** The project and everything under its key, plus the list row that summarises it — by exact
  *  key, since the list's key is a prefix of every project's. */
 function useProjectMutation<TArgs, TResult>(id: number, fn: (args: TArgs) => Promise<TResult>) {
@@ -163,9 +165,10 @@ const REFRESH_WATCH_MS = 250;
 
 /** Wakes the worker for a fleet pass, then refetches the page's reads until one changes or
  *  `REFRESH_MIN_MS` has passed since the press. A change is a new reference: a refetch that
- *  brings equal data keeps the old one (structural sharing). The dashboard is refetched once at
- *  the end, not watched: every answer carries a new `as_of`, so it would always read as changed
- *  and end the wait before the worker's pass lands. */
+ *  brings equal data keeps the old one (structural sharing). The figures (a project's dashboard,
+ *  or the Projects page's sums) are refetched once at the end, not watched: every answer carries
+ *  a new `as_of`, so it would always read as changed and end the wait before the worker's pass
+ *  lands. */
 export function useRefreshFleet(id?: number) {
   const client = useQueryClient();
   const watched: QueryFilters[] =
@@ -193,9 +196,10 @@ export function useRefreshFleet(id?: number) {
         if (left <= 0) break;
         await pause(Math.min(REFRESH_WATCH_MS, left));
       }
-      if (id !== undefined) {
-        await client.refetchQueries({ queryKey: ["projects", id, "dashboard"], type: "active" });
-      }
+      await client.refetchQueries({
+        queryKey: id === undefined ? keys.projectsUsage : ["projects", id, "dashboard"],
+        type: "active",
+      });
       return result;
     },
   });
@@ -241,11 +245,84 @@ export function usePutTicketSource(id: number) {
   return useProjectMutation(id, (body: TicketSourceIn) => api.putTicketSource(id, body));
 }
 
+export function useGitHubPermissions() {
+  return useQuery({
+    queryKey: keys.githubPermissions,
+    queryFn: api.listGitHubPermissions,
+    staleTime: Infinity, // the profile changes only with a deploy
+  });
+}
+
 export function useGitHubConnection(id: number) {
   return useQuery({
     queryKey: keys.githubConnection(id),
     queryFn: () => api.getGitHubConnection(id),
     enabled: id > 0,
+  });
+}
+
+/** The installed trackers. They change only with a deploy, so one read serves the session. */
+export function useTrackers() {
+  return useQuery({ queryKey: keys.trackers, queryFn: api.listTrackers, staleTime: Infinity });
+}
+
+/** The project's connection to a tracker that is not its code host: which credentials are
+ *  stored, its settings and its webhook's URL. */
+export function useTrackerConnection(id: number, { enabled = true }: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: keys.trackerConnection(id),
+    queryFn: () => api.getTrackerConnection(id),
+    enabled: enabled && id > 0,
+  });
+}
+
+export function usePutTrackerConnection(id: number) {
+  return useProjectMutation(id, (body: TrackerConnectionIn) => api.putTrackerConnection(id, body));
+}
+
+/** The project's `tracker_users`, each with the tracker's name for its user. */
+export function useTrackerUsers(id: number, { enabled = true }: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: keys.trackerUsers(id),
+    queryFn: () => api.getTrackerUsers(id),
+    enabled: enabled && id > 0,
+  });
+}
+
+/** The fewest characters a people search sends: one letter matches half a directory. */
+export const PEOPLE_QUERY_MIN = 2;
+
+/** People the tracker can assign whose name matches `query`; idle until it has
+ *  `PEOPLE_QUERY_MIN` characters. */
+export function useTrackerPeopleSearch(id: number, query: string) {
+  const trimmed = query.trim();
+  return useQuery({
+    queryKey: keys.trackerPeople(id, trimmed),
+    queryFn: () => api.searchTrackerPeople(id, trimmed),
+    enabled: id > 0 && trimmed.length >= PEOPLE_QUERY_MIN,
+  });
+}
+
+export function usePatchTrackerUsers(id: number) {
+  return useProjectMutation(id, (body: TrackerUsersChange) => api.patchTrackerUsers(id, body));
+}
+
+/** The deployment's App and the reader's own sign-in to it. Not retried: a reader who cannot have
+ *  it, or an API that cannot say, leaves the form with its other connections at once. */
+export function useGitHubApp(enabled: boolean) {
+  return useQuery({
+    queryKey: keys.githubApp,
+    queryFn: api.getGitHubApp,
+    enabled,
+    retry: false,
+  });
+}
+
+/** `gcTime: 0`: the request holds a credential, so it goes with the form that typed it. */
+export function useRepositorySearch() {
+  return useMutation({
+    mutationFn: (body: RepositorySearchIn) => api.searchRepositories(body),
+    gcTime: 0,
   });
 }
 
@@ -274,7 +351,5 @@ export function useCreateLabels(id: number) {
 }
 
 export function useCreateConfigBranch(id: number) {
-  return useProjectMutation(id, ({ from }: { from: SeedSource }) =>
-    api.createConfigBranch(id, from),
-  );
+  return useProjectMutation(id, () => api.createConfigBranch(id));
 }

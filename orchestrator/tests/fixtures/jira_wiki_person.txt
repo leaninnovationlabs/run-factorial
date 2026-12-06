@@ -1,0 +1,37 @@
+h2. Login is slow
+
+Hi [~bob], the *login* page _really_ hangs in {{auth.py}}, -not- always. See [the runbook|https://acme.example/runbook] and [https://jira.acme.example/browse/ABC-7].
+A +new+ ^sup^ and ~sub~, ??cited??, {*}mid{*}word, a \*star\* &copy; &amp; done.
+Line one\\Line two
+
+bq. Do not restart the cache.
+
+{quote}
+Quoted *once*.
+{quote}
+
+{panel:title=Steps|borderStyle=dashed}
+# Open the page
+#* as a guest
+# Wait
+{panel}
+
+{color:red}Red text{color} stays.
+
+{code:python|title=login.py}
+def login():
+    return ```slow```
+{code}
+
+{noformat}
+raw *text* [~bob]
+{noformat}
+
+||Browser||Seconds||
+|Firefox \| ESR|12|
+|[docs|https://x.test/a]|{{x|y}}|
+
+----
+
+!screenshot.png|thumbnail! and !diagram.png! and !https://cdn.example/x.png!
+See [^report.pdf] and [^missing.pdf].

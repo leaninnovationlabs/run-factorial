@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.api.errors import service_error_handler
 from orchestrator.api.services.errors import Conflict, NotFound, render
+from orchestrator.db.models import TicketSource, TicketSourceKind, TicketStatus
 from tests.api_harness import build_app, client_for, make_settings, seed_project, seed_ticket
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -77,3 +78,27 @@ async def test_a_route_refusal_reaches_the_dashboard_with_its_code_and_hint(
         "code": "not_blocked",
         "hint": "It is running, so nothing needs to be unblocked.",
     }
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("kind", "where"),
+    [
+        (TicketSourceKind.GITHUB, "Review the pull request on GitHub."),
+        (TicketSourceKind.GITLAB, "Review the merge request on GitLab."),
+    ],
+)
+async def test_an_unblock_at_a_gate_says_where_the_review_is(
+    async_session: AsyncSession, auth: dict[str, str], kind: str, where: str
+) -> None:
+    project = await seed_project(async_session)
+    ticket = await seed_ticket(async_session, project, status=TicketStatus.WAITING_GATE)
+    source = await async_session.get_one(TicketSource, ticket.ticket_source_id)
+    source.kind = kind
+    await async_session.flush()
+
+    async with client_for(build_app(make_settings(), async_session)) as client:
+        response = await client.post(f"/api/tickets/{ticket.id}/unblock", headers=auth)
+
+    assert response.status_code == 409
+    assert response.json()["hint"] == f"It is waiting for a review. {where}"

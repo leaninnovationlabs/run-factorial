@@ -6,6 +6,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../../api/client";
 import { organizationDetail } from "../../api/organization.fixture";
 import { keys } from "../../api/queries";
 import type {
@@ -83,7 +84,10 @@ async function page(
   runtime: Runtime,
   builds?: RuntimeTemplateBuild[],
   projects: RuntimeProject[] = [],
-  deployment: { managed: string[]; limit: number | null } = { managed: [], limit: null },
+  deployment: { managed: string[]; limit: number | null; hours?: number } = {
+    managed: [],
+    limit: null,
+  },
 ): Promise<HTMLElement> {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Number.POSITIVE_INFINITY } },
@@ -93,6 +97,7 @@ async function page(
   qc.setQueryData(keys.organization, {
     ...organizationDetail(),
     managed_sandbox_limit: deployment.limit,
+    managed_weekly_hours: deployment.hours ?? null,
   });
   if (builds) qc.setQueryData(keys.runtimeTemplates(runtime.id), builds);
   view = await mount(
@@ -118,7 +123,6 @@ describe("the runtime's connected repositories", () => {
           name: "GitLab",
           origin: "https://gitlab.example.com",
           pull_noun: "MR",
-          issue_path: "/-/issues/{key}",
           pull_path: "/-/merge_requests/{number}",
           tree_path: "/-/tree/{branch}",
           commit_path: "/-/commit/{sha}",
@@ -193,6 +197,75 @@ function outcome(root: HTMLElement, title: string): string | null {
   );
   return message?.getAttribute("data-appearance") ?? null;
 }
+
+describe("the template picker", () => {
+  it("opens on the current build, so Save stays off until another is chosen", async () => {
+    const newer = build({
+      pin: "factorial-claude-2-1-284:ffff0000",
+      build_id: "ffff0000",
+      created_at: "2026-09-03T09:00:00Z",
+      verified: true,
+    });
+    const root = await page(e2bRuntime(), [newer, build({ verified: true })]);
+    await click(button(root, "Change"));
+    const select = root.querySelector<HTMLSelectElement>("#field-template");
+    expect(select?.value).toBe(PIN);
+    expect(button(root, "Save template")?.disabled).toBe(true);
+  });
+
+  it("offers only builds a run can start on; the others are shown, disabled", async () => {
+    const root = await page(e2bRuntime({ details: { isolation: "e2b" } }), [
+      build({ pin: "factorial-claude-2-1-284:aaaa0000", verified: true }),
+      build({ pin: "factorial-claude-2-1-284:bbbb0000", verified: false }),
+      build({ pin: CODEX_PIN, matches_harness: false, verified: true }),
+    ]);
+    const select = root.querySelector<HTMLSelectElement>("#field-template");
+    const enabled = [...(select?.options ?? [])].filter((o) => !o.disabled).map((o) => o.value);
+    expect(enabled).toEqual(["factorial-claude-2-1-284:aaaa0000"]);
+    expect(select?.value).toBe("factorial-claude-2-1-284:aaaa0000");
+    expect([...(select?.querySelectorAll("optgroup") ?? [])].map((g) => g.label)).toEqual([
+      "Ready",
+      "Not verified: a run refuses it",
+      "For the other CLI",
+    ]);
+  });
+
+  it("says how to make a build ready when none is, with a way to look again", async () => {
+    const root = await page(e2bRuntime({ details: { isolation: "e2b" } }), [
+      build({ verified: false }),
+    ]);
+    expect(root.textContent).toContain("None of this team's builds is ready");
+    expect(button(root, "Look again")).not.toBeNull();
+    expect(button(root, "Save template")?.disabled).toBe(true);
+  });
+});
+
+describe("older builds in the template picker", () => {
+  const at = (day: number) => `2026-09-0${day}T09:00:00Z`;
+  const builds = [
+    build({ pin: "factorial-claude-2-1-284:old1", created_at: at(1), verified: true }),
+    build({ pin: "factorial-claude-2-1-284:old2", created_at: at(2), verified: false }),
+    build({ pin: PIN, created_at: at(3), verified: true }),
+    build({ pin: "factorial-claude-2-1-284:new1", created_at: at(4), verified: true }),
+    build({ pin: "factorial-claude-2-1-284:new2", created_at: at(5), verified: false }),
+  ];
+  const shown = (root: HTMLElement) =>
+    [...(root.querySelector<HTMLSelectElement>("#field-template")?.options ?? [])].map(
+      (o) => o.value,
+    );
+
+  it("hides builds older than the newest verified one, but keeps the current", async () => {
+    const root = await page(e2bRuntime(), builds);
+    await click(button(root, "Change"));
+    expect(shown(root).sort()).toEqual(
+      [PIN, "factorial-claude-2-1-284:new1", "factorial-claude-2-1-284:new2"].sort(),
+    );
+
+    await click(button(root, "Show older builds (2)"));
+    expect(shown(root)).toHaveLength(5);
+    expect(button(root, "Hide older builds")).not.toBeNull();
+  });
+});
 
 describe("Test credential", () => {
   it("shows a check and the detail when the vendor accepts, and the E2B key's result", async () => {
@@ -336,7 +409,7 @@ describe("the Factorial-managed sandbox key", () => {
     expect(root.textContent).toContain("factorial-claude-2:abcd1234");
     expect(root.textContent).not.toContain("Needed to run");
     expect(button(root, "Change")).toBeNull();
-    expect(button(root, "Use the Factorial-managed key")).toBeNull();
+    expect(button(root, "Use the Factorial Managed Key")).toBeNull();
   });
 
   it("says where the sandboxes run: Factorial's account on the managed key, the key's team on an own key", async () => {
@@ -382,18 +455,45 @@ describe("the Factorial-managed sandbox key", () => {
     expect(root.querySelector("#field-credential-e2b")).toBeNull();
     await click(button(root, "Use your own key"));
     expect(root.querySelector("#field-credential-e2b")).not.toBeNull();
+    expect(root.textContent).not.toContain("The key can't change");
+  });
+
+  it("says how to move a runtime to its own key while a ticket on it is paused for hours", async () => {
+    const root = await page(managedRuntime(), undefined, [], { ...deployment, hours: 20 });
+    expect(root.textContent).toContain("Provided by Factorial. 20 hours a week, 5 runs at a time.");
+    await click(button(root, "Use your own key"));
+    expect(root.textContent).toContain(
+      "The key can't change while a run on this runtime is live or paused. If a ticket is paused because the hours are used, restart it first, or resume it after Monday, 00:00 UTC, and change the key when it finishes.",
+    );
+  });
+
+  it("names no Monday where the organization gets no hours", async () => {
+    const root = await page(managedRuntime(), undefined, [], { ...deployment, limit: 0, hours: 0 });
+    await click(button(root, "Use your own key"));
+    expect(root.textContent).toContain(
+      "The key can't change while a run on this runtime is live or paused. If a ticket is paused, restart it first.",
+    );
+    expect(root.textContent).not.toContain("Monday");
+  });
+
+  it("names the weekly hours in the confirm of the move to the managed key", async () => {
+    const root = await page(e2bRuntime(), undefined, [], { ...deployment, hours: 20 });
+    await click(button(root, "Use the Factorial Managed Key"));
+    expect(document.body.textContent).toContain(
+      "Sandboxes then run in Factorial's sandbox account, 20 hours a week, up to 5 runs at a time for this organization.",
+    );
   });
 
   it("offers the move to the managed key only to a covered own-key runtime, and sends the PATCH after the confirm", async () => {
     const uncovered = await page(e2bRuntime(), undefined, [], { managed: [], limit: 5 });
-    expect(button(uncovered, "Use the Factorial-managed key")).toBeNull();
+    expect(button(uncovered, "Use the Factorial Managed Key")).toBeNull();
     await view?.unmount();
     const noLimit = await page(e2bRuntime(), undefined, [], { ...deployment, limit: 0 });
-    expect(button(noLimit, "Use the Factorial-managed key")).toBeNull();
+    expect(button(noLimit, "Use the Factorial Managed Key")).toBeNull();
     await view?.unmount();
 
     const root = await page(e2bRuntime(), undefined, [], deployment);
-    await click(button(root, "Use the Factorial-managed key"));
+    await click(button(root, "Use the Factorial Managed Key"));
     expect(patches).toEqual([]);
     expect(document.body.textContent).toContain(
       "The runtime's own sandbox key and its template are removed. Sandboxes then run in Factorial's sandbox account, up to 5 runs at a time for this organization.",
@@ -410,7 +510,7 @@ describe("the Factorial-managed sandbox key", () => {
       [],
       deployment,
     );
-    await click(button(root, "Use the Factorial-managed key"));
+    await click(button(root, "Use the Factorial Managed Key"));
     await click(button(document.body, "Use the managed key"));
     await settle();
     expect(patches).toEqual([
@@ -421,11 +521,54 @@ describe("the Factorial-managed sandbox key", () => {
   it("shows the API's sentence in the dialog when it refuses the move", async () => {
     patchRefusal = { status: 409, detail: "Runtime 'claude-e2b' has live step run(s) (1)." };
     const root = await page(e2bRuntime(), undefined, [], deployment);
-    await click(button(root, "Use the Factorial-managed key"));
+    await click(button(root, "Use the Factorial Managed Key"));
     await click(button(document.body, "Use the managed key"));
     await settle();
     expect(document.body.textContent).toContain("Runtime 'claude-e2b' has live step run(s) (1).");
     expect(button(document.body, "Use the managed key")).not.toBeNull();
-    expect(button(root, "Use the Factorial-managed key")).not.toBeNull();
+    expect(button(root, "Use the Factorial Managed Key")).not.toBeNull();
+  });
+});
+
+describe("a runtime on the Factorial Managed Key for its model", () => {
+  const onManagedModel = () =>
+    e2bRuntime({
+      details: { model_key: "managed" },
+      credential_names: [],
+      credentials: [],
+    });
+
+  it("asks for no key and says nothing is missing", async () => {
+    const root = await page(onManagedModel());
+    expect(root.textContent).not.toContain("Needed to run");
+    expect(root.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it("opens the key form behind Use your own key", async () => {
+    const root = await page(onManagedModel());
+    await click(button(root, "Use your own key"));
+    expect(root.querySelector('input[type="password"]')).not.toBeNull();
+    expect(root.textContent).not.toContain("Needed to run");
+    expect(patches).toEqual([]);
+  });
+});
+
+describe("cancelling Use your own key on the managed model key", () => {
+  const onManagedModel = () =>
+    e2bRuntime({ details: { model_key: "managed" }, credential_names: [], credentials: [] });
+
+  it("hides the key form again and sends nothing", async () => {
+    const put = vi.spyOn(api, "putRuntimeCredential");
+    const root = await page(onManagedModel());
+    await click(button(root, "Use your own key"));
+    const input = root.querySelector<HTMLInputElement>('input[type="password"]');
+    if (!input) throw new Error("no key input");
+    input.value = "sk-ant-typed";
+    await click(button(root, "Cancel"));
+    expect(root.querySelector('input[type="password"]')).toBeNull();
+    expect(put).not.toHaveBeenCalled();
+    expect(patches).toEqual([]);
+    await click(button(root, "Use your own key"));
+    expect(root.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("");
   });
 });

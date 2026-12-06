@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { forgeHost } from "../../forge";
-import { byText, click, mount, settle } from "../../testDom";
+import { byText, click, GITHUB_FORGE, mount, settle } from "../../testDom";
 import { AdoptHeadDialog } from "./AdoptHeadDialog";
 
 const HEAD = "e".repeat(40);
@@ -48,7 +48,12 @@ describe("AdoptHeadDialog", () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = await mount(
       <QueryClientProvider client={qc}>
-        <AdoptHeadDialog projectId={3} onClose={() => {}} onAdopted={() => {}} />
+        <AdoptHeadDialog
+          projectId={3}
+          forge={GITHUB_FORGE}
+          onClose={() => {}}
+          onAdopted={() => {}}
+        />
       </QueryClientProvider>,
     );
     await settle();
@@ -56,6 +61,27 @@ describe("AdoptHeadDialog", () => {
     expect(confirm?.getAttribute("aria-disabled")).toBe("true");
     await click(byText(document.body, "label", "I've read these changes and confirm them"));
     expect(confirm?.getAttribute("aria-disabled")).not.toBe("true");
+    await view.unmount();
+  });
+
+  it("calls a merged request what the project's host calls it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json(preview(HEAD))),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = await mount(
+      <QueryClientProvider client={qc}>
+        <AdoptHeadDialog
+          projectId={3}
+          forge={{ kind: "gitlab", origin: "https://gitlab.example" }}
+          onClose={() => {}}
+          onAdopted={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    await settle();
+    expect(document.body.textContent).toContain("Commit and sync or a merged merge request.");
     await view.unmount();
   });
 
@@ -81,7 +107,12 @@ describe("AdoptHeadDialog", () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = await mount(
       <QueryClientProvider client={qc}>
-        <AdoptHeadDialog projectId={3} onClose={() => {}} onAdopted={onAdopted} />
+        <AdoptHeadDialog
+          projectId={3}
+          forge={GITHUB_FORGE}
+          onClose={() => {}}
+          onAdopted={onAdopted}
+        />
       </QueryClientProvider>,
     );
     await settle();
@@ -110,7 +141,12 @@ describe("AdoptHeadDialog", () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = await mount(
       <QueryClientProvider client={qc}>
-        <AdoptHeadDialog projectId={3} onClose={() => {}} onAdopted={() => {}} />
+        <AdoptHeadDialog
+          projectId={3}
+          forge={GITHUB_FORGE}
+          onClose={() => {}}
+          onAdopted={() => {}}
+        />
       </QueryClientProvider>,
     );
     await settle();

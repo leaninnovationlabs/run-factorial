@@ -9,15 +9,14 @@ prompts: # both files must exist beside this one
   system: system-prompt.md
   instructions: instructions.md
 
-# The skills and MCP servers this agent uses. Uncomment a block and list names. A shared one is
-# `.factorial/skills/<name>/SKILL.md` or `.factorial/mcp/<name>.yaml`. A local one is under this
-# folder's `skills/` or `mcp/`. A name listed here must have its file, or the config is refused.
+# The skills and MCP servers this agent uses. Uncomment a block and list names. A shared skill is
+# `.factorial/skills/<name>/SKILL.md` and a local one is under this folder's `skills/`. An MCP
+# server is an entry under `mcpServers` in `.factorial/.mcp.json`. A name listed here must exist,
+# or the config is refused.
 # skills:
 #   shared: []
 #   local: []
-# mcp:
-#   shared: []
-#   local: []
+# mcp: []
 
 # A concrete, versioned model id, never a size alias ("sonnet", "opus"): an alias resolves to a
 # name the API rejects, and the agent fails on its first turn. The process's Runtime picks the

@@ -17,13 +17,20 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.api.services.organizations import DEFAULT_ORGANIZATION
-from orchestrator.db.models import ChatConversation, McpToken, Organization
+from orchestrator.db.models import (
+    ChatConversation,
+    McpToken,
+    Organization,
+    Runtime,
+    RuntimeCredential,
+)
 from orchestrator.settings import AuthSettings
 from tests.api_harness import (
     DASHBOARD,
     MCP_BASE,
     build_app,
     client_for,
+    ensure_ready_runtime,
     make_settings,
     seed_project,
     seed_ticket,
@@ -93,10 +100,45 @@ async def test_a_rename_keeps_the_slug_and_records_who_made_it(
     assert refused.status_code == 422
 
 
+async def test_a_project_waits_for_a_runtime_with_a_connected_credential(
+    client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """Onboarding asks for a runtime first: a project made before one has nothing to run on."""
+    organization = await _organization(async_session)
+
+    async def create() -> int:
+        response = await client.post(
+            f"/api/orgs/{organization.slug}/projects",
+            headers=auth,
+            json={"name": f"web-{uuid4().hex[:8]}", "github_repo": "acme/web"},
+        )
+        return response.status_code
+
+    assert await create() == 409, "no runtime at all"
+    runtime = Runtime(
+        organization_id=organization.id, slug="claude", name="Claude", type="claude_api"
+    )
+    async_session.add(runtime)
+    await async_session.commit()
+    assert await create() == 409, "a runtime whose credential is not stored yet"
+    async_session.add(
+        RuntimeCredential(
+            runtime_id=runtime.id,
+            name="ANTHROPIC_API_KEY",
+            value_ciphertext=b"sealed",
+            enc_key_id="test",
+        )
+    )
+    await async_session.commit()
+    assert await create() == 201
+
+
 async def test_projects_are_listed_and_created_within_their_organization(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
     organization = await _organization(async_session)
+    await ensure_ready_runtime(async_session, organization_id=organization.id)
+    await ensure_ready_runtime(async_session)
     name = f"web-{uuid4().hex[:8]}"
     theirs = await client.post(
         f"/api/orgs/{organization.slug}/projects",

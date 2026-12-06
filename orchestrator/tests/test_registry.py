@@ -210,11 +210,58 @@ async def test_an_allowlisted_server_resolves(async_session: AsyncSession) -> No
         async_session, source, project, "plan-agent", own_mcp_endpoints=frozenset()
     )
     server = next(item for item in resolved.mcp_servers if item.name == "product-docs")
-    assert server.scope == "shared"
+    assert server.scope == "repo"
     assert server.manifest.tools.allow == ("search_docs", "get_doc")
     # The MCP server's secret joins the agent's own, because the adapter renders `{secrets.KEY}`
     # from what the orchestrator injected — an unresolved reference is a spawn failure.
     assert "PRODUCT_DOCS_TOKEN" in resolved.secret_keys()
+
+
+LEGACY_SERVER = """\
+specVersion: adlc/v1
+kind: McpServer
+name: product-docs
+transport: http
+http:
+  url: https://mcp.internal.example.com/product-docs/mcp
+  headers:
+    Authorization: "Bearer {secrets.PRODUCT_DOCS_TOKEN}"
+secrets:
+  - key: PRODUCT_DOCS_TOKEN
+tools:
+  allow: [search_docs, get_doc]
+"""
+
+
+async def test_a_pin_from_before_mcp_json_resolves_its_servers_as_it_always_did(
+    async_session: AsyncSession,
+) -> None:
+    """A ticket in flight keeps the commit it started on (design.md §2.8). Dropping the old
+    reader would fail every such ticket's next spawn, so its `mcp/*.yaml` and
+    `mcp: {local, shared}` must still resolve and still clear the allowlist."""
+    source, contents = make_source()
+    root = ".factorial"
+    manifest = (REPO, f"{root}/agents/plan-agent/agent.yaml", PINNED_SHA)
+    contents.files[manifest] = contents.files[manifest].replace(
+        "mcp: [product-docs]", "mcp:\n  shared:\n    - product-docs"
+    )
+    del contents.files[(REPO, f"{root}/.mcp.json", PINNED_SHA)]
+    contents.files[(REPO, f"{root}/mcp/product-docs.yaml", PINNED_SHA)] = LEGACY_SERVER
+    project = await _project_allowing_mcp(async_session)
+    await _plan_agent_row(async_session, project)
+
+    pinned = await resolve_agent(
+        async_session, source, project, "plan-agent", own_mcp_endpoints=frozenset()
+    )
+    current = await source.load_agent(REPO, f"{root}/agents/plan-agent/agent.yaml", HEAD_SHA)
+
+    [server] = pinned.mcp_servers
+    assert (server.name, server.scope) == ("product-docs", "shared")
+    matched = {"name", "transport", "http", "stdio", "tools"}
+    assert server.manifest.model_dump(include=matched) == (
+        current.mcp_servers[0].manifest.model_dump(include=matched)
+    )
+    assert "PRODUCT_DOCS_TOKEN" in pinned.secret_keys()
 
 
 async def test_a_key_an_mcp_server_references_needs_no_sandbox_delivery(
@@ -437,29 +484,6 @@ async def test_upsert_creates_one_row_per_referenced_agent_and_is_idempotent(
         )
     ).scalar_one()
     assert count == 3
-
-
-async def test_upsert_records_the_folder_the_pinned_sha_actually_has(
-    async_session: AsyncSession,
-) -> None:
-    """`repo_path` is read back at `pinned_commit_sha` to find the manifest, so it has to name
-    the folder that commit contains — not whatever this source defaults to."""
-    source, _ = make_source(config_dir=".adlc")
-    project = await _project(async_session)
-    process = await _sample_process(source, PINNED_SHA)
-
-    pins = await upsert_agent_rows(async_session, source, project, process, PINNED_SHA)
-    assert [pins[name]["path"] for name in sorted(pins)] == [
-        ".adlc/agents/build-agent/agent.yaml",
-        ".adlc/agents/plan-agent/agent.yaml",
-        ".adlc/agents/test-agent/agent.yaml",
-    ]
-    # The row is read back at its pin, so it has to carry the same path the map does.
-    assert [r.repo_path for r in await _agent_rows(async_session, project)] == [
-        ".adlc/agents/build-agent/agent.yaml",
-        ".adlc/agents/plan-agent/agent.yaml",
-        ".adlc/agents/test-agent/agent.yaml",
-    ]
 
 
 # --- register_process_versions ------------------------------------------------------------------
@@ -933,7 +957,10 @@ async def test_sync_names_every_missing_runtime_at_once(async_session: AsyncSess
     with pytest.raises(RuntimeBindingInvalid) as raised:
         await check_runtime_bindings(async_session, organization_id, configs)
 
-    assert raised.value.missing == ("claude-api-on-e2b", "codex-sub")
+    assert raised.value.missing == {
+        "claude-api-on-e2b": ["canary", "primary"],
+        "codex-sub": ["other"],
+    }
     assert "'claude-api-on-e2b' (canary, primary)" in str(raised.value)
     assert "'codex-sub' (other)" in str(raised.value)
 
@@ -947,6 +974,6 @@ async def test_sync_reports_a_lane_with_no_runtime_beside_a_missing_one(
     with pytest.raises(RuntimeBindingInvalid) as raised:
         await check_runtime_bindings(async_session, organization_id, configs)
 
-    assert raised.value.missing == ("ghost-rt",)
+    assert list(raised.value.missing) == ["ghost-rt"]
     assert "'ghost-rt'" in str(raised.value)
     assert "The process 'bare' names no runtime" in str(raised.value)

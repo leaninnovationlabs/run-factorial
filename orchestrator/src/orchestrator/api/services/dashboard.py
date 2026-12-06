@@ -56,6 +56,7 @@ from orchestrator.events.read_models import (
     ticket_step_costs,
     time_split,
     unmerged_spend,
+    week_start,
     week_summaries,
 )
 
@@ -93,11 +94,7 @@ def window_bounds(span: Span, as_of: datetime, first_admitted_at: datetime | Non
     weeks = SPANS[span]
     if weeks is None:
         return WindowBounds(since=first_admitted_at, previous_since=None, clipped=False)
-    today = as_of.astimezone(UTC)
-    week0 = datetime(today.year, today.month, today.day, tzinfo=UTC) - timedelta(
-        days=today.weekday()
-    )
-    since = week0 - timedelta(weeks=weeks)
+    since = week_start(as_of) - timedelta(weeks=weeks)
     if since < first_admitted_at:
         return WindowBounds(since=first_admitted_at, previous_since=None, clipped=True)
     previous = since - (as_of - since)

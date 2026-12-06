@@ -1,7 +1,9 @@
 import { useTicketIssue } from "../../api/queries";
-import type { StepRun, TicketDetail } from "../../api/types";
-import { type ForgeHost, forgeName, issueHref, pullHref, pullNoun } from "../../forge";
+import type { StepRun, TicketDetail, TrackerDisplay } from "../../api/types";
+import { type ForgeHost, forgeName, pullHref, pullNoun, ticketHref } from "../../forge";
+import { plural, resetDateText, resetText } from "../../format";
 import type { TicketCondition } from "../../status";
+import { capitalized, ticketLabel } from "../../ticketKey";
 import { Code, cx, SectionMessage } from "../ui";
 import { GateConflict } from "./GateConflict";
 
@@ -22,6 +24,7 @@ export function TicketMessages({
   gatePr,
   gatePrHref,
   repo,
+  tracker,
   forge,
   onRequeue,
   onOpenTerminal,
@@ -40,7 +43,8 @@ export function TicketMessages({
   /** When the API observed the MR/PR directly, use its URL instead of synthesizing one. */
   gatePrHref?: string | null;
   repo: string | undefined;
-  forge?: ForgeHost;
+  tracker: TrackerDisplay | null;
+  forge: ForgeHost;
   onRequeue: () => void;
   /** Opens the parked run's terminal, where Resume is. */
   onOpenTerminal?: () => void;
@@ -103,31 +107,57 @@ export function TicketMessages({
       wait.runtime_id === null
         ? undefined
         : [{ text: "Open the runtime", to: `/runtimes/${wait.runtime}` }];
+    const isBilling = wait.scope === "billing";
+    const isCredit = wait.scope === "credit";
+    const monthReset = resetDateText(wait.resets_at);
     const unavailable = wait.limit === 0;
+    const isCompute = wait.scope === "compute" && !unavailable;
+    const reset = resetText(wait.resets_at);
     messages.push(
-      <SectionMessage
-        key="sandbox"
-        appearance={unavailable ? "warning" : "information"}
-        actions={open}
-      >
-        {unavailable
-          ? "The Factorial-managed key is not available to this organization. Store your own sandbox key on the runtime."
-          : wait.scope === "pool"
-            ? "Waiting for a sandbox. The Factorial-managed key is at its limit for all organizations."
-            : `Waiting for a sandbox. The Factorial-managed key runs ${wait.limit} at a time.`}
-      </SectionMessage>,
+      isBilling ? (
+        <SectionMessage
+          key="sandbox"
+          appearance="warning"
+          actions={[{ text: "See usage", to: "/usage" }]}
+        >
+          Waiting for a subscription. This organization has no active trial or subscription. An
+          owner can subscribe to start new work.
+        </SectionMessage>
+      ) : isCredit ? (
+        <SectionMessage key="sandbox" appearance="warning" actions={open}>
+          {unavailable
+            ? "The Factorial Managed Key isn't available on this deployment. Use your own Model Provider key on the runtime."
+            : `Waiting for model credit: this month's $${wait.limit} model credit on the Factorial Managed Key is used.${monthReset ? ` It starts by itself on ${monthReset}.` : ""} To continue now, use your own Anthropic key on the runtime.`}
+        </SectionMessage>
+      ) : (
+        <SectionMessage
+          key="sandbox"
+          appearance={unavailable ? "warning" : "information"}
+          actions={isCompute ? [{ text: "See usage", to: "/usage" }] : open}
+        >
+          {unavailable
+            ? "The Factorial Managed Key is not available to this organization. Store your own Sandbox Provider key on the runtime."
+            : isCompute
+              ? `Waiting for compute time. This organization used its ${plural(wait.limit, "hour")} for the week.${reset ? ` Work starts again on ${reset}.` : ""}`
+              : wait.scope === "pool"
+                ? "Waiting for a sandbox. The Factorial Managed Key is at its limit for all organizations."
+                : `Waiting for a sandbox. The Factorial Managed Key runs ${wait.limit} at a time.`}
+        </SectionMessage>
+      ),
     );
   }
   if (ticketWide && exited && issue.data?.state === "closed") {
-    const { repo: issueRepo, number } = issue.data;
+    const issueKey = issue.data.key;
+    const issueHref = ticketHref(issueKey, tracker);
+    const noun = tracker?.ticket_noun ?? "issue";
     messages.push(
       <SectionMessage
         key="closed"
         appearance="information"
-        title="The issue is closed"
-        actions={[{ text: "Open issue", href: issueHref(issueRepo, String(number), forge) }]}
+        title={`The ${noun} is closed`}
+        actions={issueHref ? [{ text: `Open ${noun}`, href: issueHref }] : []}
       >
-        Issue #{number} is closed on {host}. Reopen it to re-enter.
+        {`${capitalized(noun)} ${ticketLabel(issueKey)} is closed on ${tracker?.name ?? host}. Reopen it to re-enter.`}
       </SectionMessage>,
     );
   }
@@ -180,7 +210,7 @@ export function TicketMessages({
           {gatePr
             ? `${noun} #${gatePr} needs a person's decision before the ticket moves on.`
             : "This step needs a person's decision before the ticket moves on."}
-          {gateRun && <GateConflict ticketId={ticket.id} run={gateRun} />}
+          {gateRun && <GateConflict ticketId={ticket.id} run={gateRun} forge={forge} />}
         </SectionMessage>,
       );
     }
@@ -198,7 +228,7 @@ export function TicketMessages({
         actions={actions}
       >
         The agent says the work of <Code>{awaitingReview.step}</Code> is ready. Read it, then press
-        Approve to move the ticket on, or answer the agent to ask for changes.
+        Approve Output to move the ticket on, or answer the agent to ask for changes.
       </SectionMessage>,
     );
   } else if (stepWide && condition === "waiting_human") {
@@ -210,8 +240,8 @@ export function TicketMessages({
         actions={onOpenTerminal ? [{ text: "Open terminal", onClick: onOpenTerminal }] : undefined}
       >
         The agent waited for an answer and nobody answered, so its session paused. Answer in the
-        terminal and press Resume session, or remove the <Code>factorial:waiting</Code> label from
-        the issue.
+        terminal and press Open session, or remove the <Code>factorial:waiting</Code> label from the
+        issue.
       </SectionMessage>,
     );
   }

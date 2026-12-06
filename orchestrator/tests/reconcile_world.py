@@ -10,21 +10,28 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar, Final
+from typing import Any, ClassVar, Final, Literal, cast
 from uuid import uuid4
 
+import pytest
 from pydantic import SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.expression import text as sql_text
 
+from orchestrator.adapters.bindings import Bindings, ProjectBindings, TrackerPort
+from orchestrator.adapters.display import HostDisplay
+from orchestrator.adapters.people import IDENTITY, TRACKER_USERS_KEY
+from orchestrator.adapters.registry import host_registries
 from orchestrator.api.services.organizations import default_organization_id
 from orchestrator.config import AgentManifest, McpServerManifest, ProcessConfig
 from orchestrator.db.models import (
     Event,
+    Organization,
     ProcessVersion,
     Project,
     Runtime,
+    StepKind,
     StepRun,
     StepRunStatus,
     Ticket,
@@ -42,6 +49,7 @@ from orchestrator.factorial import (
 from orchestrator.github import (
     BLOCKED_LABELS,
     LABEL_EXIT,
+    LABEL_INTERRUPTED,
     BranchState,
     CheckRunState,
     IssueState,
@@ -53,6 +61,7 @@ from orchestrator.github import (
 )
 from orchestrator.github.client import GitHubClient, RunToken
 from orchestrator.github.contents import ComparedFile, Comparison, RepoContents
+from orchestrator.github.host import GitHubTracker
 from orchestrator.github.media import Fetched, ItemRef, MediaRef, Unavailable, media_refs
 from orchestrator.github.state import (
     CommentState,
@@ -61,11 +70,14 @@ from orchestrator.github.state import (
     ReviewState,
     ReviewVerdict,
 )
+from orchestrator.gitlab.host import GitLabForge
 from orchestrator.secrets.store import put
+from orchestrator.settings import ManagedSandbox
 from orchestrator.worker.context import ProjectGitHub, ReconcileDeps, SessionPolicy
 from orchestrator.worker.parked import ParkedListings
 from orchestrator.worker.reconcile import reconcile_ticket
 from orchestrator.worker.runtime_adapters import RuntimeAdapters, load_runtime_by_slug
+from orchestrator.worker.tick_context import _Tick
 from runtime.contract import (
     IdleReason,
     InspectPhase,
@@ -86,6 +98,7 @@ from runtime.contract import (
     TerminalTarget,
     UnknownRunError,
 )
+from tests.tracker_fakes import GITLAB_ORIGIN, GitLabApi, IssueBook
 
 START = datetime(2026, 8, 19, 12, 0, tzinfo=UTC)
 #: The App's own bot login, for the comment predicates' and comment-inputs' author fence.
@@ -661,6 +674,9 @@ class FakeGitHub:
 
     repo: str
     issue: IssueState
+    #: The ticket source's repository when it is not `repo`: the issue and its parked listing are
+    #: served only there, the code only at `repo`.
+    intake_repo: str | None = None
     branches: list[BranchState] = field(default_factory=list)
     pulls: list[PullRequestState] = field(default_factory=list)
     issue_comments: list[CommentState] = field(default_factory=list)
@@ -676,6 +692,8 @@ class FakeGitHub:
     #: What every PR's mergeability read answers; `mergeability_reads` counts the reads.
     mergeability: Mergeability = Mergeability.CLEAN
     mergeability_reads: int = 0
+    #: `PR number -> the login that merged it`; `merge_externally` writes here.
+    merged_by: dict[int, str] = field(default_factory=dict)
     approvals_bound_to_head: bool = True
     #: `login -> the repository role GitHub reports`; a login not listed has none.
     permissions: dict[str, RepoPermission] = field(default_factory=dict)
@@ -691,6 +709,8 @@ class FakeGitHub:
     #: for a parked ticket. Counted on the snapshot's `issue()`, not on `snapshot()` itself,
     #: because building the source is free and only the read costs GitHub anything.
     issue_reads: int = 0
+    #: `issue_reads` by the repository each read was served at.
+    issue_reads_by_repo: dict[str, int] = field(default_factory=dict)
     #: Snapshots that read anything but the issue: a parked re-check's cost, one per tick.
     repo_reads: int = 0
     #: `labelled_issues` calls, as (repo, label), so a test can prove one listing per tick.
@@ -709,14 +729,18 @@ class FakeGitHub:
     compare_error: Exception | None = None
     compare_calls: list[tuple[str, str]] = field(default_factory=list)
 
-    def snapshot(self, repo: str, issue_number: int) -> StateSource:
-        if repo != self.repo:
-            raise LookupError(f"no fake state for {repo!r}")
-        assert issue_number == self.issue.number
+    @property
+    def tickets_repo(self) -> str:
+        return self.intake_repo or self.repo
+
+    def snapshot(self, repo: str, key: str | None) -> StateSource:
+        if repo != (self.repo if key is None else self.tickets_repo):
+            raise LookupError(f"no fake state for {repo!r} with key {key!r}")
+        assert key is None or key == self.issue.key
         return _CountedIssue(
             self,
             SnapshotState(
-                repo=self.repo,
+                repo=repo,
                 issue_state=self.issue,
                 branch_states=tuple(self.branches),
                 pull_request_states=tuple(self.pulls),
@@ -730,13 +754,14 @@ class FakeGitHub:
                 review_verdicts_by_number=dict(self.verdicts),
                 permissions_by_login=dict(self.permissions),
                 check_runs_by_sha=dict(self.check_runs_by_sha),
+                merged_by_number=dict(self.merged_by),
             ),
         )
 
     async def labelled_issues(self, repo: str, label: str) -> tuple[IssueState, ...] | None:
         """The parked listing (decision 30): this one issue, if it carries `label`."""
         self.listing_calls.append((repo, label))
-        if self.listing_unavailable or repo != self.repo:
+        if self.listing_unavailable or repo != self.tickets_repo:
             return None if self.listing_unavailable else ()
         issue = self.listing_issue or self.issue
         return (issue,) if label in issue.labels else ()
@@ -795,7 +820,9 @@ class FakeGitHub:
 
     # --- what an agent would do, and what a human would do ------------------------------------
 
-    def deliver_spec(self, ticket: int) -> None:
+    def deliver_spec(self, ticket: str | int) -> None:
+        """The plan agent's branch and pull request for `ticket`, its key (`REF-12`) or, as most
+        tests pass it, its issue number."""
         self.branches.append(BranchState(name=f"spec/{ticket}-widget", sha="sha-1"))
         self.pulls.append(
             PullRequestState(
@@ -891,10 +918,16 @@ class FakeGitHub:
     def close_pr_unmerged(self) -> None:
         self.pulls = [replace(pr, state="closed", merged=False) for pr in self.pulls]
 
-    def merge_externally(self) -> None:
-        """A human merges outside the orchestrator — GitHub then reports the PR closed AND
-        merged, with any approvals frozen in review history."""
+    def merge_externally(self, by: str | None = "a-person") -> None:
+        """Someone merges outside the orchestrator — GitHub then reports the PR closed AND
+        merged, with any approvals frozen in review history. `by=None` is a merger the forge
+        did not report."""
         self.pulls = [replace(pr, state="closed", merged=True) for pr in self.pulls]
+        for pr in self.pulls:
+            if by is None:
+                self.merged_by.pop(pr.number, None)
+            else:
+                self.merged_by[pr.number] = by
 
     def add_issue_comment(
         self, author: str, body: str, created_at: str = "2026-08-19T12:00:00Z"
@@ -947,6 +980,8 @@ class _CountedIssue:
         if not self._read:
             self._read = True
             self.github.issue_reads += 1
+            by_repo = self.github.issue_reads_by_repo
+            by_repo[self.repo] = by_repo.get(self.repo, 0) + 1
         return await self.inner.issue()
 
     async def branches(self) -> Sequence[BranchState]:
@@ -990,6 +1025,10 @@ class _CountedIssue:
         self.github.mergeability_reads += 1
         return self.github.mergeability
 
+    async def pr_merged_by(self, number: int) -> str | None:
+        self._repo_read()
+        return await self.inner.pr_merged_by(number)
+
     @property
     def approvals_bound_to_head(self) -> bool:
         return self.github.approvals_bound_to_head
@@ -1000,57 +1039,111 @@ class _CountedIssue:
         return await self.inner.repo_permission(login)
 
 
+def _recorded(key: str) -> int | str:
+    return int(key) if key.isascii() and key.isdigit() else key
+
+
 @dataclass
 class RecordingProjector:
     """Records every mutation and applies it to the fake repo, so the next tick observes it."""
 
     github: FakeGitHub
     calls: list[tuple[str, Any]] = field(default_factory=list)
-    #: `(issue or PR number, body)` for each comment: `calls` keeps the body alone.
-    comments: list[tuple[int, str]] = field(default_factory=list)
+    #: `(issue or PR number, body)` for each comment, on the ticket or a pull request: `calls`
+    #: keeps the body alone. A numeric key is recorded as the number, as `close` records it.
+    comments: list[tuple[int | str, str]] = field(default_factory=list)
     #: `PR number -> the sha each merge_pr call was conditioned on`, in call order.
     merge_shas: dict[int, list[str | None]] = field(default_factory=dict)
     #: When set, `merge_pr` raises it instead of merging — GitHub declining the merge.
     refuse_merge: MergeRefused | None = None
+    #: `(method, repository)` for each write made through a view `at` a repository.
+    writes_by_repo: list[tuple[str, str]] = field(default_factory=list)
 
-    async def set_labels(self, issue_number: int, labels: Any) -> None:
+    def at(self, repo: str) -> RecordingWrites:
+        return RecordingWrites(self, repo)
+
+    async def set_labels(self, key: str, labels: Any) -> None:
         resolved = frozenset(labels)
         self.calls.append(("set_labels", resolved))
         self.github.issue = replace(self.github.issue, labels=resolved)
 
-    async def set_assignees(self, issue_number: int, logins: Any) -> None:
-        resolved = tuple(logins)
+    async def set_assignees(self, key: str, users: Any) -> None:
+        resolved = tuple(users)
         self.calls.append(("set_assignees", resolved))
         self.github.issue = replace(self.github.issue, assignees=resolved)
 
-    async def comment(self, issue_number: int, body: str) -> None:
+    async def comment(self, key: str, body: str) -> None:
         self.calls.append(("comment", body))
-        self.comments.append((issue_number, body))
+        self.comments.append((_recorded(key), body))
 
-    async def close_issue(self, issue_number: int) -> None:
-        self.calls.append(("close_issue", issue_number))
+    async def close(self, key: str) -> None:
+        self.calls.append(("close_issue", _recorded(key)))
         self.github.issue = replace(self.github.issue, state="closed")
+
+    async def comment_pr(self, number: int, body: str) -> None:
+        self.calls.append(("comment", body))
+        self.comments.append((number, body))
 
     async def merge_pr(
         self,
-        pr_number: int,
+        number: int,
         *,
         merge_method: Any = "squash",
         commit_title: str | None = None,
         sha: str | None = None,
     ) -> str:
-        self.merge_shas.setdefault(pr_number, []).append(sha)
+        self.merge_shas.setdefault(number, []).append(sha)
         if self.refuse_merge is not None:
             raise self.refuse_merge
-        self.calls.append(("merge_pr", pr_number))
+        self.calls.append(("merge_pr", number))
         self.github.pulls = [
-            replace(pr, merged=True, state="closed") if pr.number == pr_number else pr
+            replace(pr, merged=True, state="closed") if pr.number == number else pr
             for pr in self.github.pulls
         ]
         return "merge-sha"
 
     def kinds(self) -> list[str]:
         return [name for name, _ in self.calls]
+
+
+@dataclass(frozen=True)
+class RecordingWrites:
+    """A `RecordingProjector` addressed at one repository, as a tracker's or a forge's `writes`
+    hands it out: each write notes `(method, repo)`, then the recorder applies it."""
+
+    recorder: RecordingProjector
+    repo: str
+
+    def _noted(self, method: str) -> RecordingProjector:
+        self.recorder.writes_by_repo.append((method, self.repo))
+        return self.recorder
+
+    async def set_labels(self, key: str, labels: Any) -> None:
+        await self._noted("set_labels").set_labels(key, labels)
+
+    async def set_assignees(self, key: str, users: Any) -> None:
+        await self._noted("set_assignees").set_assignees(key, users)
+
+    async def comment(self, key: str, body: str) -> None:
+        await self._noted("comment").comment(key, body)
+
+    async def close(self, key: str) -> None:
+        await self._noted("close").close(key)
+
+    async def comment_pr(self, number: int, body: str) -> None:
+        await self._noted("comment_pr").comment_pr(number, body)
+
+    async def merge_pr(
+        self,
+        number: int,
+        *,
+        merge_method: Any = "squash",
+        commit_title: str | None = None,
+        sha: str | None = None,
+    ) -> str:
+        return await self._noted("merge_pr").merge_pr(
+            number, merge_method=merge_method, commit_title=commit_title, sha=sha
+        )
 
 
 @dataclass
@@ -1470,7 +1563,11 @@ class World:
     project_id: int
     ticket_id: int
     issue_number: int
+    #: The ticket's key as its tracker writes it: `str(issue_number)`, or `REF-12` on the
+    #: reference tracker.
+    key: str
     repo: str
+    #: The code; with GitHub's tracker, the issue too.
     github: FakeGitHub
     projector: RecordingProjector
     contract_github: RecordingContractGitHub
@@ -1492,13 +1589,17 @@ class World:
     media: FakeMedia
     #: What `deps.github_for` hands every project: the fakes above, with this world's bot login.
     project_github: ProjectGitHub
+    #: GitLab's API over `github`'s code, when GitLab is the code host.
+    gitlab: GitLabApi | None = None
 
     @property
     def observed_by(self) -> dict[str, Any]:
-        """`admit_project`'s view of the project through its GitHub."""
+        """`admit_project`'s view of the project through its GitHub, whose users are its
+        logins."""
         return {
             "state_source": self.project_github.state_source,
             "bot_login": self.project_github.bot_login,
+            "people": IDENTITY,
         }
 
     def use_github(self, **changes: Any) -> None:
@@ -1506,9 +1607,70 @@ class World:
         self.project_github = replace(self.project_github, **changes)
         self.deps = with_github(self.deps, self.project_github)
 
+    def use_tracker(self, **changes: Any) -> None:
+        """Answer the named properties of the project's tracker as given, from the next tick on."""
+        trackers, _ = host_registries(self.deps.github_for)
+        build = {**trackers, **self.deps.trackers}["github"]
+
+        async def tracker(session: AsyncSession, project: Project) -> Any:
+            inner = await build(session, project)
+            return None if inner is None else _TrackerOverride(inner, changes)
+
+        self.deps = replace(self.deps, trackers={**self.deps.trackers, "github": tracker})
+
     def mint_with(self, mint: Mint) -> None:
         """The project's run tokens come from `mint`, from the next tick on."""
         self.use_github(client=MintingClient(mint))
+
+    async def track_elsewhere(
+        self,
+        tracker_users: Mapping[str, str],
+        *,
+        bot_login: str | None = None,
+        max_assignees: int | None = None,
+    ) -> None:
+        """Read the ticket through a tracker that is not the code host, from the next tick on:
+        the world's own issue under the kind `nosuch`, which nothing installs, with `tracker_users`
+        as the project's map and the tracker's own bot when `bot_login` is given, holding at most
+        `max_assignees` when given. The code stays on GitHub."""
+
+        async def tracker(session: AsyncSession, project: Project) -> GitHubTracker | None:
+            github = await self.deps.github_for(session, project)
+            if github is None:
+                return None
+            if bot_login is not None:
+                github = replace(github, bot_login=bot_login)
+            inner = GitHubTracker(github, kind="nosuch")
+            if max_assignees is None:
+                return inner
+            return cast("Any", _TrackerOverride(inner, {"max_assignees": max_assignees}))
+
+        self.deps = replace(self.deps, trackers={**self.deps.trackers, "nosuch": tracker})
+        async with self.sessions() as session:
+            project = await session.get_one(Project, self.project_id)
+            project.settings = {
+                **project.settings,
+                "forge": "github",
+                TRACKER_USERS_KEY: dict(tracker_users),
+            }
+            source = await session.scalar(
+                select(TicketSource).where(TicketSource.project_id == self.project_id)
+            )
+            assert source is not None
+            source.kind = "nosuch"
+
+
+class _TrackerOverride:
+    """A tracker that answers `changes` and leaves everything else to the tracker it wraps."""
+
+    def __init__(self, inner: Any, changes: Mapping[str, Any]) -> None:
+        self._inner = inner
+        self._changes = changes
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._changes:
+            return self._changes[name]
+        return getattr(self._inner, name)
 
 
 #: `(repo, permissions) -> token`, as a test supplies a run-token mint.
@@ -1526,6 +1688,30 @@ class MintingClient(GitHubClient):
     async def mint_run_token(self, repo: str, permissions: Mapping[str, str]) -> RunToken:
         token = await self._mint(repo, permissions)
         return RunToken(token=SecretStr(token), expires_at=None, repo=repo)
+
+
+@dataclass(frozen=True, slots=True)
+class _MintingGitLabForge(GitLabForge):
+    """`GitLabForge` whose run credential comes from a test's mint: GitLab's is a project access
+    token, which the fake API does not issue, and so has nothing to revoke."""
+
+    mint: Mint | None = None
+
+    async def grant_run_secrets(
+        self,
+        repo: str,
+        run_id: int,
+        *,
+        now: datetime,
+        permissions: Mapping[str, str],
+    ) -> Mapping[str, SecretStr]:
+        del run_id, now
+        assert self.mint is not None
+        token = SecretStr(await self.mint(repo, permissions))
+        return {"GH_TOKEN": token, "GITLAB_TOKEN": token, "GIT_FORGE": SecretStr("gitlab")}
+
+    async def release_run_credential(self, repo: str, run_id: int) -> None:
+        del repo, run_id
 
 
 def with_github(deps: ReconcileDeps, github: ProjectGitHub | None) -> ReconcileDeps:
@@ -1572,11 +1758,31 @@ async def _build_world(
     runtimes: Mapping[str, tuple[str, FakeAdapter]] | None = None,
     agent_pins: dict[str, Any] | None = None,
     sessions: SessionPolicy = SWITCH_ON,
+    intake_repo: str | None = None,
+    tracker: TrackerPort | None = None,
+    tracker_ticket: tuple[str, str] = ("REF-12", "REF"),
+    forge: Literal["github", "gitlab"] = "github",
+    settings: Mapping[str, object] | None = None,
 ) -> World:
+    """`intake_repo` is the ticket source's repository when the issues live apart from the
+    code. With `tracker` the ticket is `tracker_ticket`, `(key, reference)`, on it, and the
+    project is active, as admission needs; the caller registers the tracker when it does not ship
+    (`reference_entry`), seeds the ticket, and passes the code host as `forge`. `settings` join
+    the project's own."""
+    assert tracker is None or intake_repo is None, "a tracker holds the tickets itself"
+    assert tracker is not None or forge == "github", "a GitHub issue's code host is GitHub"
     tag = uuid4().hex[:12]
     repo = f"acme/{tag}"
     config = config if config is not None else _process(f"proc-{tag}")
     issue_number = 12
+    key, ticket_ref = (
+        (str(issue_number), intake_repo or repo) if tracker is None else tracker_ticket
+    )
+    host_settings: dict[str, object] = {}
+    if tracker is not None:
+        host_settings["forge"] = forge
+    if forge == "gitlab":
+        host_settings["gitlab"] = {"base_url": GITLAB_ORIGIN}
     adapter = adapter_cls()
     if config.runtime is None:
         # Every process names a runtime: one the test did not choose is a host claude row that
@@ -1596,12 +1802,15 @@ async def _build_world(
             organization_id=organization_id,
             name=f"proj-{tag}",
             github_repo=repo,
-            settings={DEFAULT_KEY: config.name},
+            settings={DEFAULT_KEY: config.name, **host_settings, **(settings or {})},
+            active=tracker is not None,
         )
         session.add(project)
         await session.flush()
         source = TicketSource(
-            project_id=project.id, kind=TicketSourceKind.GITHUB, external_ref=repo
+            project_id=project.id,
+            kind=TicketSourceKind.GITHUB if tracker is None else tracker.kind,
+            external_ref=ticket_ref,
         )
         version = ProcessVersion(
             project_id=project.id,
@@ -1629,7 +1838,7 @@ async def _build_world(
             ticket = Ticket(
                 project_id=project.id,
                 ticket_source_id=source.id,
-                external_key=str(issue_number),
+                external_key=key,
                 process_version_id=version.id,
                 owner_at_admission=owner_at_admission,
                 current_step=config.entry.step,
@@ -1643,8 +1852,9 @@ async def _build_world(
 
     github = FakeGitHub(
         repo=repo,
+        intake_repo=intake_repo,
         issue=IssueState(
-            number=issue_number,
+            key=key,
             title="Add a widget",
             body="please add a widget",
             state="open",
@@ -1685,10 +1895,10 @@ async def _build_world(
     projector_repos: list[str] = []
 
     def choose_projector(repo_arg: str) -> Any:
-        # `repo_arg` is what the call site actually passed (`tick.project.github_repo`), so a
-        # test can prove the factory's own parameter is what flows through.
+        # `repo_arg` is what the call site actually passed (the tracker's reference or the code
+        # repository), so a test can prove the factory's own parameter is what flows through.
         projector_repos.append(repo_arg)
-        return projector
+        return projector.at(repo_arg)
 
     null_client = GitHubClient(None)
     project_github = ProjectGitHub(
@@ -1715,11 +1925,22 @@ async def _build_world(
         sessions=sessions,
     )
     deps = with_github(deps, project_github)
+    gitlab: GitLabApi | None = None
+    if forge == "gitlab":
+        # The code at `repo` on GitLab; its issues are another project's, which nothing reads.
+        gitlab = GitLabApi(IssueBook(repo=f"{repo}-issues"), code=github, code_repo=repo)
+        code_host = _MintingGitLabForge(gitlab.client(), mint=mint)
+
+        async def gitlab_forge(_session: AsyncSession, found: Project) -> GitLabForge | None:
+            return code_host if found.id == project_id else None
+
+        deps = replace(deps, forges={"gitlab": gitlab_forge})
     world = World(
         sessions=scope,
         project_id=project_id,
         ticket_id=ticket_id,
         issue_number=issue_number,
+        key=key,
         repo=repo,
         github=github,
         projector=projector,
@@ -1733,6 +1954,7 @@ async def _build_world(
         resolved_repos=resolved_repos,
         media=media,
         project_github=project_github,
+        gitlab=gitlab,
     )
     world.source_id = source_id  # type: ignore[attr-defined]
     return world
@@ -1751,6 +1973,48 @@ async def world_runtime_id(world: World) -> int:
         return (
             await session.execute(select(Runtime.id).where(Runtime.slug == content["runtime"]))
         ).scalar_one()
+
+
+async def on_managed_hours(
+    world: World, hours: int | None, *, used: int = 0, own_key: bool = False
+) -> None:
+    """Put the world's runtime in a sandbox on the managed key (its own with `own_key`), in an
+    organization of its own whose week allows `hours` and has used `used`. After the spawn: the
+    run keeps the adapter it was spawned on."""
+    runtime_id = await world_runtime_id(world)
+    slug = f"org-{uuid4().hex[:10]}"
+    async with world.sessions() as session:
+        organization = Organization(slug=slug, name=slug, updated_by="test")
+        session.add(organization)
+        await session.flush()
+        for model, row_id in ((Project, world.project_id), (Runtime, runtime_id)):
+            await session.execute(
+                update(model).where(model.id == row_id).values(organization_id=organization.id)
+            )
+        key = {} if own_key else {"sandbox_key": "managed"}
+        await session.execute(
+            update(Runtime)
+            .where(Runtime.id == runtime_id)
+            .values(details={"isolation": "e2b", **key})
+        )
+        for hour in range(used):
+            ended = world.clock() - timedelta(hours=hour)
+            session.add(
+                StepRun(
+                    ticket_id=world.ticket_id,
+                    step_name="spent",
+                    kind=StepKind.AGENT,
+                    attempt=hour + 1,
+                    status=StepRunStatus.SUCCEEDED,
+                    started_at=ended - timedelta(hours=1),
+                    ended_at=ended,
+                    sandbox_key="managed",
+                )
+            )
+    world.deps = replace(
+        world.deps,
+        managed_sandbox=ManagedSandbox(api_key=SecretStr("e2b_managed"), weekly_hours=hours),
+    )
 
 
 async def interactive_world(
@@ -1931,7 +2195,7 @@ async def store_secret(world: World, name: str, value: str) -> None:
 async def advance_to_gate(world: World, **result: Any) -> None:
     """plan spawns → plan succeeds and is accepted → the ticket sits on `spec_gate`."""
     await run_tick(world)  # spawn
-    world.github.deliver_spec(world.issue_number)
+    world.github.deliver_spec(world.key)
     world.adapter.complete(RunStatus.SUCCEEDED, **result)
     await run_tick(world)  # accept + advance
     await run_tick(world)  # open the gate
@@ -1967,6 +2231,18 @@ def _remove_blocked_label(world: World) -> None:
 def add_label(world: World, label: str) -> None:
     """A human's edit on GitHub — never through `world.projector`, which is the loop's pen."""
     world.github.issue = replace(world.github.issue, labels=world.github.issue.labels | {label})
+
+
+def name_forge(monkeypatch: pytest.MonkeyPatch, display: HostDisplay) -> None:
+    """Every tick reads its forge as `display`'s host, as a GitLab project's tick does."""
+    bound = _Tick.host
+
+    def host(tick: _Tick) -> ProjectBindings:
+        found = bound(tick)
+        forge: Any = found.forge
+        return replace(found, bindings=Bindings(found.tracker, replace(forge, display=display)))
+
+    monkeypatch.setattr(_Tick, "host", host)
 
 
 def remove_label(world: World, label: str) -> None:
@@ -2016,6 +2292,23 @@ async def exited_via_label(world: World) -> None:
     add_label(world, LABEL_EXIT)
     await run_tick(world)
     assert (await ticket_row(world)).status == TicketStatus.EXITED
+
+
+async def interrupt_then_release(world: World) -> None:
+    """A dashboard stop of the world's one run, a tick that parks it, and the label's removal
+    that releases it: the next tick resumes the run's own session."""
+    (run,) = await step_runs(world)
+    async with world.sessions() as session:
+        await append(
+            session,
+            type=EventType.INTERRUPT_REQUESTED,
+            project_id=world.project_id,
+            ticket_id=world.ticket_id,
+            step_run_id=run.id,
+            requested_via="dashboard",
+        )
+    await run_tick(world)
+    remove_label(world, LABEL_INTERRUPTED)
 
 
 @dataclass
@@ -2079,6 +2372,10 @@ class _RaisingStateSource:
         self._trip("pr_mergeability")
         return await self.inner.pr_mergeability(number)
 
+    async def pr_merged_by(self, number: int) -> str | None:
+        self._trip("pr_merged_by")
+        return await self.inner.pr_merged_by(number)
+
     @property
     def approvals_bound_to_head(self) -> bool:
         return self.inner.approvals_bound_to_head
@@ -2092,8 +2389,8 @@ def _fail_observation(world: World, *methods: str) -> None:
     """From the next snapshot on, the named `StateSource` reads raise the 403 shape."""
     failing = frozenset(methods)
 
-    def snapshot(repo: str, issue_number: int) -> StateSource:
-        return _RaisingStateSource(world.github.snapshot(repo, issue_number), failing)
+    def snapshot(repo: str, key: str | None) -> StateSource:
+        return _RaisingStateSource(world.github.snapshot(repo, key), failing)
 
     world.use_github(state_source=snapshot)
 

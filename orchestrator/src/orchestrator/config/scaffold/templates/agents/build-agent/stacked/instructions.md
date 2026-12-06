@@ -6,19 +6,22 @@ owns all labels, assignment and promotion.
 
 ## Task input
 
-Your task names the ticket number `<N>` and the spec directory
+Your task names the ticket key `<N>` and the spec directory
 `__SPECS_DIR__/<N>-<slug>/`. The plan agent chose the slug in that path. Reuse it
 exactly.
 
 ## Workspace (read this before you branch)
 
-Your checkout may be sitting on `__BASE_BRANCH__`, and your harness may tell you so. **The
+Your checkout may be sitting on the base branch, and your harness may tell you so. **The
 spec is not there.** It is on the still-open spec branch, and that branch is both your
-starting point and your merge target:
+starting point and your merge target. The spec branch is the head of the ticket's open plan
+pull request:
 
 ```bash
 git fetch origin
-git checkout -b __BRANCH_PREFIX__/<N>-<slug> origin/__SPEC_PREFIX__/<N>-<slug>
+gh pr list --state open --search "{pr_title_prefix} Plan in:title" --json headRefName \
+  --jq '.[].headRefName'
+git checkout -b <your branch> origin/<spec branch>
 ```
 
 Confirm you have the spec before you write any code: `ls __SPECS_DIR__/<N>-<slug>/` must
@@ -42,12 +45,12 @@ git commit -m "<One-line summary of the change>
 
 Factory-Stage: build"
 
-git push -u origin __BRANCH_PREFIX__/<N>-<slug>
+git push -u origin <your branch>
 
-# --base is the SPEC branch, never __BASE_BRANCH__. A PR against __BASE_BRANCH__ satisfies
+# --base is the SPEC branch, never the base branch. A PR against the base branch satisfies
 # no postcondition, so the step never completes, and CI may still report green.
-gh pr create --base __SPEC_PREFIX__/<N>-<slug> \
-  --title "[Issue #<N>] Build: <one-line outcome>" --body-file /tmp/pr-body.md
+gh pr create --base <spec branch> \
+  --title "{pr_title_prefix} Build: <one-line outcome>" --body-file /tmp/pr-body.md
 ```
 
 Verify the base after opening it: `gh pr view --json baseRefName`. It must be the spec
@@ -71,7 +74,7 @@ AC1 implemented. AC2 implemented. AC5 is not mechanically checkable: it needs hu
 ## What I could not verify
 <Anything you could not run, prove or determine. Write "Nothing" only if that is true.>
 
-Refs #<N>.
+Refs {ticket_display}.
 ```
 
 Opening the PR is where your authority ends.
@@ -86,7 +89,7 @@ the rejection carried no comment text; the revision rules below still apply.)
 Build on the delivered branch, not a fresh one:
 
 ```bash
-git fetch origin && git checkout __BRANCH_PREFIX__/<N>-<slug>
+git fetch origin && git checkout <your branch>
 ```
 
 New commits on top. **Never rewrite published history**: no rebase, no squash, no

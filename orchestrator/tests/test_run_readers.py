@@ -40,6 +40,8 @@ HISTORY: Final[dict[str, str]] = {
     "mcp_server/tools/tickets.py:_admitted": (
         "run history; its current run comes from refs.current_run"
     ),
+    "billing/compute.py:sandbox_seconds": "sandbox hours; a redo refunds nothing (decision 102)",
+    "billing/credit.py:used_breakdown": "the Claude credit; a redo refunds nothing (decision 105)",
     "events/read_models.py:_span_runs": _SPEND,
     "events/read_models.py:_ticket_estimated": _SPEND,
     "events/read_models.py:_ticket_runs": _SPEND,
@@ -47,7 +49,13 @@ HISTORY: Final[dict[str, str]] = {
     "events/read_models.py:cost_per_ticket": _SPEND,
     "events/read_models.py:delivery_metrics": _SPEND,
     "events/read_models.py:done_ticket_cost": _SPEND,
+    "events/read_models.py:factory_overview": (
+        "its own read is the minutes a ticket has spent, every run included (deviation 10); "
+        "the attempt it shows comes from _current_attempt, which reads current runs"
+    ),
+    "events/read_models.py:project_costs": _SPEND,
     "events/read_models.py:project_spend": _SPEND,
+    "events/read_models.py:projects_usage": _SPEND,
     "events/read_models.py:run_extremes": _SPEND,
     "events/read_models.py:spend_by_outcome": _SPEND,
     "events/read_models.py:spend_by_ticket": _SPEND,
@@ -108,4 +116,6 @@ def test_every_run_reader_reads_current_runs_or_is_named_as_history() -> None:
 
 
 def test_the_history_list_names_only_readers_that_exist() -> None:
-    assert sorted(set(HISTORY) - set(_readers())) == []
+    # The billing package is private and may be absent.
+    named = {n for n in HISTORY if (SOURCE / "billing").exists() or not n.startswith("billing/")}
+    assert sorted(named - set(_readers())) == []

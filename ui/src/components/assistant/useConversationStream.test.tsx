@@ -240,6 +240,7 @@ describe("useConversationStream", () => {
       connected: false,
       gone: false,
       loaded: false,
+      refresh: expect.any(Function),
     });
   });
 });

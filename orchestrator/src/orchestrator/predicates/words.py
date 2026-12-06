@@ -12,6 +12,7 @@ starting with spec/12-".
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
@@ -28,7 +29,7 @@ from orchestrator.config.conditions import (
 )
 from orchestrator.config.templates import expand, globbed
 
-__all__ = ["branch_phrase", "describe", "need", "ref"]
+__all__ = ["branch_phrase", "describe", "need", "predicate_args", "ref"]
 
 
 def ref(text: str) -> str:
@@ -77,9 +78,9 @@ def _approval(head: str, base: str, by: str = "") -> tuple[str, str]:
 _WORDS: Final[Mapping[str, Callable[..., tuple[str, str]]]] = MappingProxyType(
     {
         "branch_exists": _the_branch,
-        "file_exists": lambda path, branch: (
-            f"{_file(path)} on {_branch(branch)}",
-            f"{_no_file(path)} on {_branch(branch)}",
+        "file_exists": lambda path, ref: (
+            f"{_file(path)} on {_branch(ref)}",
+            f"{_no_file(path)} on {_branch(ref)}",
         ),
         "pr_open": lambda head, base: (
             f"an open pull request from {_branch(head)} into {_branch(base)}",
@@ -94,13 +95,13 @@ _WORDS: Final[Mapping[str, Callable[..., tuple[str, str]]]] = MappingProxyType(
             f"a change request on the pull request from {_branch(head)}",
             f"no change request on the pull request from {_branch(head)}",
         ),
-        "ci_green": lambda branch: (
-            f"passing CI on {_branch(branch)}",
-            f"no passing CI on {_branch(branch)}",
+        "ci_green": lambda ref: (
+            f"passing CI on {_branch(ref)}",
+            f"no passing CI on {_branch(ref)}",
         ),
-        "ticket_label": lambda label: (
-            f"the {label} label on the issue",
-            f"no {label} label on the issue",
+        "ticket_label": lambda name: (
+            f"the {name} label on the issue",
+            f"no {name} label on the issue",
         ),
         "ticket_has_assignee": lambda: ("an assignee on the issue", "no assignee on the issue"),
         "issue_comment_contains": lambda marker: (
@@ -115,9 +116,9 @@ _WORDS: Final[Mapping[str, Callable[..., tuple[str, str]]]] = MappingProxyType(
             "a person's approval of this step in the dashboard",
             "no approval of this step in the dashboard",
         ),
-        "checklist_done": lambda path, branch: (
-            f"every task ticked in {_file(path)} on {_branch(branch)}",
-            f"an open task in {_file(path)} on {_branch(branch)}",
+        "checklist_done": lambda path, ref: (
+            f"every task ticked in {_file(path)} on {_branch(ref)}",
+            f"an open task in {_file(path)} on {_branch(ref)}",
         ),
     }
 )
@@ -129,6 +130,14 @@ if set(_WORDS) != set(PREDICATE_ARITY):
         "predicate words disagree with the arity table: "
         f"unworded: {sorted(set(PREDICATE_ARITY) - set(_WORDS)) or '-'}; "
         f"undeclared: {sorted(set(_WORDS) - set(PREDICATE_ARITY)) or '-'}"
+    )
+
+
+def predicate_args(name: str) -> tuple[str, ...]:
+    """The predicate's argument names, from its phrase; `?` marks an optional one."""
+    return tuple(
+        f"{p.name}?" if p.default is not inspect.Parameter.empty else p.name
+        for p in inspect.signature(_WORDS[name]).parameters.values()
     )
 
 

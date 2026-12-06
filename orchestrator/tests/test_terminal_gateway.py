@@ -58,10 +58,12 @@ from orchestrator.secrets import store
 from orchestrator.settings import (
     APP_PREFIX,
     AuthSettings,
+    GitHubAppSettings,
     ManagedSandbox,
     Settings,
     TerminalSettings,
 )
+from orchestrator.terminal import app as terminal_app
 from orchestrator.terminal.app import WS_PROTOCOL, SubstrateRelays, create_app
 from orchestrator.terminal.audit import ViewerAudit
 from orchestrator.terminal.connection import Gateway, Timing, Viewer
@@ -576,7 +578,7 @@ async def test_a_parked_session_with_no_shell_is_closed_4409(
         code, reason = await _closed(ws)
 
     assert code == CloseCode.PARKED
-    assert reason and "Resume" in reason
+    assert reason and "Open session" in reason
     assert tmux.clients() == 0
     assert await _events(maker, run.id) == []
 
@@ -1179,6 +1181,42 @@ async def _faked(
     run = await _seed(maker, target=target)
     async with _started(app) as running:
         yield running, run.id
+
+
+async def test_no_terminal_attaches_to_the_host_while_the_deployment_holds_its_app_key(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Attaching starts a tmux client on the host, and types into an agent there."""
+    relays = SubstrateRelays(host_refused=True)
+    target = TerminalTarget(substrate="host", socket="/tmp/unused", session=SESSION)
+    run: Any = None
+    async with maker() as session:
+        with pytest.raises(ValueError, match="own host"):
+            await relays.relay_for(session, run, target)
+        assert await SubstrateRelays().relay_for(session, run, target)
+
+
+async def test_the_gateway_refuses_the_host_when_its_settings_hold_the_app_key(
+    maker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[bool] = []
+
+    def relays(**options: Any) -> SubstrateRelays:
+        built.append(options["host_refused"])
+        return SubstrateRelays(**options)
+
+    monkeypatch.setattr(terminal_app, "SubstrateRelays", relays)
+    create_app(_settings(), maker)
+    app = GitHubAppSettings(
+        app_id="1",
+        slug="s",
+        private_key=SecretStr("-----BEGIN PRIVATE KEY-----"),
+        webhook_secret=SecretStr("w"),
+        client_id="c",
+        client_secret=SecretStr("s"),
+    )
+    create_app(_settings().model_copy(update={"github_app": app}), maker)
+    assert built == [False, True]
 
 
 async def test_the_displaced_holders_client_is_closed_before_the_takers_is_writable(

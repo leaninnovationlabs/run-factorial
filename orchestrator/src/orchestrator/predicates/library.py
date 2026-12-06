@@ -17,8 +17,9 @@ from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
+from orchestrator.adapters.labels import LABEL_PREFIXES, step_from_label
 from orchestrator.config.conditions import PREDICATE_ARITY
-from orchestrator.github.projector import CHANGE_REQUEST_MARKER, LABEL_PREFIXES, step_from_label
+from orchestrator.github.projector import CHANGE_REQUEST_MARKER
 from orchestrator.github.state import CheckRunState, PullRequestState
 from orchestrator.predicates.globs import matches_path, matches_ref, resolve_refs, sole_ref
 

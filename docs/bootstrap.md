@@ -31,9 +31,10 @@ again, and tickets already in flight keep reconciling.
 3. You need a GitHub App installed on the target repository's owner, or a token that can reach
    the repository. Step 1 connects the project with one of them.
 4. The repository must hold at least one process file — `.factorial/processes/process-<name>.yaml`
-   — **on its `factorial` branch**. Step 1a creates that branch from the default branch's config
-   folder. A repository still keeping one at `.factorial/process.yaml` is read as a single lane
-   under that file's own `name:`, and keeps working; what it may not have is both.
+   — **on its `factorial` branch**. Step 1a creates that branch. The branch starts empty, and
+   templates or the editor fill it. Config on the default branch is not read or copied.
+5. The organization must have a runtime whose credential is connected, or Step 1 answers 409.
+   Items 1 and 2 of Step 3 create the runtime and store its key; do them first.
 
 Set three shell variables. Every command below uses them.
 
@@ -87,8 +88,10 @@ The project starts **inactive**. A `name` that already exists in the organizatio
 
 Every GitHub read and write of the project, and every run token, uses the project's own
 connection. Without one the project is not ready, and the worker holds its tickets. Open
-**Project settings → Ticket source** and connect with an App (App ID, private key, webhook
-secret) or a token, or call the route:
+**Project settings → Git source** and connect with an App (App ID, private key, webhook
+secret) or a token, or call the route. Where the deployment offers its own App, **Factorial GitHub
+App** there needs a GitHub sign-in and nothing pasted. Only a person signed in to the dashboard can
+choose it: the API token proves no repository.
 
 ```bash
 curl -sS -X PUT "$SF/api/projects/$PID/github-connection" \
@@ -111,30 +114,23 @@ review comment, Push and Check suite (on an App, under **Permissions & events**)
 Open the project's **Process config** page, under **Project settings**. If the repository has no
 `factorial` branch, the page shows a gallery of starting points:
 
-- **From `<default branch>`** shows when the default branch has a config folder. Press
-  **Import `<default branch>`'s config**. It copies that folder unchanged and syncs it.
 - **A template**, for example **Simple template**. A template names no runtime. Select one in
   **Runtime** beside **Import process template**, then press that button. The import makes the
   branch and commits each process of the template with that runtime. If the project does
   not allow the runtime yet, the button says `Permit <slug> and import`, and the import allows
-  it after the commits. If the project has no synced lane, the branch is empty. If it has synced
-  lanes, the branch is a copy of the default branch's config folder, so that those lanes stay at
-  the next sync.
+  it after the commits. The branch starts empty. If the project has synced lanes, the page
+  shows a warning: those lanes retire at the next sync.
 
 Select a card to see its processes, their agents and their skills. After the import, open a
 process in the editor to change it. Or call the route:
 
 ```bash
 curl -sS -X POST "$SF/api/projects/$PID/config-branch" -H "Authorization: Bearer $TOK"
-curl -sS -X POST "$SF/api/projects/$PID/config-branch" -H "Authorization: Bearer $TOK" \
-  -H "Content-Type: application/json" -d '{"from": "empty"}'
 ```
 
-A 201 returns `{"branch": "factorial", "sha": "<sha>"}`. The commit has no parent. Without a
-body, its tree holds only the config folder as it is at the default branch head. If the default
-branch has no config folder, the tree holds only `.factorial/README.md`. With
-`{"from": "empty"}`, the tree holds only `.factorial/README.md`, and the process builder commits
-the first process to it. A 409 means the branch exists already, or a `factorial/...` branch
+A 201 returns `{"branch": "factorial", "sha": "<sha>"}`. The route takes no body. The commit has
+no parent, and its tree holds only `.factorial/README.md`. The process builder commits the first
+process to it. A 409 means the branch exists already, or a `factorial/...` branch
 blocks it: delete those branches first. A 503 means the project has no GitHub connection.
 
 Do not make the `factorial` branch by hand. Sync refuses a commit that the orchestrator did not
@@ -218,9 +214,16 @@ curl -sS -X PUT "$SF/api/projects/$PID/ticket-source" \
   -d '{"kind": "github", "external_ref": "<owner>/<repo>"}'
 ```
 
-This is an upsert. One project has one ticket source.
+This is an upsert. One project has one ticket source. While the project has an open ticket, a
+change to `kind` or `external_ref` answers 409, because an open ticket reads its issue where the
+source points. A change only to the letter case of `external_ref` is not a change. A change
+that is accepted quarantines each exited ticket of the project, so that
+it cannot re-enter on an issue of the new repository. Nothing is written to either repository.
+Done tickets do not change.
 
 For GitLab, send `"kind": "gitlab"` and put the `group/project` path (nested groups allowed) in `external_ref`.
+The ticket source must be on the host of the project's Git source, or the call answers 422. For
+a GitLab project, the create call in Step 1 must carry `"forge": "gitlab"` in `settings`.
 The procedure is otherwise the same; see `docs/gitlab.md`.
 
 ### Ticket source against `github_repo` — [Reference]
@@ -232,11 +235,126 @@ repository.
 `webhook_secret_ref` is **inert — do not rely on it.** It holds the *name* of a secret row,
 never a value, and it is written by `PUT /ticket-source`, stored on the row, and surfaced in the
 dashboard — and read by nothing. The webhook handler verifies against the webhook secret of the
-project's GitHub connection (`api/routes/webhooks.py`). Leave it unset.
+project's GitHub connection, or the deployment's for its own App (`api/routes/webhooks.py`). Leave
+it unset.
 
 Webhooks are only a wake-up signal in any case, so getting this wrong costs latency, not
 correctness — a dropped or duplicated delivery cannot corrupt state, because polling is the
 authority.
+
+## A Jira Data Center ticket source — [Procedure]
+
+A project can keep its tickets as issues in one project on Jira Data Center or Jira Server, 11.3
+or later, while its code stays on GitHub or GitLab. Do these steps in place of Step 2. `ABC` is
+the Jira project key, and `https://jira.example.com` is the address people open Jira at.
+Factorial does not connect to Jira Cloud.
+
+1. **The Jira user.** Make a Jira user for Factorial, and use it for nothing else. In project
+   `ABC`, give it these permissions: Browse Projects, Create Issues, Edit Issues, Assign Issues,
+   Transition Issues and Add Comments. Do not give it access to other projects. Everything
+   Factorial writes in Jira has this user as its author.
+2. **The token.** Log in to Jira as that user, and make a personal access token under
+   **Profile > Personal Access Tokens**. A Jira administrator can cap how long a token lives; the
+   cap is 365 days by default. Before the token expires, make a new one and do step 4 again.
+   After it expires, the project's readiness shows the `tracker` row as blocked.
+3. **The source.** Set the ticket source:
+
+   ```bash
+   curl -sS -X PUT "$SF/api/projects/$PID/ticket-source" \
+     -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+     -d '{"kind": "jira", "external_ref": "ABC"}'
+   ```
+
+4. **The connection.** Save the base URL, the token and a webhook secret. The base URL includes
+   the context path when Jira has one, such as `https://example.com/jira`. The webhook secret is
+   a long random string that you make. When a private certificate authority signed Jira's HTTPS
+   certificate, also give that authority's PEM certificate as `ca_pem`.
+
+   ```bash
+   curl -sS -X PUT "$SF/api/projects/$PID/tracker-connection" \
+     -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+     -d '{"settings": {"base_url": "https://jira.example.com",
+                       "ca_pem": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"},
+          "values": {"JIRA_ACCESS_TOKEN": "<token>", "JIRA_WEBHOOK_SECRET": "<random string>"}}'
+   ```
+
+   Before it stores anything, Factorial asks Jira whether the site is Data Center and which user
+   the token belongs to. The call answers 422 and stores nothing when Jira refuses the token,
+   when the site is Jira Cloud, or when Factorial does not trust Jira's certificate. Two more
+   settings are optional: `issue_type`, the type of an issue Factorial opens (`Task` when
+   absent), and `close_transition` (see the facts below). On a multi-organization deployment the
+   base URL must use https and a public address.
+5. **The webhook.** A Jira administrator registers it under
+   **Administration > System > Advanced > WebHooks**:
+   - URL: the `webhook_url` that `GET /api/projects/$PID/tracker-connection` gives.
+   - JQL filter: `project = ABC`.
+   - Events: issue created, updated and deleted. Leave the comment events off (see the facts
+     below).
+   - Secret: the `JIRA_WEBHOOK_SECRET` of step 4.
+6. **The people.** Give each code-host login that a process names its Jira username.
+   `GET /api/projects/$PID/tracker-users/search?q=<part of a name>` finds one.
+
+   ```bash
+   curl -sS -X PATCH "$SF/api/projects/$PID/tracker-users" \
+     -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+     -d '{"set": {"<login>": "<username>"}}'
+   ```
+
+7. **The live check.** Before the first real ticket, check these on the site. Factorial's tests
+   cannot prove them, because its test site is built from the same assumptions.
+   - `curl -H "Authorization: Bearer <token>" https://jira.example.com/rest/api/2/myself`
+     answers with the user's `name`.
+   - `/rest/api/2/mypermissions?projectKey=ABC` gives `"havePermission": true` for the six
+     permissions of step 1.
+   - `/rest/api/2/user/assignable/search?project=ABC&username=<part of a name>` finds the
+     person.
+   - The deployment reaches the base URL. A Jira on a private network needs a network path from
+     the deployment first.
+   - After the first step runs, the readiness `tracker` row is ok. A comment that Factorial
+     posted, such as a pull request's announcement, shows its bold text, links and code as
+     written, with no stray backslash, brace or `&#` entity. An image attached to the issue
+     reaches the run through its step's `ticket_body` input. Jira's webhook log
+     shows no failure for Factorial's `202` answer; if it does, report it, because polling then
+     finds each change only at the next poll.
+
+### Jira Data Center facts — [Reference]
+
+- **Basic auth is off.** Jira 11 turns basic authentication off by default, so Factorial sends
+  the personal access token as a Bearer token and asks for no password.
+- **Comment events.** Jira does not apply a webhook's JQL filter to comment events (its known
+  issue JRA-59980), so a webhook with comment events wakes Factorial for comments in every
+  project. A new comment already fires `jira:issue_updated`, so issue events are enough.
+  Factorial still accepts comment events, so a webhook made for all events works too.
+- **Agents cannot reach the issue.** A Jira issue is never in the code repository, so a run gets
+  no path to it (tech-stack decision 112): `factorial-ticket` refuses, and the agent has only
+  what its step declares in `inputs:`. Declare `ticket_body`, and `ticket_comments` when the
+  conversation matters, on each step whose agent needs the issue. The run cannot deliver a step
+  whose postcondition waits for the agent's own comment on the issue (`issue_comment_contains`):
+  only Factorial writes to Jira, and the predicate counts only its comments.
+- **Issue, not work item.** Data Center calls a ticket an issue, and the dashboard does the same
+  for a Jira project.
+- **Reachability.** Factorial calls Jira at the base URL, and Jira calls Factorial only through
+  the webhook. When the webhook cannot reach Factorial, polling still finds every change, later.
+- **Closing.** A merge closes no Jira issue, so the process's terminal step closes it. Factorial
+  reads the issue's transitions and takes one that leads to a status in the Done category: the
+  one `close_transition` names when it is available, and otherwise the first that asks for no
+  field but a resolution. It sets the resolution `Done`, or the first resolution the transition
+  allows. When no such transition is available, the close fails with a 409 that names the
+  current status. Set `close_transition` when the workflow has more than one way to a done
+  status and the first is the wrong one.
+- **One assignee.** A Jira issue holds one assignee. When an `assign` names more than one login,
+  the issue gets the first one that has an entry in `tracker_users`.
+- **Labels.** Jira makes a label the first time an issue carries it, so Step 6 defines nothing
+  for a Jira project. A label holds no space and at most 255 characters. Data Center keeps no
+  list of labels, so the dashboard offers the labels that the project's issues carry.
+- **Comments.** Each comment Factorial writes is internal (the `sd.public.comment` property). On
+  a Jira Service Management project it stays out of the customer portal; elsewhere the property
+  has no effect. Factorial writes Jira's wiki markup, and never a mention, an image, an
+  attachment link or a macro other than code, noformat and quote.
+- **Notifications.** Jira emails an issue's watchers on each change, label changes included, and
+  Factorial changes labels at each step. A Jira administrator can leave the Factorial user's
+  changes out of the project's notification scheme. Factorial does not ask Jira to send no
+  email: Jira ignores that request unless the caller is an administrator.
 
 ---
 
@@ -342,7 +460,7 @@ to `factorial` and press **Sync config**.
    `simple` lane and the `test-agent` that only that lane names. The template needs nothing set
    up outside the repository. A Runtime,
    the previews and the MCP server are examples in comments, and the MCP server file is
-   `mcp/product-docs.yaml.example`, which the orchestrator does not read.
+   `.mcp.json.example`, which the orchestrator does not read.
 2. **Preview.** Each time the text validates, the page calls `POST /projects/{id}/config-preview`
    for you and the explorer fills in with what a commit would add. It reads
    the repo and writes nothing, and returns a real file body only for the one lane-matching
@@ -499,7 +617,8 @@ curl -sS -X PATCH "$SF/api/projects/$PID" \
   -d '{"settings": {"mcp_allowlist": []}}'
 ```
 
-`PATCH` replaces the whole `settings` object. Send every key you want to keep.
+`PATCH` replaces the whole `settings` object. Send every key you want to keep. Two keys stay
+when you leave them out: `forge` (the host) and `github` (the connection).
 
 For a project with no extra needs, both decisions are "the default":
 
@@ -513,8 +632,11 @@ For a project with no extra needs, both decisions are "the default":
 A runtime whose isolation is `e2b` sends the repository's code to E2B (tech-stack decision 25),
 so a project runs on one only when this operator-owned list names its slug. Host runtimes are not
 gated by it, so listing an E2B runtime never refuses the project's host lanes. `egress_allowlist` adds hosts its E2B runs may reach
-beyond GitHub and the model API — a package registry such as `registry.npmjs.org`, or
-`*.pypi.org`. Hosts only: no scheme, no path. Both are refused, not ignored, when malformed.
+beyond GitHub, the model API and the deployment's `FACTORIAL_RUNTIME__ALLOWED_EGRESS` — a host
+such as `api.example.com`, or `*.example.com`. A new project's list starts with the npm, Yarn and
+PyPI registries, and you can remove each of them. The deployment's list holds hosts that every
+project reaches, and no project can remove one. It is empty by default. Hosts only: no scheme, no path. Both are refused, not ignored,
+when malformed.
 
 ```bash
 curl -sS -X PATCH "$API/projects/$PROJECT_ID" -H "Authorization: Bearer $TOKEN" \
@@ -556,9 +678,9 @@ ceiling": an operator typo must never read as permission.
 `workflows` is not grantable at any level, and cannot even be written: both the manifest model and
 the ceiling model are closed, `extra="forbid"` models that do not name it. CI runs agent-authored
 code with repository secrets before any human sees it, so the App must never hold
-`workflows: write`. The App's granted permissions are `contents:write`, `issues:write`,
-`pull_requests:write`, `repository_hooks:write`, `metadata:read`, `checks:read` (for `ci_green`) and
-`artifact_metadata:read` — no `workflows`. This is why a `.github/workflows/`
+`workflows: write`. The App's granted permissions are exactly `contents:write`, `issues:write`,
+`pull_requests:write`, `checks:read` (for `ci_green`) and `metadata:read`, as of 2026-11-22 — no
+`workflows`. This is why a `.github/workflows/`
 change and a `.factorial/` change cannot both be pushed by the factory, and why a human merge is what
 lands a paired change.
 
@@ -566,8 +688,9 @@ lands a paired change.
 
 ## Step 6 — create the labels — [Procedure]
 
-The orchestrator writes labels onto tickets, and admission reads one. Create them in the target
-repository before you activate. A repository set up earlier may carry most of them, with
+The orchestrator writes labels onto tickets, and admission reads one. Create them where the
+tickets are, before you activate: in the target repository, or in the issues repository when the
+ticket source names a separate one. A repository set up earlier may carry most of them, with
 colours chosen by hand — create only what `gh label list --repo "$R" --search factorial` says is
 missing, and do not `--force` over a label that already exists.
 
@@ -579,7 +702,7 @@ one `entry.when` reads. Unioned across every lane the project offers: a label on
 a label the repository has to define, whichever lane a given ticket happens to run.
 
 ```bash
-R=<owner>/<repo>
+R=<owner>/<repo>   # the repository that holds the tickets
 gh label create factorial:new             --repo "$R" --color 0e8a16 --description "Admit this issue to Factorial"
 gh label create factorial:spec-review     --repo "$R" --color fbca04 --description "Waiting: gate 1, spec review"
 gh label create factorial:spec-rework     --repo "$R" --color fbca04 --description "Spec rejected; plan agent revising"
@@ -591,7 +714,7 @@ gh label create factorial:spec-merge      --repo "$R" --color fbca04 --descripti
 gh label create factorial:done            --repo "$R" --color 5319e7 --description "Factorial finished"
 gh label create factorial:blocked         --repo "$R" --color b60205 --description "Stopped on a failure. Fix it, then remove this label to retry."
 gh label create factorial:interrupted     --repo "$R" --color d93f0b --description "A person stopped the run. Remove this label to resume it."
-gh label create factorial:waiting         --repo "$R" --color d93f0b --description "Agent waiting for an answer. Remove this label or press Resume to continue."
+gh label create factorial:waiting         --repo "$R" --color d93f0b --description "Agent waiting for an answer. Remove this label or press Open session to continue."
 gh label create factorial:exit            --repo "$R" --color 6e7781 --description "Left Factorial. Remove this label to bring it back."
 ```
 
@@ -628,8 +751,9 @@ gh label create factorial:pr_merge_gate    --repo "$R" --color b60205 --descript
 ```
 
 The dashboard does this too: the project's **Tickets** settings page reports which of
-these the repo lacks, and **Create missing labels** creates exactly those. It is additive —
-a label the repo already defines is never touched, so a colour you chose deliberately survives.
+these the repository that holds the tickets lacks, and **Create missing labels** creates exactly
+those. It is additive — a label the repo already defines is never touched, so a colour you chose
+deliberately survives.
 Colours and descriptions are derived from each label's role in the pinned process files, which
 is why the `factorial:<step>` family comes out right for any process, not just this one.
 
@@ -805,7 +929,7 @@ comments and merges on the repository. The observer modes that ran without write
 ### Prerequisites
 
 - Docker running, and the local image built (`make image`), for `make db`.
-- The project's GitHub connection from Step 1. `.env` holds no GitHub setting.
+- The project's GitHub connection from Step 1. `.env` needs no GitHub setting.
 - The `.factorial/` lane already on the target repo's `factorial` branch, and synced.
 - The labels from Step 6, created in the target repo. Admission reads `factorial:new`
   (`entry.when`), so the worker does not admit a ticket without it.
@@ -856,7 +980,7 @@ interval (30s by default) — it is only slower to notice a change than the depl
 webhooks wake it. No local tunnel is required for this. GitHub delivers to
 `/factorial/webhooks/github/apps/<app_id>` (App) or `/factorial/webhooks/github/projects/<project_id>`
 (token) — mounted outside `/api` and its auth, since GitHub, not this operator, is the caller —
-and a delivery no project's webhook secret verifies is refused (`api/routes/webhooks.py`). A
+and a delivery that no webhook secret, a project's or the deployment App's, verifies is refused (`api/routes/webhooks.py`). A
 refused webhook costs nothing, because nothing here depends on one arriving.
 
 ### Stopping it — [Reference]
@@ -990,6 +1114,16 @@ all three; a prompt that describes them drifts out of sync with the code that do
 prohibitions stay — "never merge, never self-approve, never add a label" is currently enforced by
 the prompt alone, so removing it removes the control.
 
+**An agent reaches its ticket with `factorial-ticket`, and Factorial picks the path.** When the
+ticket is in the repository the run's token covers, the command calls the code host with that
+token. A ticket outside the code repository (a separate issues repository, or a tracker that
+hosts no code) is out of the run's reach: `factorial-ticket` refuses with a reason, and the agent
+has only what its step declares in `inputs:`, such as `ticket_body` and `ticket_comments`
+(tech-stack decision 112). The agent needs the
+`issues` permission: `read` to read, `write` to comment. `gh issue comment` still works for a
+ticket in the code repository, so a pinned prompt keeps working. For any other ticket it writes
+on the wrong issue or fails, and the delivery check does not count it.
+
 ## Harden agent prompts against terminal input — [Procedure]
 
 A person can type into any run. An agent that follows them away from its task delivers nothing.
@@ -1026,8 +1160,9 @@ prompts do not have the section.
 8. Parse the folder (next section).
 9. Commit with the process builder, or merge a pull request into `factorial`. Then sync.
 
-Through the MCP server, files under `agents/` are dashboard-only: show the person the diff, and
-stop. A ticket in flight keeps the prompts it was admitted with. The next ticket gets the change.
+Through the MCP server, a commit may write files under `agents/` and `skills/`. If a prompt no
+longer says the prohibition sentence, the commit still goes, with a warning. Tell the person
+the warning. A ticket in flight keeps the prompts it was admitted with. The next ticket gets the change.
 The same holds for a file created in the editor: it reaches new tickets and a ticket restarted
 onto the latest version, and never a running or paused one (design.md §2 item 8).
 
@@ -1085,6 +1220,31 @@ reach:
   same session. Met postconditions accept the run as for any run that ends.
 - **A person who insists.** Enough pressure can talk an agent out of any prompt rule. To stop a
   run on purpose, use the dashboard's Interrupt or Exit, not the terminal.
+
+---
+
+## Move agent prompts to the ticket command — [Procedure]
+
+A prompt that reads or comments with `gh issue` or `glab issue` works only for a ticket in the
+code repository. Move each agent to `factorial-ticket` and to the ticket values, so one prompt
+works on every tracker. Do these steps for each agent whose prompt names its ticket.
+
+1. Open `agents/<name>/instructions.md` on the `factorial` branch.
+2. Replace each `gh issue comment`, `glab issue note`, `gh issue view` and `glab issue view` with
+   the `factorial-ticket` form: `factorial-ticket view [<key>]` or
+   `factorial-ticket comment --body-file <file>`. Tell the agent to write a comment to a new file
+   from `mktemp`.
+3. Copy the section `## The ticket` from
+   `docs/samples/factorial-simple/agents/plan-agent/instructions.md`. Copy it word for word.
+4. Change `[Issue #<N>]` to `{pr_title_prefix}`, `Closes #<N>.` to `{pr_closing_line}`, and each
+   `#<N>` in prose to `{ticket_display}`.
+5. Keep every prohibition: never merge, never self-approve, never add a label.
+6. Check that the agent's `agent.yaml` asks for the `issues` permission it needs: `read` to read
+   its ticket, `write` to comment.
+7. Parse the folder. See the next section.
+8. Commit, and sync the project.
+
+A ticket in flight keeps the prompts it was admitted with. The next ticket gets the change.
 
 ---
 

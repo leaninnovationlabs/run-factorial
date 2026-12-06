@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import type { Review, StepRunStatus } from "../../api/types";
 import type { ProcessConfigLike, ProcessStepLike } from "../flow/processGraph";
 import { ReviewApprovalView } from "./ReviewApproval";
-import { readsReview, stepAwaitsReview } from "./review";
+import { readsReview, reviewButtonState, stepAwaitsReview } from "./review";
 
 const HEAD = "4f1c2a9e0b7d3c5a";
 
@@ -82,7 +82,7 @@ function draw(r: Review): string {
 describe("ReviewApproval", () => {
   it("offers the commit the branch ends on", () => {
     expect(draw(review())).toBe(
-      "Approve this step to move the ticket on. Commit 4f1c2a9 on plan/12-billing.Approve",
+      "Press Approve Output to move the ticket on. Commit 4f1c2a9 on plan/12-billing.Approve Output",
     );
   });
 
@@ -105,7 +105,7 @@ describe("ReviewApproval", () => {
       head_sha: HEAD,
     };
     expect(draw(review({ approval }))).toBe(
-      "Approved by dana@example.com. The ticket moves on when its other results are there. An issue comment made after the approval holds the step until it is approved again or resumed.Approve",
+      "Approved by dana@example.com. The ticket moves on when its other results are there. An issue comment made after the approval holds the step until it is approved again or resumed.Approve Output",
     );
   });
 
@@ -116,11 +116,79 @@ describe("ReviewApproval", () => {
       head_sha: "0a0a0a0",
     };
     expect(draw(review({ approval }))).toBe(
-      "The branch changed after the last approval. Approve this step to move the ticket on. Commit 4f1c2a9 on plan/12-billing.Approve",
+      "The branch changed after the last approval. Press Approve Output to move the ticket on. Commit 4f1c2a9 on plan/12-billing.Approve Output",
     );
   });
 
-  it("draws nothing for a run the API does not offer it on", () => {
-    expect(draw(review({ offered: false }))).toBe("");
+  it("draws a greyed Approve, with no commit, before the API offers it", () => {
+    const html = renderToStaticMarkup(
+      <ReviewApprovalView
+        review={undefined}
+        state="waiting"
+        isPending={false}
+        onApprove={() => {}}
+      />,
+    );
+    expect(html.replace(/<[^>]+>/g, "")).toBe("The agent is still working.Approve Output");
+    expect(html).toContain('aria-disabled="true"');
+  });
+});
+
+describe("reviewButtonState", () => {
+  const idle = { status: "idle" as const };
+  const offer = (over: { review?: Review; ready?: boolean; error?: unknown } = {}) => ({
+    review: undefined,
+    ready: false,
+    error: null,
+    ...over,
+  });
+
+  it("is hidden for a step that does not await review", () => {
+    expect(reviewButtonState(idle, offer(), { awaitsReview: false, current: true })).toBe("hidden");
+  });
+
+  it("is hidden on an earlier attempt of the step", () => {
+    expect(
+      reviewButtonState(idle, offer({ review: review(), ready: true }), {
+        awaitsReview: true,
+        current: false,
+      }),
+    ).toBe("hidden");
+  });
+
+  it("is hidden once the ticket left the step", () => {
+    for (const status of ["succeeded", "failed", "cancelled", "timeout"] as const) {
+      expect(reviewButtonState({ status }, offer(), { awaitsReview: true, current: true })).toBe(
+        "hidden",
+      );
+    }
+  });
+
+  it("waits, with no spinner, while the agent works", () => {
+    for (const status of ["running", "waiting"] as const) {
+      expect(reviewButtonState({ status }, offer(), { awaitsReview: true, current: true })).toBe(
+        "waiting",
+      );
+    }
+  });
+
+  it("loads while the review is read, or before it offers a head", () => {
+    const at = { awaitsReview: true, current: true };
+    expect(reviewButtonState(idle, offer(), at)).toBe("loading");
+    expect(reviewButtonState(idle, offer(), at)).toBe("loading");
+    expect(reviewButtonState(idle, offer({ review: review({ offered: false }) }), at)).toBe(
+      "loading",
+    );
+    expect(reviewButtonState(idle, offer({ review: review({ head_sha: null }) }), at)).toBe(
+      "loading",
+    );
+  });
+
+  it("is ready once the API offers a pushed head, and waits on its refusal", () => {
+    const at = { awaitsReview: true, current: true };
+    expect(reviewButtonState(idle, offer({ review: review(), ready: true }), at)).toBe("ready");
+    expect(
+      reviewButtonState(idle, offer({ review: review({ refusal: "Nothing is pushed yet." }) }), at),
+    ).toBe("waiting");
   });
 });

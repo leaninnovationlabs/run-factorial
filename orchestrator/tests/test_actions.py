@@ -18,7 +18,7 @@ from orchestrator.github.state import BranchState, IssueState, PullRequestState,
 
 TICKET = "12"
 ISSUE = IssueState(
-    number=12, title="Add a widget", body="", state="open", labels=frozenset(), assignees=()
+    key="12", title="Add a widget", body="", state="open", labels=frozenset(), assignees=()
 )
 
 

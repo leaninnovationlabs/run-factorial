@@ -58,16 +58,17 @@ cannot see.
 
 ## Names
 
-The issue number `<N>` is the canonical identifier; it appears unpadded in every artifact.
+The ticket key `<N>` (`42` on GitHub or GitLab, `REF-42` on a tracker with its own keys) is
+the canonical identifier; it appears unpadded in every artifact.
 The slug is 2 to 5 lowercase hyphen-separated words naming the outcome, chosen once by the
-plan agent and reused by every later stage. For issue #42, slug `region-zero-to-dash`:
+plan agent and reused by every later stage. For ticket 42, slug `region-zero-to-dash`:
 
 | Artifact | Name |
 |---|---|
 | Spec branch | `<prefix>/42-region-zero-to-dash`, the prefix set by the plan step's `workspace.branch` |
 | Implementation branch | `<prefix>/42-region-zero-to-dash`, the prefix set by the build step's `workspace.branch` |
 | Spec directory | `specs/42-region-zero-to-dash/` |
-| PR title | `[Issue #42] Plan: <one-line outcome>` (stage words: Plan, Build) |
+| PR title | the prefix your instructions give, then `Plan: <one-line outcome>` (stage words: Plan, Build) |
 
 Every agent commit ends with a `Factory-Stage: <plan|build>` trailer.
 

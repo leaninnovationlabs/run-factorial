@@ -69,7 +69,12 @@ export async function attach(
       refused ??= why;
       continue;
     }
-    added.push({ name: named(file.name), size: file.size, isImage, data: await base64(file) });
+    try {
+      added.push({ name: named(file.name), size: file.size, isImage, data: await base64(file) });
+    } catch {
+      // A folder, or a file removed since it was picked, rejects its read.
+      refused ??= `\`${file.name}\` could not be read.`;
+    }
   }
   return { added, refused };
 }

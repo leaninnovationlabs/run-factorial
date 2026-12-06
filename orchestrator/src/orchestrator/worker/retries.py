@@ -191,7 +191,7 @@ async def _answer(tick: _Tick, request: Event) -> bool:
     placement = None
     if isinstance(step, AgentStep):
         # Asked before `_start_attempt`, whose None at the limit reads like a lost race. Not
-        # queued: the person presses again once a sandbox frees.
+        # queued: the person presses again once the limit allows it.
         placement = await _placement(tick)
         reached = await _held_by_limit(tick, placement) if placement is not None else None
         if reached is not None:
@@ -238,9 +238,7 @@ async def _refuse_at_limit(tick: _Tick, request: Event, reached: LimitReached) -
         tick,
         request,
         RetryRefusal.SANDBOX_LIMIT,
-        scope=reached.scope,
-        limit=reached.limit,
-        running=reached.running,
+        **reached.details(),
     )
 
 

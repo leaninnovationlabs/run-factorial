@@ -260,7 +260,7 @@ def _raising_mint_token(exc: Exception) -> Any:
             AppCredentialError(
                 "the GitHub App private key is present but unusable: it could not sign the App "
                 "JWT (InvalidKeyError: Could not parse the provided public key). Paste the App's "
-                "private key again in the project's GitHub connection on Ticket source. Retrying "
+                "private key again in the project's GitHub connection on Git source. Retrying "
                 "won't help, because the same key fails the same way"
             ),
             "present but unusable",

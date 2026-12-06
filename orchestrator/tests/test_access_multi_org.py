@@ -9,10 +9,12 @@ teardown removes their memberships.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -23,6 +25,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orchestrator.access import ADMIN, MEMBER, OWNER, Permission
+from orchestrator.access.decision import Caller
 from orchestrator.api.services import membership
 from orchestrator.api.sessions import SESSION_COOKIE, mint_session
 from orchestrator.assistant.items import append_item
@@ -48,6 +51,7 @@ from orchestrator.db.models import (
     StepRunStatus,
 )
 from orchestrator.mcp_server.auth import FactorialTokenVerifier, McpAccessToken
+from orchestrator.plans import Unmetered
 from orchestrator.settings import AuthSettings, MultiOrgSettings, Settings
 from tests.api_harness import (
     DASHBOARD,
@@ -199,6 +203,8 @@ async def test_a_person_lists_only_their_organizations_and_the_operator_lists_al
     assert {people.acme.slug, people.beta.slug} <= {row["slug"] for row in everything}
 
 
+
+
 async def test_a_stranger_gets_404_where_a_member_reads(
     people: People, async_session: AsyncSession
 ) -> None:
@@ -294,7 +300,9 @@ async def test_a_member_reads_project_config_but_no_other_settings(
 async def test_a_role_without_projects_read_gets_a_project_without_its_configuration(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    settings = _settings()
+    settings.runtime.allowed_egress = ["pypi.org"]
+    app = build_app(settings, async_session)
     project = await seed_project(async_session, organization_id=people.acme.id)
     project.settings = {
         "mcp_allowlist": [{"name": "fs"}],
@@ -313,10 +321,12 @@ async def test_a_role_without_projects_read_gets_a_project_without_its_configura
     assert detail["settings"] == forge_only
     assert [row["settings"] for row in listed if row["id"] == project.id] == [forge_only]
     assert detail["readiness"] == [] and detail["secret_names"] == []
+    assert detail["allowed_egress"] == []
     assert member_detail["settings"] == project.settings
+    assert member_detail["allowed_egress"] == ["pypi.org"]
     # The organization's own settings stay the admin's (`org:manage`).
     assert organization["settings"] is None
-    assert admin_organization["settings"] == {}
+    assert admin_organization["settings"] == {"managed_runtime_removed": False}
 
 
 async def test_a_member_lists_and_revokes_only_their_own_mcp_tokens(
@@ -519,6 +529,61 @@ async def test_a_person_creates_an_organization_and_owns_it(
             delete(OrganizationMember).where(OrganizationMember.organization_id == new)
         )
         await async_session.commit()
+
+
+async def _created(maker: async_sessionmaker[AsyncSession], user: AppUser, slug: str) -> bool:
+    async with maker() as session:
+        organization = await membership.create_organization(
+            session,
+            Caller(user.email),
+            name="New",
+            slug=slug,
+            setup_token=False,
+            plans=Unmetered(),
+            settings=_settings(),
+        )
+        await session.commit()
+        return organization.free_compute
+
+
+async def test_only_an_accounts_first_organization_gets_free_compute(
+    people: People, async_session: AsyncSession, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    """The owner of a seeded organization still has created none, so their first is free."""
+    slugs = [f"first-{uuid4().hex[:8]}", f"second-{uuid4().hex[:8]}"]
+    try:
+        assert await _created(maker, people.owner, slugs[0]) is True
+        assert await _created(maker, people.owner, slugs[1]) is False
+        second = await async_session.scalar(
+            select(Organization).where(Organization.slug == slugs[1])
+        )
+        assert second is not None and second.created_by_user_id == people.owner.id
+    finally:
+        await _drop(async_session, slugs)
+
+
+
+
+async def test_two_organizations_created_at_once_give_free_compute_to_one(
+    people: People, async_session: AsyncSession, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    slugs = [f"race-{uuid4().hex[:8]}", f"race-{uuid4().hex[:8]}"]
+    try:
+        flags = await asyncio.gather(*(_created(maker, people.stranger, slug) for slug in slugs))
+        assert sorted(flags) == [False, True]
+    finally:
+        await _drop(async_session, slugs)
+
+
+async def _drop(session: AsyncSession, slugs: list[str]) -> None:
+    ids = (
+        await session.scalars(select(Organization.id).where(Organization.slug.in_(slugs)))
+    ).all()
+    await session.execute(
+        delete(OrganizationMember).where(OrganizationMember.organization_id.in_(ids))
+    )
+    await session.execute(delete(Organization).where(Organization.id.in_(ids)))
+    await session.commit()
 
 
 # --- members ------------------------------------------------------------------
@@ -836,11 +901,21 @@ async def test_a_member_s_write_token_cannot_do_what_their_role_cannot(
 # --- the assistant ------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("verb", "body"),
+    [("approve", None), ("edit", {"values": {"message": "Mine"}})],
+    ids=["approve", "edit"],
+)
 async def test_a_person_approves_only_what_they_could_do_themselves(
-    people: People, async_session: AsyncSession, maker: async_sessionmaker[AsyncSession]
+    people: People,
+    async_session: AsyncSession,
+    maker: async_sessionmaker[AsyncSession],
+    verb: str,
+    body: dict[str, Any] | None,
 ) -> None:
     """The assistant proposes; a click runs the write as the person who clicks. A member cannot
-    commit config, so their click on a config commit is refused and the card stays pending."""
+    commit config, so their click on a config commit is refused and the card stays pending. An
+    edit is refused the same way: it shapes only what its editor could approve."""
     conversation = ChatConversation(
         organization_id=people.acme.id, owner=people.member.email, backend_kind="claude_sdk"
     )
@@ -880,7 +955,7 @@ async def test_a_person_approves_only_what_they_could_do_themselves(
     app.state.mcp_deps = mcp_deps_for(settings, maker)
     async with _as(app, people.member) as client:
         response = await client.post(
-            f"/api/assistant/proposals/{proposal.id}/approve", headers=DASHBOARD
+            f"/api/assistant/proposals/{proposal.id}/{verb}", json=body, headers=DASHBOARD
         )
     assert response.status_code == 403
     assert "projects:manage" in response.json()["detail"]

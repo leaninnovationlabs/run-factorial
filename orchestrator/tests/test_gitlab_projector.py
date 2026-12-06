@@ -29,12 +29,21 @@ class _Client:
 async def test_assignees_are_resolved_to_gitlab_member_ids() -> None:
     client = _Client()
 
-    await GitLabProjector(client, "group/app").set_assignees(40, ["teammate"])  # type: ignore[arg-type]
+    await GitLabProjector(client, "group/app").set_assignees("40", ["teammate"])  # type: ignore[arg-type]
 
     assert client.calls == [
         ("PUT", "/projects/group%2Fapp/issues/40", {"assignee_ids": [17]})
     ]
 
+
+async def test_a_merge_request_comment_lands_on_the_merge_request() -> None:
+    client = _Client()
+
+    await GitLabProjector(client, "group/app").comment_pr(12, "Changes requested")  # type: ignore[arg-type]
+
+    assert client.calls == [
+        ("POST", "/projects/group%2Fapp/merge_requests/12/notes", {"body": "Changes requested"})
+    ]
 
 
 async def test_merge_rebase_rebases_then_merges() -> None:

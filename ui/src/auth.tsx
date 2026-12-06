@@ -15,6 +15,7 @@ import {
   useState,
 } from "react";
 import { api } from "./api/client";
+import { forgetGitHubReturn } from "./components/configuration/githubReturn";
 import { forgetOrganization } from "./org";
 import { APP_PREFIX } from "./prefix";
 import { safeSet } from "./storage";
@@ -107,6 +108,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // The next person to sign in on this browser starts from their own organization, not the
     // one this person used last.
     forgetOrganization();
+    forgetGitHubReturn();
     // Navigate so the API can clear the cookie and send the browser to the IdP logout.
     // A POST-only logout left Okta signed in, so Continue with Okta skipped the password.
     window.location.assign(`${APP_PREFIX}/auth/logout`);
@@ -115,6 +117,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signInAgain = useCallback(async () => {
     // A session the API already dropped answers 401 here, which changes nothing.
     await api.authLogout().catch(() => undefined);
+    forgetGitHubReturn();
     setSessionEmail(null);
     setExpired(false);
   }, []);

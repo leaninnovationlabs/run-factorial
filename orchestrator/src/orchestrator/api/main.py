@@ -9,6 +9,8 @@ GitHub poll or a stuck chat turn cannot degrade the API, and the API cannot adva
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import secrets
 from collections.abc import AsyncIterator, Sequence
@@ -40,11 +42,13 @@ from orchestrator.api.routes import (
     costs,
     dashboard,
     events,
+    github_app,
     health,
     mcp_tokens,
     organizations,
     overview,
     pages,
+    repositories,
     runs,
     runtimes,
     tickets,
@@ -54,13 +58,16 @@ from orchestrator.api.routes import (
 from orchestrator.api.routes import auth as auth_routes
 from orchestrator.api.routes import mcp as mcp_routes
 from orchestrator.api.routes import settings as settings_routes
-from orchestrator.api.services.errors import ServiceError
+from orchestrator.api.services.errors import ServiceError, as_sentence
 from orchestrator.backoff import ConnectionBackoff
 from orchestrator.dashboard import DashboardFallback
-from orchestrator.db.session import dispose_engine
+from orchestrator.db.session import dispose_engine, get_sessionmaker
+from orchestrator.factorial.managed_runtime import seed_all_orgs
+from orchestrator.gitlab.client import GitLabError
 from orchestrator.logs import bind
 from orchestrator.mcp_server.app import MCP_PATH, build_mcp_app
 from orchestrator.mcp_server.context import McpDeps
+from orchestrator.plans import load_plans
 from orchestrator.settings import APP_PREFIX, Settings, get_settings, mail_problems
 
 __all__ = ["RequestIds", "app", "create_app", "create_site"]
@@ -99,6 +106,14 @@ def refuse_mail_misconfiguration(settings: Settings) -> None:
         raise RuntimeError("; ".join(found))
 
 
+async def _seed_managed_runtimes(settings: Settings) -> None:
+    # Postgres may not be up yet (see lifespan); the next start seeds what this one could not.
+    try:
+        await seed_all_orgs(get_sessionmaker(), settings)
+    except Exception:
+        log.exception("seeding the Factorial Managed runtime failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Nothing to open: the engine is created lazily on first use, so an API that starts before
@@ -110,7 +125,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     warn_without_setup_token(settings)
     hub: ChatStreamHub = app.state.chat_hub
     await hub.start()
+    seeding = asyncio.create_task(_seed_managed_runtimes(settings))
     yield
+    seeding.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await seeding
     await hub.stop()
     # Before the engine goes: a device login's watcher may still want to store an outcome, and
     # its scratch home holds a plaintext login until it is settled or discarded.
@@ -146,6 +165,7 @@ def create_app(
     )
 
     app.state.chat_hub = ChatStreamHub()
+    app.state.repository_searches = repositories.RepositorySearches()
     app.state.password_tries = RateLimit(accounts.PASSWORD_TRIES_PER_MINUTE, 60.0)
 
     if cors_origins:
@@ -164,10 +184,15 @@ def create_app(
     # HMAC instead, because GitHub cannot present a bearer token.
     app.include_router(health.router)
     app.include_router(webhooks.router, prefix="/webhooks")
+    plans = load_plans()
+    for router in plans.webhook_routers():
+        app.include_router(router, prefix="/webhooks")
     # Unauthenticated by construction — these routes CREATE the session credential. Disabled
     # deployments answer 404 from inside the routes.
     app.include_router(auth_routes.router)
     app.include_router(accounts.router)
+    # A browser navigation to GitHub and back, so each route checks the session cookie itself.
+    app.include_router(github_app.router)
     # Outside the gate too: a frame cannot send the bearer token, so a page is reached by a link
     # the guarded API signed, plus the session cookie when Google sign-in is on (decision 58).
     app.include_router(pages.router)
@@ -192,11 +217,14 @@ def create_app(
     # assistant settings, under `/orgs/{org}` and nowhere else (decision 68).
     org_scoped = [
         admin.org_router,
+        github_app.org_router,
+        repositories.org_router,
         overview.router,
         runtimes.org_router,
         mcp_tokens.org_router,
         assistant.org_router,
         settings_routes.router,
+        *plans.org_routers(),
     ]
     for router in org_scoped:
         app.include_router(
@@ -242,6 +270,22 @@ def create_app(
             status_code=502,
             content={"detail": f"GitHub answered {exc.response.status_code}{hint}"},
         )
+
+    @app.exception_handler(GitLabError)
+    async def gitlab_refused(request: Request, exc: GitLabError) -> JSONResponse:
+        """`github_refused`, for a GitLab project. An error with no status is one the client
+        worded itself, a host it could not reach among them, so its own words are the detail."""
+        log.warning(
+            "GitLab answered %s on %s %s", exc.status_code, request.method, request.url.path
+        )
+        if exc.status_code is None:
+            detail = f"GitLab request failed: {as_sentence(str(exc))}"
+        else:
+            hint = (
+                ": the GitLab token may not see this repository" if exc.status_code == 404 else ""
+            )
+            detail = f"GitLab answered {exc.status_code}{hint}"
+        return JSONResponse(status_code=502, content={"detail": detail})
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception) -> JSONResponse:

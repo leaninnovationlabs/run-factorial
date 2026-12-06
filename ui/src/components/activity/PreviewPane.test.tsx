@@ -34,7 +34,12 @@ afterEach(async () => {
 const client = () =>
   new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } });
 
-function viewer(qc: QueryClient, shown: StepRun, latest: StepRun = shown, forge?: ForgeHost) {
+function viewer(
+  qc: QueryClient,
+  shown: StepRun,
+  latest: StepRun = shown,
+  forge: ForgeHost = forgeHost(null, {}),
+) {
   return (
     <QueryClientProvider client={qc}>
       <AuthProvider>
@@ -303,6 +308,24 @@ describe("the preview", () => {
     expect(button("Start preview")).not.toBeNull();
   });
 
+  it("says when hours refused a preview, in place of advice to start it again", async () => {
+    const reason =
+      "this organization used its 2 hours of compute time for the week. Start the preview again after Monday, 2026-08-24 00:00 UTC";
+    answers({
+      served_by_runtime: true,
+      startable: true,
+      status: "failed",
+      code: "no_hours",
+      reason,
+    });
+    view = await mount(viewer(client(), build(7, 1)));
+    await settle();
+
+    expect(document.body.textContent).toContain(`The preview couldn't startT${reason.slice(1)}.`);
+    expect(document.body.textContent).not.toContain("to try again");
+    expect(document.querySelector("details")).toBeNull();
+  });
+
   it("warns when the sandbox holds changes no commit has", async () => {
     answers({
       served_by_runtime: true,
@@ -316,6 +339,24 @@ describe("the preview", () => {
 
     expect(document.body.textContent).toContain("uncommitted changes");
     expect(document.body.textContent).toContain("0123abc");
+    expect(document.body.textContent).toContain("The pull request's diff is what merges.");
+  });
+
+  it("calls it a merge request on GitLab", async () => {
+    answers({
+      served_by_runtime: true,
+      status: "ready",
+      uncommitted: true,
+      head_sha: null,
+      urls: [{ service: "web", url: "https://3000-s.e2b.app" }],
+    });
+    const gitlab = forgeHost({ kind: "gitlab" }, {});
+    view = await mount(viewer(client(), build(7, 1), build(7, 1), gitlab));
+    await settle();
+
+    expect(document.body.textContent).toContain(
+      "This preview can show files that are not in the merge request. The merge request's diff is what merges.",
+    );
   });
 
   it("starts the preview by itself on the latest attempt, once", async () => {

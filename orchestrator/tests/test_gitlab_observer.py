@@ -39,7 +39,7 @@ async def test_admission_lists_every_project_issue_not_only_the_token_owners() -
 
     assert api.url == "/projects/group%2Fproject/issues"
     assert api.params == {"state": "opened", "scope": "all"}
-    assert issues[0].number == 40
+    assert issues[0].key == "40"
     assert issues[0].labels == frozenset({"factorial:new"})
     assert issues[0].assignees == ("teammate",)
 
@@ -240,6 +240,23 @@ async def test_issue_comments_skip_system_notes() -> None:
     assert comments[0].id == 11
 
 
+class _NoCalls:
+    async def get(self, url: str, **params: object) -> object:
+        raise AssertionError(f"a project source asked for {url}")
+
+    async def paginate(self, url: str, **params: object) -> list[object]:
+        raise AssertionError(f"a project source asked for {url}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["issue", "issue_comments"])
+async def test_a_project_source_refuses_a_ticket_read(read: str) -> None:
+    """The code host's half of a snapshot reads no ticket, and asks GitLab nothing for one."""
+    source = GitLabStateSource(_NoCalls(), "group/project", None)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="observes no ticket"):
+        await getattr(source, read)()
+
+
 @pytest.mark.asyncio
 async def test_gitlab_verdict_ignores_mr_notes_without_a_formal_review() -> None:
     """Same rule as GitHub: `pr_review_verdict` reads `/reviews` only, not MR thread notes."""
@@ -358,3 +375,30 @@ async def test_gitlab_mergeability_reads_the_merge_request(
 
     assert await source.pr_mergeability(3) == expected
     assert source.approvals_bound_to_head is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"merge_user": {"username": "lead"}, "merged_by": None}, "lead"),
+        ({"merge_user": {"username": "lead"}, "merged_by": {"username": "old"}}, "lead"),
+        ({"merged_by": {"username": "old"}}, "old"),
+        ({"merge_user": None, "merged_by": None}, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_gitlab_merger_prefers_merge_user_and_is_read_once(
+    payload: dict[str, object], expected: str | None
+) -> None:
+    calls: list[str] = []
+
+    class _Client:
+        async def get(self, url: str, **params: object) -> object:
+            calls.append(url)
+            return payload
+
+    source = GitLabStateSource(_Client(), "group/project", 42)  # type: ignore[arg-type]
+
+    assert await source.pr_merged_by(3) == expected
+    assert await source.pr_merged_by(3) == expected
+    assert calls == ["/projects/group%2Fproject/merge_requests/3"]

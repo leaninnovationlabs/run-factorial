@@ -176,11 +176,11 @@ class PermissionNotAllowed(AgentResolutionError):
 class RuntimeBindingInvalid(Exception):
     """`process.yaml` names a Runtime the registry cannot honour: the slug does not exist, or a
     process names none. Distinguishable so the API can 422 it. `missing` holds the sorted slugs
-    that do not exist."""
+    that do not exist, each mapped to the sorted process keys naming it."""
 
-    def __init__(self, message: str, *, missing: tuple[str, ...] = ()) -> None:
+    def __init__(self, message: str, *, missing: dict[str, list[str]] | None = None) -> None:
         super().__init__(message)
-        self.missing = missing
+        self.missing = missing or {}
 
 
 class ProcessVersionExists(Exception):
@@ -480,14 +480,14 @@ async def check_runtime_bindings(
     if len(missing) == 1 and len(next(iter(missing.values()))) == 1:
         ((slug, (key,)),) = missing.items()
         sentences.append(
-            f"{process(key)} names runtime {slug!r}, which does not exist. Create it on the "
-            "Runtimes page with that slug, then sync again."
+            f"{process(key)} names runtime {slug!r}, which does not exist. Pick another "
+            f"runtime, or create {slug!r} on the Runtimes page."
         )
     elif missing:
         named = ", ".join(f"{slug!r} ({', '.join(missing[slug])})" for slug in sorted(missing))
         sentences.append(
-            f"The processes name runtimes this organization doesn't have: {named}. Create "
-            "each on the Runtimes page with that slug, then sync again."
+            f"The processes name runtimes this organization doesn't have: {named}. Pick another "
+            "runtime for each, or create it on the Runtimes page with that slug."
         )
     sentences.extend(
         f"{process(key)} names no runtime. Add `runtime: <slug>` with a runtime from the "
@@ -495,7 +495,9 @@ async def check_runtime_bindings(
         for key in unnamed
     )
     if sentences:
-        raise RuntimeBindingInvalid(" ".join(sentences), missing=tuple(sorted(missing)))
+        raise RuntimeBindingInvalid(
+            " ".join(sentences), missing={slug: missing[slug] for slug in sorted(missing)}
+        )
 
 
 async def check_folder_runtime_bindings(
@@ -602,8 +604,8 @@ async def register_process_versions(
     default = parse_default_process(project.settings)
     moved: DefaultProcessMoved | None = None
     if default is not None and default in going:
-        # `load_processes` never returns nothing — an empty `processes/` falls back to the legacy
-        # root file and raises when that is missing too — so there is always a lane to move to.
+        # `load_processes` never returns nothing (it refuses an empty `processes/`), so there is
+        # always a lane to move to.
         moved = DefaultProcessMoved(previous=default, now=sorted(configs)[0])
         await session.refresh(project, attribute_names=["settings"], with_for_update=True)
         project.settings = {**project.settings, DEFAULT_KEY: moved.now}

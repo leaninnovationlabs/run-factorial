@@ -163,6 +163,33 @@ describe("the list", () => {
   });
 });
 
+describe("the Add Factorial Managed button", () => {
+  const LABEL = "Add Factorial Managed";
+  const withManaged =
+    (state: { offered: boolean; present: boolean } | null, permissions?: string[]) =>
+    (qc: QueryClient) => {
+      holding(qc, permissions);
+      if (state) qc.setQueryData(keys.runtimeManaged, state);
+    };
+
+  it("shows when the managed runtime is offered and absent", () => {
+    expect(render("/runtimes", RUNTIMES, withManaged({ offered: true, present: false }))).toContain(
+      LABEL,
+    );
+  });
+
+  it("hides when present, not offered, not permitted, or not yet read", () => {
+    for (const html of [
+      render("/runtimes", RUNTIMES, withManaged({ offered: true, present: true })),
+      render("/runtimes", RUNTIMES, withManaged({ offered: false, present: false })),
+      render("/runtimes", RUNTIMES, withManaged({ offered: true, present: false }, [])),
+      render("/runtimes", RUNTIMES, withManaged(null)),
+    ]) {
+      expect(html).not.toContain(LABEL);
+    }
+  });
+});
+
 describe("the create page", () => {
   it("asks CLI, Authentication and Sandbox on cards", () => {
     const html = render("/runtimes/new", RUNTIMES, holding);

@@ -52,6 +52,7 @@ __all__ = [
     "AttachmentMediaType",
     "CredentialSweeper",
     "ExpectedArtifact",
+    "ForgeTarget",
     "IdleReason",
     "InspectHost",
     "InspectLoginRefused",
@@ -435,13 +436,53 @@ class AgentPrompts(_Frozen):
     instructions: str = ""
 
 
+#: Per skill. The orchestrator refuses beyond these when it reads the repo; checked again here
+#: because every writer trusts `AgentSkill.files` to stay inside the skill's folder.
+MAX_SKILL_REFERENCES: Final = 500
+MAX_SKILL_REFERENCE_BYTES: Final = 16 * 1024 * 1024
+
+
 class AgentSkill(_Frozen):
     """One resolved skill: the `SKILL.md` text, fetched the same way and at the same sha as the
-    prompts. `name` is the skill directory name the manifest referenced."""
+    prompts, and the skill's `references/` files. `name` is the skill directory name the
+    manifest referenced."""
+
+    # References may be any file, so JSON carries their bytes as base64.
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", ser_json_bytes="base64", val_json_bytes="base64"
+    )
 
     name: str = Field(min_length=1)
     content: str = Field(description="the SKILL.md text, frontmatter included")
     scope: SkillScope
+    #: Path under `references/` -> bytes. Repo data: written beside SKILL.md, never executed.
+    references: dict[str, bytes] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_references(self) -> AgentSkill:
+        if len(self.references) > MAX_SKILL_REFERENCES:
+            raise ValueError(
+                f"skill {self.name!r} carries {len(self.references)} reference files, more than "
+                f"{MAX_SKILL_REFERENCES}"
+            )
+        total = sum(len(data) for data in self.references.values())
+        if total > MAX_SKILL_REFERENCE_BYTES:
+            raise ValueError(
+                f"skill {self.name!r} carries {total} bytes of references, more than "
+                f"{MAX_SKILL_REFERENCE_BYTES}"
+            )
+        for rel in self.references:
+            parts = rel.split("/")
+            if rel.startswith("/") or "\\" in rel or any(p in ("", ".", "..") for p in parts):
+                raise ValueError(f"skill {self.name!r} reference path {rel!r} leaves its folder")
+        return self
+
+    def files(self) -> dict[str, bytes]:
+        """Every file of the skill's folder, by path under it: SKILL.md and `references/`."""
+        return {
+            "SKILL.md": self.content.encode(),
+            **{f"references/{rel}": data for rel, data in self.references.items()},
+        }
 
 
 class McpTransport(StrEnum):
@@ -749,12 +790,52 @@ class ShownFile(_Frozen):
 
 class SecretRoute(_Frozen):
     """Where a substrate that keeps credentials out of its workspace sends one secret: as the
-    whole value of `header` on requests to `host`. The operator sets both beside the value, and
-    `host` must be on the project's egress allowlist. Not a credential, so it serializes."""
+    value of `header` on requests to `host`, `prefix` followed by the secret. The operator sets the
+    route beside the value, and `host` must be on the project's egress allowlist. Not a
+    credential, so it serializes.
+
+    `prefix` and `placeholder` serialize only when set: a run state an adapter writes must stay
+    readable by a release from before the two fields, whose model forbids keys it does not know,
+    so a rollback does not strand every run with a routed secret."""
 
     name: str = Field(min_length=1)
     host: str = Field(min_length=1)
     header: str = Field(min_length=1)
+    #: What the header's value carries before the secret, such as "Bearer ". Empty: the secret
+    #: is the whole value.
+    prefix: str = Field(default="", exclude_if=lambda value: value == "")
+    #: What the agent's variable holds in the secret's place. Empty: the substrate's own
+    #: placeholder.
+    placeholder: str = Field(default="", exclude_if=lambda value: value == "")
+
+    @field_validator("prefix", "placeholder")
+    @classmethod
+    def _no_control_character(cls, value: str) -> str:
+        # The prefix goes into a header the proxy sets and the placeholder into the agent's
+        # environment: a CR, LF or NUL in either could end its entry and start another.
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+            raise ValueError("holds a control character")
+        return value
+
+    @field_validator("placeholder")
+    @classmethod
+    def _placeholder_not_blank(cls, value: str) -> str:
+        # A blank variable reads as unset to most tools, so the agent would see no secret at all.
+        if value and not value.strip():
+            raise ValueError("is blank: leave it empty for the substrate's own placeholder")
+        return value
+
+
+class ForgeTarget(_Frozen):
+    """The forge the run's repository lives on, named by the orchestrator: a substrate never
+    infers the forge from a host name, since a GitHub Enterprise Server host is no more
+    `github.com` than a GitLab one. Empty `git_host` and `api_url` mean the forge's public
+    service. `ca_pem` is the extra trust the server needs, empty for a public CA."""
+
+    kind: Literal["github", "gitlab"] = "github"
+    git_host: str = ""
+    api_url: str = ""
+    ca_pem: str = ""
 
 
 #: rework: the checkout moves to its pull request's head. retry: it stays where the earlier
@@ -809,6 +890,7 @@ class RunSpec(_Frozen):
     attachments: tuple[RunAttachment, ...] = ()
     #: The images `inputs` embed that this run does not get, so the prompt can name them.
     missing_attachments: tuple[MissingAttachment, ...] = ()
+    forge: ForgeTarget = Field(default_factory=ForgeTarget)
     secrets: Mapping[str, SecretStr] = Field(default_factory=dict)
     #: The project secrets a substrate whose egress proxy sets headers (decision 25) delivers
     #: there, the agent seeing a placeholder under each name. A host adapter already puts every
@@ -824,8 +906,8 @@ class RunSpec(_Frozen):
     #: by the matching adapter and by nothing else.
     runtime_options: Mapping[str, Any] = Field(default_factory=dict)
     #: Hosts the operator permits this run to reach beyond the substrate's own base list — the
-    #: project's `settings.egress_allowlist`, never the repo. Honoured by a substrate that
-    #: filters egress (decision 25); a host adapter has no such control and ignores it.
+    #: project's `settings.egress_allowlist`, never the repo. Honoured by a substrate that filters
+    #: egress (decision 25); a host adapter has no such control and ignores it.
     egress: tuple[str, ...] = ()
     #: Serve the workspace's ports publicly, so a preview (`PreviewHost`) can serve it once the
     #: agent stops: a substrate that sets inbound access only at creation must decide it here

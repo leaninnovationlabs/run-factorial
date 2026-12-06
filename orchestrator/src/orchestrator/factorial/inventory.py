@@ -22,12 +22,13 @@ from orchestrator.config import ProcessConfig
 from orchestrator.config.loader import (
     AGENT_FILE,
     AGENTS_DIR,
-    MCP_DIR,
-    MCP_SUFFIX,
+    MCP_JSON_FILE,
     PROCESS_FILE,
     PROCESS_PREFIX,
     PROCESS_SUFFIX,
     PROCESSES_DIR,
+    is_legacy_mcp_path,
+    legacy_mcp_note,
 )
 from orchestrator.config.loader import SKILLS_DIR as SKILL_DIR
 from orchestrator.factorial.probe import agent_gaps
@@ -51,7 +52,8 @@ class ConfigFile:
     path: str
     kind: FileKind
     drift: Drift
-    #: Why this file cannot be used, if it cannot. Only agent manifests carry one today.
+    #: Why this file cannot be used, if it cannot: an agent manifest that does not resolve, or a
+    #: legacy `mcp/` file nothing reads any more.
     warning: str | None = None
     #: The blob at the pinned commit; `None` for a file only the head has.
     sha: str | None = None
@@ -71,6 +73,8 @@ def classify(path: str, *, root: str) -> FileKind:
     rest = path[len(root) + 1 :] if path.startswith(f"{root}/") else path
     if rest == PROCESS_FILE:
         return "process"
+    if rest == MCP_JSON_FILE or is_legacy_mcp_path(rest):
+        return "mcp"
     segments = rest.split("/")
     if (
         len(segments) == 2
@@ -83,12 +87,10 @@ def classify(path: str, *, root: str) -> FileKind:
         if len(segments) == 3 and segments[2] == AGENT_FILE:
             return "agent"
         # Everything else an agent folder holds is prose the agent reads: both prompts, and any
-        # skill or MCP file it keeps locally.
-        return "skill" if SKILL_DIR in segments else "mcp" if MCP_DIR in segments else "prompt"
+        # skill it keeps locally.
+        return "skill" if SKILL_DIR in segments else "prompt"
     if segments[0] == SKILL_DIR:
         return "skill"
-    if segments[0] == MCP_DIR and rest.endswith(MCP_SUFFIX):
-        return "mcp"
     return "other"
 
 
@@ -117,6 +119,10 @@ async def config_inventory(
     files: list[ConfigFile] = []
     for path in sorted(set(pinned) | set(head or {})):
         name = _agent_name(path)
+        warning = warnings.get(name) if name and path in pinned else None
+        # A pinned snapshot from before .mcp.json still reads these; only the head ignores them.
+        if path in (head or {}) and is_legacy_mcp_path(path[len(root) + 1 :]):
+            warning = legacy_mcp_note([path])
         files.append(
             ConfigFile(
                 path=path,
@@ -124,7 +130,7 @@ async def config_inventory(
                 drift=_drift(path, pinned=pinned, head=head),
                 # Only against the pinned listing: a manifest the head added has not been probed,
                 # and reporting the pinned agent's gap on it would blame the wrong file.
-                warning=warnings.get(name) if name and path in pinned else None,
+                warning=warning,
                 sha=pinned.get(path),
             )
         )

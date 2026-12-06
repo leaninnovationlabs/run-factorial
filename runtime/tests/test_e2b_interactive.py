@@ -1294,6 +1294,87 @@ async def test_a_resumed_sandbox_session_keeps_the_run_s_bot_login(tmp_path: Pat
     await stop(adapter, run_id)
 
 
+async def test_a_resumed_session_sets_a_prefixed_route_s_fresh_value(tmp_path: Path) -> None:
+    url = "https://api.service.example/v1"
+    route = SecretRoute(
+        name="SERVICE_TOKEN",
+        host="api.service.example",
+        header="Authorization",
+        prefix="Bearer ",
+        placeholder="svc_injected-at-egress",
+    )
+    client = FakeSandboxClient(
+        scripts=[Script(tui=at_its_prompt(0.25)), Script(tui=resumed_at_its_prompt(0.40))]
+    )
+    adapter = adapter_for(tmp_path, client)
+    spawned = {
+        **make_spec().secrets,
+        "SERVICE_TOKEN": SecretStr("svc_theSpawnsOwnToken000"),
+        "SERVICE_URL": SecretStr(url),
+    }
+    spec = make_spec(
+        secrets=spawned,
+        egress=("api.service.example",),
+        secret_routes=(route,),
+        secret_env=("SERVICE_URL",),
+    )
+    run_id = (await adapter.spawn(spec)).run_id
+    await polled(client)
+    await adapter.interrupt(run_id, ParkReason.ROLLOVER)
+
+    await adapter.resume(
+        run_id,
+        None,
+        {
+            **FRESH,
+            "SERVICE_TOKEN": SecretStr("svc_theResumesOwnToken00"),
+            "SERVICE_URL": SecretStr(url),
+        },
+    )
+
+    sandbox = client.only()
+    assert sandbox.network.inject["api.service.example"] == {
+        "Authorization": "Bearer svc_theResumesOwnToken00"
+    }
+    env = dict(entry.split("=", 1) for entry in _nul(sandbox, ENV) if entry)
+    assert env["SERVICE_TOKEN"] == "svc_injected-at-egress"
+    await stop(adapter, run_id)
+
+
+async def test_a_session_parked_with_a_gateway_route_resumes_without_it(tmp_path: Path) -> None:
+    """A session parked before the run gateway was removed lists the gateway's route and URL in
+    its state, and its resume is handed neither."""
+    gateway_route = {
+        "name": "FACTORIAL_GATEWAY_TOKEN",
+        "host": "gw.example.test",
+        "header": "Authorization",
+        "prefix": "Bearer ",
+        "placeholder": "fgt_injected-at-egress",
+    }
+    client = FakeSandboxClient(
+        scripts=[Script(tui=at_its_prompt(0.25)), Script(tui=resumed_at_its_prompt(0.40))]
+    )
+    adapter = adapter_for(tmp_path, client)
+    run_id = (await adapter.spawn(make_spec(egress=("gw.example.test",)))).run_id
+    await polled(client)
+    await adapter.interrupt(run_id, ParkReason.ROLLOVER)
+    path = tmp_path / "state" / "runs" / run_id / "state.json"
+    written = json.loads(path.read_text())
+    written["secret_routes"] = [gateway_route]
+    written["secret_env"] = ["FACTORIAL_GATEWAY_URL"]
+    path.write_text(json.dumps(written))
+
+    await adapter.resume(run_id, None, FRESH)
+
+    sandbox = client.only()
+    assert "gw.example.test" not in sandbox.network.inject
+    env = dict(entry.split("=", 1) for entry in _nul(sandbox, ENV) if entry)
+    assert "FACTORIAL_GATEWAY_URL" not in env and "FACTORIAL_GATEWAY_TOKEN" not in env
+    resumed = state_of(tmp_path, run_id)
+    assert (resumed.secret_routes, resumed.secret_env) == ((), ())
+    await stop(adapter, run_id)
+
+
 async def test_a_session_resumes_after_a_worker_restart(tmp_path: Path) -> None:
     """A resume reads only the state on disk: a worker that never saw the run resumes it."""
     adapter, client, run_id = await idle(tmp_path, at_its_prompt(0.25), resumed_at_its_prompt(0.40))
@@ -1662,12 +1743,30 @@ async def test_a_retry_tells_rework_sh_its_mode_and_opens_with_the_failure_heade
         await adapter.spawn(make_spec(secrets=fresh, resume_from=again))
 
 
+async def test_a_rework_hands_the_agent_its_own_ticket_values(tmp_path: Path) -> None:
+    adapter, client, first, sid = await finished(tmp_path, at_its_prompt(0.25), reworked(0.40))
+    ticket = {"FACTORIAL_TICKET_KEY": "REF-1234", "FACTORIAL_TICKET_PATH": "none"}
+    fresh = FRESH | {key: SecretStr(value) for key, value in ticket.items()}
+
+    resume_from = ResumeFrom(run_id=first, session_id=sid)
+    run_id = (await adapter.spawn(make_spec(secrets=fresh, resume_from=resume_from))).run_id
+
+    env = dict(entry.split("=", 1) for entry in _nul(client.only(), ENV))
+    assert {key: env[key] for key in ticket} == ticket
+    assert {key: state_of(tmp_path, run_id).agent_env[key] for key in ticket} == ticket
+    await polled(client)
+    await adapter.finish(run_id)
+
+
 async def test_an_adopted_gitlab_session_sends_its_token_only_to_its_gitlab_host(
     tmp_path: Path,
 ) -> None:
     adapter, client, first, sid = await finished(tmp_path, at_its_prompt(0.25), reworked(0.40))
     sandbox = client.only()
-    fresh = FRESH | {"GIT_HTTP_HOST": SecretStr("gitlab.example.com")}
+    fresh = FRESH | {
+        "GIT_HTTP_HOST": SecretStr("gitlab.example.com"),
+        "GIT_FORGE": SecretStr("gitlab"),
+    }
 
     spec = make_spec(secrets=fresh, resume_from=ResumeFrom(run_id=first, session_id=sid))
     run_id = (await adapter.spawn(spec)).run_id

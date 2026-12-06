@@ -1,8 +1,9 @@
-import type { TimelineEntry } from "../../api/types";
-import { commitHref, type ForgeHost, issueHref, pullHref, pullNoun, treeHref } from "../../forge";
+import type { TimelineEntry, TrackerDisplay } from "../../api/types";
+import { commitHref, type ForgeHost, pullHref, pullNoun, ticketHref, treeHref } from "../../forge";
 import { shortSha } from "../../format";
 import { CONDITION_TONES } from "../../status";
-import { issueNumber, str } from "./details";
+import { ticketLabel } from "../../ticketKey";
+import { issueNumber, str, ticketKey } from "./details";
 import type { Held } from "./segments";
 
 /** A GitHub thing an event names — the PR, issue, branch, or commit it is about. */
@@ -41,7 +42,8 @@ const UNEXPANDED = /\{[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)?\}/;
 export function linkFor(
   entry: TimelineEntry,
   repo: string | null | undefined,
-  forge?: ForgeHost,
+  forge: ForgeHost,
+  tracker: TrackerDisplay | null = null,
 ): EventLink | null {
   if (!repo) return null;
   const d = entry.details;
@@ -56,7 +58,10 @@ export function linkFor(
   if (pr) return { label: `${pullNoun(forge)} #${pr}`, href: pullHref(repo, pr, forge) };
 
   const issue = issueNumber(d.issue_number) ?? issueNumber(d.external_key);
-  if (issue) return { label: `issue #${issue}`, href: issueHref(repo, issue, forge) };
+  if (issue) return { label: `issue #${issue}`, href: ticketHref(issue, tracker) };
+  // A key that is not digits, such as a Jira key, links through the tracker the project sends.
+  const key = ticketKey(d.external_key);
+  if (key) return { label: ticketLabel(key), href: ticketHref(key, tracker) };
 
   const branch = str(d.branch) ?? (verb === "delete_branch" ? str(d.name) : null);
   if (branch) {

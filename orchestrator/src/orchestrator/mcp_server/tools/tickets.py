@@ -11,6 +11,7 @@ from fastmcp.tools.base import ToolResult
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
+from orchestrator.adapters.display import HostDisplay
 from orchestrator.adapters.registry import display_of, host_failure
 from orchestrator.api.schemas import PinOut
 from orchestrator.api.services.actor import Actor
@@ -22,6 +23,7 @@ from orchestrator.api.services.refs import (
     resolve_issue,
     resolve_project,
     resolve_ticket,
+    spell_ref,
     ticket_source,
 )
 from orchestrator.api.services.restarts import pin_of
@@ -45,7 +47,6 @@ from orchestrator.events.read_models import (
     ticket_timeline,
 )
 from orchestrator.factorial.registry import lane_head
-from orchestrator.github import StateSource
 from orchestrator.mcp_server.auth import current_actor
 from orchestrator.mcp_server.context import ToolContext, tool_context
 from orchestrator.mcp_server.registry import ToolSpec, tool
@@ -61,6 +62,7 @@ from orchestrator.mcp_server.tools.projects import (
     PendingOut,
     ProjectRepos,
     awaiting_pass,
+    number_of,
     pending_out,
     project_repos,
 )
@@ -98,7 +100,8 @@ class TicketSummaryOut(BaseModel):
     tokens: int
     admitted_at: datetime
     closed_at: datetime | None = None
-    url: str
+    #: None for a ticket of a tracker this deployment does not install.
+    url: str | None = None
 
 
 class TicketsListOut(BaseModel):
@@ -158,7 +161,7 @@ class TicketGetOut(BaseModel):
 def ticket_summary(row: TicketRow, where: ProjectRepos) -> TicketSummaryOut:
     waiting = blocked_on(row)
     return TicketSummaryOut(
-        ref=f"{where.intake}#{row.external_key}",
+        ref=spell_ref(where.intake, row.external_key),
         ticket_id=row.id,
         project=where.name,
         title=untrusted(row.title) if row.title else None,
@@ -166,7 +169,7 @@ def ticket_summary(row: TicketRow, where: ProjectRepos) -> TicketSummaryOut:
         step=row.current_step,
         status=row.status,
         blocked_on=waiting,
-        next_action=NEXT_ACTION[waiting] if waiting is not None else None,
+        next_action=_next_action(waiting, where.host) if waiting is not None else None,
         latest_run_status=row.latest_run_status,
         attempts=row.attempts,
         cost_usd=float(row.cost_usd),
@@ -295,7 +298,7 @@ async def _admitted(
         entries = await ticket_timeline(tc.session, ticket.id, limit=timeline_limit)
         timeline = [_timeline_out(entry) for entry in reversed(entries)]
 
-    actions = next_actions(row, current)
+    actions = next_actions(row, current, where.host)
     out = TicketGetOut(
         ref=summary.ref,
         ticket=summary,
@@ -323,7 +326,7 @@ async def _admitted(
 
 
 async def _not_admitted(tc: ToolContext, issue: IssueRef) -> ToolResult:
-    ref = f"{issue.repo}#{issue.number}"
+    ref = spell_ref(issue.repo, issue.key)
     source = await ticket_source(tc.session, issue.project.id)
     if source is None:
         raise NotFound(
@@ -339,9 +342,10 @@ async def _not_admitted(tc: ToolContext, issue: IssueRef) -> ToolResult:
             tc.session,
             issue.project,
             source,
-            issue.number,
-            lambda repo, number: bindings.snapshot(repo, str(number)),
-            bindings.bot_login,
+            issue.key,
+            lambda _repo, key: bindings.snapshot(key),
+            bindings.forge.bot_login,
+            people=bindings.people,
         )
     except Exception as exc:
         failure = host_failure(exc)
@@ -358,17 +362,24 @@ async def _not_admitted(tc: ToolContext, issue: IssueRef) -> ToolResult:
         pending=(
             pending_out(issue.repo, pending)
             if pending is not None
-            else awaiting_pass(issue.repo, issue.number)
+            else awaiting_pass(issue.repo, issue.key)
         ),
     )
     reason = pending.reason if pending is not None else "awaiting_pass"
     return respond(out, f"{ref} is not a ticket: {reason}")
 
 
-def next_actions(row: TicketRow, current: StepRun | None) -> list[str]:
+def _next_action(waiting: BlockedOn, host: HostDisplay) -> str | None:
+    action = NEXT_ACTION[waiting]
+    return None if action is None else action.format(pull=host.pull_name, host=host.name)
+
+
+def next_actions(
+    row: TicketRow, current: StepRun | None, host: HostDisplay
+) -> list[str]:
     waiting = blocked_on(row)
     if waiting is not None:
-        action = NEXT_ACTION[waiting]
+        action = _next_action(waiting, host)
         return [action] if action is not None else []
     if row.status == TicketStatus.EXITED:
         return ["factorial_ticket_reenter"]
@@ -417,8 +428,12 @@ def _timeline_out(entry: TimelineEntry) -> TimelineOut:
 
 class TicketCreateOut(BaseModel):
     ref: str
-    number: int
-    url: str
+    key: str
+    number: int | None = Field(
+        default=None, description="The key as a number; None when the tracker's keys are not."
+    )
+    #: None for a tracker that gives no links.
+    url: str | None = None
     process: str
     labels_set: list[Untrusted]
     assignee: str
@@ -457,8 +472,11 @@ async def factorial_ticket_create(
     assignee: Annotated[
         str,
         Field(
-            pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$",
-            description="GitHub login. They own the ticket and approve its gates.",
+            # A login on either host: GitLab's take `.` and `_` and run to 255 characters.
+            # Whether this one can be assigned is the tracker's answer (`_refuse_unwritable`).
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$",
+            description="Their login on the project's code host, GitHub or GitLab, as a "
+            "process file names people. They own the ticket and approve its gates.",
         ),
     ],
     body: Annotated[str, Field(max_length=60_000, description="Markdown.")] = "",
@@ -477,11 +495,11 @@ async def factorial_ticket_create(
     ] = None,
     tc: ToolContext = Depends(tool_context),
 ) -> ToolResult:
-    """Open a GitHub issue, as the factorial App, that the project's lane admits as a ticket,
-    then wait briefly for the worker. assignee owns the ticket and approves its gates. Only
-    labels the lane's entry condition names are set; unsatisfiable lists what the issue still
-    needs. pending says why it is not a ticket yet; awaiting_pass is normal. The body gets a
-    footer naming you."""
+    """Open an issue on the project's host, as Factorial's account there, that the project's
+    lane admits as a ticket, then wait briefly for the worker. assignee owns the ticket and
+    approves its gates. Only labels the lane's entry condition names are set; unsatisfiable
+    lists what the issue still needs. pending says why it is not a ticket yet; awaiting_pass is
+    normal. The body gets a footer naming you."""
     return await run_ticket_create(
         tc,
         current_actor(write=True),
@@ -506,19 +524,9 @@ async def run_ticket_create(
     idempotency_key: str | None,
 ) -> ToolResult:
     target = await resolve_project(tc.session, tc.organization_id, project)
-    writer = await tc.issue_writer(target)
-    bindings = await tc.bindings(target)
-    bot_login = bindings.bot_login if bindings is not None else ""
-    missing = "" if bindings is not None else await tc.unbound(target)
-
-    def state_source(repo: str, number: int) -> StateSource:
-        if bindings is None:
-            raise Unavailable(missing)
-        return bindings.snapshot(repo, str(number))
-
     created = await create_ticket(
         tc.session,
-        writer,
+        await tc.bindings_to_write(target),
         target,
         title=title,
         body=body,
@@ -526,8 +534,6 @@ async def run_ticket_create(
         process=process,
         idempotency_key=idempotency_key,
         actor=actor,
-        bot_login=bot_login,
-        state_source=state_source,
     )
     out = _created_out(created)
     opened = "already opened (replayed)" if out.replayed else "opened"
@@ -546,11 +552,12 @@ def _created_out(created: CreatedTicket) -> TicketCreateOut:
         pending = (
             pending_out(created.repo, created.pending)
             if created.pending is not None
-            else awaiting_pass(created.repo, created.number)
+            else awaiting_pass(created.repo, created.key)
         )
     return TicketCreateOut(
-        ref=f"{created.repo}#{created.number}",
-        number=created.number,
+        ref=spell_ref(created.repo, created.key),
+        key=created.key,
+        number=number_of(created.key),
         url=created.url,
         process=created.process,
         labels_set=[untrusted(label) for label in created.labels_set],
@@ -570,5 +577,5 @@ def _created_out(created: CreatedTicket) -> TicketCreateOut:
 TOOLS: list[ToolSpec] = [factorial_tickets_list, factorial_ticket_get, factorial_ticket_create]
 
 
-def _ticket_url(where: ProjectRepos, number: str) -> str:
-    return where.host.issue_href(where.github_repo, number)
+def _ticket_url(where: ProjectRepos, key: str) -> str | None:
+    return None if where.tracker is None else where.tracker.ticket_href(key)

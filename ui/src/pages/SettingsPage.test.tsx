@@ -10,7 +10,7 @@ import { holding } from "../api/organization.fixture";
 import type { AssistantSettingsOut, ChatItems } from "../api/types";
 import { sseBody } from "../components/assistant/testFakes";
 import { SideNav } from "../components/shell/SideNav";
-import { byText, choose, click, type Mounted, mount, settle, type } from "../testDom";
+import { byText, click, type Mounted, mount, settle, type } from "../testDom";
 import SettingsPage from "./SettingsPage";
 
 let view: Mounted | null = null;
@@ -123,6 +123,80 @@ const ON_BEDROCK = saved({
   bedrock_region: "us-east-1",
 });
 
+/** A provider card, by the backend it stands for ("managed" for Factorial Managed). */
+function card(root: HTMLElement, value: string): HTMLInputElement {
+  const found = root.querySelector<HTMLInputElement>(
+    `input[name="assistant-provider"][value="${value}"]`,
+  );
+  if (!found) throw new Error(`no card ${value}`);
+  return found;
+}
+
+const [CLAUDE_BACKEND, CODEX_BACKEND] = DEFAULTS.backends as [
+  AssistantSettingsOut["backends"][number],
+  AssistantSettingsOut["backends"][number],
+];
+const LENDS: Partial<AssistantSettingsOut> = {
+  offered: ["claude_sdk:api_key", "claude_sdk:managed", "codex_cli:api_key"],
+  backends: [
+    {
+      ...CLAUDE_BACKEND,
+      auth_modes: ["api_key", "subscription", "managed"],
+      default_models: { ...CLAUDE_BACKEND.default_models, managed: "claude-opus-5-5" },
+    },
+    CODEX_BACKEND,
+  ],
+};
+const ON_MANAGED = saved({ enabled: true, auth_mode: "managed" });
+
+describe("the provider cards", () => {
+  it("shows Factorial Managed, Claude and Codex as cards", async () => {
+    const root = await page(LENDS);
+    for (const name of ["Factorial Managed", "Claude", "Codex"]) {
+      expect(byText(root, "label span.font-medium", name)).not.toBeNull();
+    }
+    expect(root.querySelector("select")).toBeNull();
+  });
+
+  it("selects Factorial Managed for an organization on the default, with no key field", async () => {
+    const root = await page({ ...LENDS, ...ON_MANAGED });
+    expect(card(root, "managed").checked).toBe(true);
+    expect(card(root, "managed").disabled).toBe(false);
+    expect(root.querySelector('input[type="password"]')).toBeNull();
+    expect(root.textContent).not.toContain("Save credential");
+  });
+
+  it("disables Factorial Managed with a reason where the install lends no key", async () => {
+    const root = await page({ ...DEFAULTS, offered: ["claude_sdk:api_key", "codex_cli:api_key"] });
+    expect(card(root, "managed").disabled).toBe(true);
+    expect(root.textContent).toContain("Factorial Managed isn't set up on this install.");
+  });
+
+  it("keeps the API key and Subscription choices below the Claude and Codex cards", async () => {
+    const root = await page({ ...LENDS, ...ON_MANAGED });
+    expect(() => radio(root, "Subscription")).toThrow();
+    await click(card(root, "claude_sdk"));
+    expect(radio(root, "API key").checked).toBe(true);
+    expect(radio(root, "Subscription")).not.toBeNull();
+    await click(card(root, "codex_cli"));
+    expect(radio(root, "AWS Bedrock (host role)")).not.toBeNull();
+  });
+
+  it("saves Factorial Managed as claude_sdk on the managed sign-in", async () => {
+    const save = vi.spyOn(api, "saveAssistantSettings").mockResolvedValue(DEFAULTS.settings);
+    const root = await page({
+      ...LENDS,
+      ...saved({ backend: "codex_cli", model: "gpt-5.3-codex" }),
+    });
+    await click(card(root, "managed"));
+    await click(byText(root, "button", "Save"));
+    await settle();
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ backend: "claude_sdk", auth_mode: "managed" }),
+    );
+  });
+});
+
 function radio(root: HTMLElement, label: string): HTMLInputElement {
   for (const element of root.querySelectorAll("label")) {
     if (element.textContent?.trim() === label) {
@@ -168,19 +242,19 @@ describe("the credential", () => {
 
   it("asks to save a backend switch before its credential", async () => {
     const root = await page({ credentials: [SET_BY_OPERATOR] });
-    await choose(control(root, "Backend"), "codex_cli");
+    await click(card(root, "codex_cli"));
     expect(root.querySelector('input[type="password"]')).toBeNull();
     expect(root.textContent).not.toContain("Set by operator@example.com");
     expect(root.textContent).toContain("Save the backend, then save its credential.");
-    await choose(control(root, "Backend"), "claude_sdk");
+    await click(card(root, "claude_sdk"));
     expect(root.textContent).toContain("Set by operator@example.com");
   });
 
   it("empties a typed credential when the backend changes", async () => {
     const root = await page();
     await type(control(root, "Anthropic API key"), "sk-ant-typed");
-    await choose(control(root, "Backend"), "codex_cli");
-    await choose(control(root, "Backend"), "claude_sdk");
+    await click(card(root, "codex_cli"));
+    await click(card(root, "claude_sdk"));
     expect((control(root, "Anthropic API key") as HTMLInputElement).value).toBe("");
   });
 
@@ -231,7 +305,7 @@ describe("the credential", () => {
 
   it("switches to the Bedrock backend on its one sign-in and its model", async () => {
     const root = await page(WITH_BEDROCK);
-    await choose(control(root, "Backend"), "bedrock_responses");
+    await click(card(root, "bedrock_responses"));
     expect(radio(root, "AWS Bedrock (host role)").checked).toBe(true);
     expect((control(root, "Model") as HTMLInputElement).value).toBe("us.xai.grok-4.6");
     expect(control(root, "Bedrock region")).not.toBeNull();
@@ -346,8 +420,8 @@ describe("the fields", () => {
     const root = await page(
       saved({ backend: "codex_cli", auth_mode: "subscription", model: "gpt-5.7-terra" }),
     );
-    await choose(control(root, "Backend"), "claude_sdk");
-    await choose(control(root, "Backend"), "codex_cli");
+    await click(card(root, "claude_sdk"));
+    await click(card(root, "codex_cli"));
     expect((control(root, "Model") as HTMLInputElement).value).toBe("gpt-5.7-terra");
     expect(root.textContent).not.toContain("Unsaved changes");
   });
@@ -378,7 +452,7 @@ describe("the fields", () => {
 
   it("takes the new backend's default model when the backend changes", async () => {
     const root = await page();
-    await choose(control(root, "Backend"), "codex_cli");
+    await click(card(root, "codex_cli"));
     expect((control(root, "Model") as HTMLInputElement).value).toBe("gpt-5.3-codex");
     expect(radio(root, "API key").checked).toBe(true);
   });
@@ -402,7 +476,7 @@ describe("the fields", () => {
     const root = await page(
       saved({ backend: "codex_cli", auth_mode: "bedrock", model: "us.xai.grok-4.6" }),
     );
-    await choose(control(root, "Backend"), "claude_sdk");
+    await click(card(root, "claude_sdk"));
     expect(radio(root, "API key").checked).toBe(true);
     expect((control(root, "Model") as HTMLInputElement).value).toBe("claude-opus-5-5");
   });
@@ -430,14 +504,12 @@ describe("the fields", () => {
     expect(helper?.textContent).toContain("such as gpt-5.3-codex");
   });
 
-  it("offers the Backend choices from the server's vocabulary", async () => {
-    const root = await page();
-    const backend = control(root, "Backend") as HTMLSelectElement;
-    expect([...backend.options].map((option) => option.textContent)).toEqual([
-      "Claude Agent SDK",
-      "Codex",
-    ]);
-    await choose(backend, "claude_sdk");
+  it("offers a card for every backend the server names, Bedrock among them", async () => {
+    const root = await page(WITH_BEDROCK);
+    const values = [
+      ...root.querySelectorAll<HTMLInputElement>('input[name="assistant-provider"]'),
+    ].map((input) => input.value);
+    expect(values).toEqual(["managed", "claude_sdk", "codex_cli", "bedrock_responses"]);
   });
 });
 

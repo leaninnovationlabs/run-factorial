@@ -126,6 +126,7 @@ export function Drawer({
   footer,
   initialFocusRef,
   handle,
+  panelRef,
   onClose,
   children,
 }: {
@@ -141,6 +142,8 @@ export function Drawer({
   initialFocusRef?: RefObject<HTMLElement | null>;
   /** Closes it from what it holds, sliding out as Close does. */
   handle?: Ref<DrawerHandle>;
+  /** The panel itself, without the blanket around it. */
+  panelRef?: Ref<HTMLDivElement>;
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -151,6 +154,7 @@ export function Drawer({
     <div ref={layer} className="fixed inset-0 z-modal flex justify-end">
       <Blanket entered={entered} onClick={close} />
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

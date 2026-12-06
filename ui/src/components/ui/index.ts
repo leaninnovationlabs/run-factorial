@@ -6,7 +6,7 @@
 export { BarList, type BarRow } from "./BarList";
 export { Button, ButtonGroup, buttonLook, IconButton, LinkButton } from "./Button";
 export { Code, CodeBlock, CopyButton, copyText, ServerText, useCopy } from "./Code";
-export { CodeEditor } from "./CodeEditor";
+export { CodeEditor, type MarkedLines } from "./CodeEditor";
 export { ConfirmPopup, type ConfirmPopupHandle } from "./ConfirmPopup";
 export { lookStyle } from "./chart";
 export { Checkbox, RadioGroup, type RadioOption, Toggle } from "./choices";
@@ -14,14 +14,18 @@ export { cx } from "./cx";
 export {
   type Column,
   DataTable,
+  PageBar,
   Pagination,
+  pageOf,
   type SortOrder,
   useStableOrder,
 } from "./DataTable";
+export { DiffBlock } from "./DiffBlock";
 export { ConfirmDialog, Drawer, type DrawerHandle, ModalDialog, TextDrawer } from "./dialog";
 export {
   announce,
   FlagGroup,
+  type FlagInput,
   SLOW_AFTER_MS,
   showFlag,
   useActionFeedback,
@@ -35,6 +39,7 @@ export { type Glyph, Icon } from "./icons";
 export { JumpRail, type JumpRailItem } from "./JumpRail";
 export { Legend } from "./Legend";
 export { Badge, Lozenge, StatusLozenge, statusFacts, Tag, TagGroup } from "./Lozenge";
+export { Meter, type MeterAppearance } from "./Meter";
 export { Metric } from "./Metric";
 export {
   ActionButton,

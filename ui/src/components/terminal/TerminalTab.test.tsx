@@ -3,7 +3,7 @@
  * The Terminal tab against a fake gateway, a fake emulator and a stubbed `/terminal` read: the
  * writer seat — typing claims it, Take over asks first, a lost seat stops the keys — what each
  * close says and offers, a ticket for a reader with the API token alone, and what the tab offers
- * when there is nothing to attach to: the Waiting banner, Resume with an answer, and Open session.
+ * when there is nothing to attach to: the Waiting banner, one Open session button, with an answer when it resumes.
  * It also covers the loading phases, the route re-reads and the continued-by panel.
  */
 
@@ -68,7 +68,7 @@ function terminal(over: Partial<TerminalInfo> = {}): TerminalInfo {
 const PARKED_IDLE = terminal({
   kind: null,
   attachable: false,
-  why_not: "This session is paused. Press Resume session, or open the session read-only.",
+  why_not: "This session is paused. Press Open session to continue it.",
   why_not_code: CloseCode.PARKED,
   status: "interrupted",
   parked: {
@@ -520,20 +520,20 @@ describe("the Waiting banner", () => {
     expect(page.textContent).not.toContain("any moment now");
   });
 
-  it("offers Resume with an answer once the session parked, and never connects", async () => {
+  it("offers Open session with an answer once the session parked, and never connects", async () => {
     const page = await show("operator@example.com", PARKED, PARKED_IDLE);
     expect(FakeSocket.made).toEqual([]);
     expect(page.textContent).toContain("Waiting for you");
     expect(page.textContent).toContain("Which database should it use?");
     expect(page.textContent).toContain("factorial:waiting");
     expect(page.querySelector("textarea")).not.toBeNull();
-    expect(byText(page, "button", "Resume session")).not.toBeNull();
+    expect(byText(page, "button", "Open session")).not.toBeNull();
     expect(page.textContent).toContain(
-      "Optional. Leave it empty to reconnect and look first, or type an answer for the agent.",
+      "Optional. Type an answer for the agent, or leave it empty to reconnect.",
     );
   });
 
-  it("says a session ended from its terminal, and offers Resume", async () => {
+  it("says a session ended from its terminal, and offers Open session", async () => {
     const ended = terminal({
       ...PARKED_IDLE,
       parked: {
@@ -547,9 +547,9 @@ describe("the Waiting banner", () => {
     const page = await show("operator@example.com", PARKED, ended);
     expect(page.textContent).toContain("Ended from the terminal");
     expect(page.textContent).toContain(
-      "Someone ended this session from its terminal before it was accepted. Press Resume session to continue it, or remove the factorial:interrupted label from the issue.",
+      "Someone ended this session from its terminal before it was accepted. Press Open session to continue it, or remove the factorial:interrupted label from the issue.",
     );
-    expect(byText(page, "button", "Resume session")).not.toBeNull();
+    expect(byText(page, "button", "Open session")).not.toBeNull();
   });
 
   it("says why a session paused on a failed reply and what is still missing, as rules on an older park", async () => {
@@ -570,7 +570,7 @@ describe("the Waiting banner", () => {
       'Still missing: branch_exists("spec/12-*") = false; pr_open.',
     );
     expect(page.querySelector("b")).toBeNull();
-    expect(byText(page, "button", "Resume session")).not.toBeNull();
+    expect(byText(page, "button", "Open session")).not.toBeNull();
   });
 
   it("says what is still missing in words when the park recorded them", async () => {
@@ -596,12 +596,12 @@ describe("the Waiting banner", () => {
     [
       "ceiling",
       "Session time limit reached",
-      "The session reached its time limit and paused. Press Resume session to continue. Removing the factorial:interrupted label won't resume it.",
+      "The session reached its time limit and paused. Press Open session to continue. Removing the factorial:interrupted label won't resume it.",
     ],
     [
       "rollover",
       "Session paused",
-      "The session paused and couldn't continue on its own. Press Resume session to continue, or remove the factorial:interrupted label from the issue.",
+      "The session paused and couldn't continue on its own. Press Open session to continue, or remove the factorial:interrupted label from the issue.",
     ],
   ])("words a %s pause and the way to continue it", async (reason, title, text) => {
     const paused = terminal({
@@ -612,13 +612,13 @@ describe("the Waiting banner", () => {
     expect(page.textContent).toContain(`${title}${text}`);
   });
 
-  it("says an earlier attempt cannot be resumed, without offering Resume", async () => {
+  it("says an earlier attempt cannot be resumed, without an answer box", async () => {
     const earlier = terminal({ ...PARKED_IDLE, resumable: false });
     const page = await show("operator@example.com", PARKED, earlier);
     expect(page.textContent).toContain(
       "This is an earlier attempt. Only the ticket's current attempt can be resumed.",
     );
-    expect(byText(page, "button", "Resume session")).toBeNull();
+    expect(page.querySelector("textarea")).toBeNull();
   });
 
   it("shows the question and not the failed turn when a parked session has both", async () => {
@@ -645,10 +645,10 @@ describe("the Waiting banner", () => {
     const resume = vi.spyOn(api, "resumeSession").mockReturnValue(answer.promise);
 
     await type(page.querySelector("textarea"), "Use Postgres.");
-    await click(byText(page, "button", "Resume session"));
+    await click(byText(page, "button", "Open session"));
     await settle();
     expect(resume).toHaveBeenCalledWith(7, "Use Postgres.");
-    const button = byText(page, "button", "Resume session");
+    const button = byText(page, "button", "Open session");
     expect(button?.getAttribute("aria-busy")).toBe("true");
     await click(button);
     expect(resume).toHaveBeenCalledTimes(1);
@@ -658,8 +658,8 @@ describe("the Waiting banner", () => {
     await act(async () => answer.resolve({ status: "requested", landed: false }));
     await settle();
     expect(page.textContent).toContain("Resuming. The terminal reconnects in a moment.");
-    expect(byText(page, "button", "Resume session")?.getAttribute("aria-disabled")).toBe("true");
-    await click(byText(page, "button", "Resume session"));
+    expect(byText(page, "button", "Open session")?.getAttribute("aria-disabled")).toBe("true");
+    await click(byText(page, "button", "Open session"));
     expect(resume).toHaveBeenCalledTimes(1);
 
     // The pass resumed it: the live session is attachable again, and the tab connects.
@@ -669,7 +669,7 @@ describe("the Waiting banner", () => {
     expect(page.querySelector("textarea")).toBeNull();
   });
 
-  it("keeps the answer and says it was not sent when a Resume was already waiting", async () => {
+  it("keeps the answer and says it was not sent when a resume was already waiting", async () => {
     // Another reader's Resume landed after this tab last read the route: the API records
     // nothing of this one, the answer included.
     let now = PARKED_IDLE;
@@ -677,9 +677,9 @@ describe("the Waiting banner", () => {
     now = { ...PARKED_IDLE, resume_pending: true };
     vi.spyOn(api, "resumeSession").mockResolvedValue({ status: "pending", landed: true });
     await type(page.querySelector("textarea"), "Use Postgres.");
-    await click(byText(page, "button", "Resume session"));
+    await click(byText(page, "button", "Open session"));
     await settle();
-    expect(page.textContent).toContain("A Resume was already requested. Your answer wasn't sent.");
+    expect(page.textContent).toContain("A resume was already requested. Your answer wasn't sent.");
     expect(page.textContent).not.toContain("Resuming.");
     expect(page.querySelector("textarea")?.value).toBe("Use Postgres.");
   });
@@ -690,7 +690,7 @@ describe("the Waiting banner", () => {
       .spyOn(api, "resumeSession")
       .mockResolvedValue({ status: "requested", landed: true });
     await type(page.querySelector("textarea"), "   ");
-    await click(byText(page, "button", "Resume session"));
+    await click(byText(page, "button", "Open session"));
     expect(resume).toHaveBeenCalledWith(7, null);
   });
 
@@ -699,12 +699,9 @@ describe("the Waiting banner", () => {
     const page = await show("operator@example.com", LIVE, () => now);
     await attach();
     now = PARKED_IDLE;
-    await drop(
-      CloseCode.PARKED,
-      "This session is paused. Press Resume session, or open the session read-only.",
-    );
+    await drop(CloseCode.PARKED, "This session is paused. Press Open session to continue it.");
     await settle();
-    expect(byText(page, "button", "Resume session")).not.toBeNull();
+    expect(byText(page, "button", "Open session")).not.toBeNull();
     expect(page.querySelector("textarea")).not.toBeNull();
     expect(page.textContent).toContain("Which database should it use?");
   });
@@ -732,7 +729,7 @@ describe("a step that awaits review", () => {
       { review: true },
     );
     expect(page.textContent).toContain("Terminal not available");
-    expect(byText(page, "button", "Approve")).not.toBeNull();
+    expect(byText(page, "button", "Approve Output")).not.toBeNull();
   });
 
   it("keeps Approve, once, while an open session shows the parked run's workspace", async () => {
@@ -750,7 +747,7 @@ describe("a step that awaits review", () => {
     await settle();
     expect(page.textContent).toContain("Read-only view of the agent's session as it ended.");
     const approves = [...page.querySelectorAll("button")].filter(
-      (button) => button.textContent?.trim() === "Approve",
+      (button) => button.textContent?.trim() === "Approve Output",
     );
     expect(approves).toHaveLength(1);
   });
@@ -761,7 +758,7 @@ describe("a step that awaits review", () => {
       throw new ApiError(409, "the terminal is switched off");
     };
     const page = await show("operator@example.com", PARKED, unread, { review: true });
-    expect(byText(page, "button", "Approve")).not.toBeNull();
+    expect(byText(page, "button", "Approve Output")).not.toBeNull();
   });
 
   it("asks for a review of a parked run once its branch has a commit to approve", async () => {
@@ -786,7 +783,7 @@ describe("a step that awaits review", () => {
     expect(page.textContent).toContain("Nobody answered, so the session paused.");
     expect(page.textContent).not.toContain("Waiting for your review");
     expect(page.textContent).not.toContain("ready for your review");
-    expect(byText(page, "button", "Approve")?.getAttribute("aria-disabled")).toBe("true");
+    expect(byText(page, "button", "Approve Output")?.getAttribute("aria-disabled")).toBe("true");
   });
 
   it("words a stop as a wait for an answer when the head is an earlier step's, Approve enabled", async () => {
@@ -802,7 +799,7 @@ describe("a step that awaits review", () => {
     const page = await show("operator@example.com", PARKED, PARKED_IDLE, { review: true });
     expect(page.textContent).toContain("Nobody answered, so the session paused.");
     expect(page.textContent).not.toContain("ready for your review");
-    expect(byText(page, "button", "Approve")?.getAttribute("aria-disabled")).toBeNull();
+    expect(byText(page, "button", "Approve Output")?.getAttribute("aria-disabled")).toBeNull();
   });
 
   it("claims no work is ready before the review is read", async () => {
@@ -841,12 +838,19 @@ describe("without tickets:terminal", () => {
     expect(page.textContent).toContain("needs the tickets:terminal permission");
   });
 
-  it("still offers Resume on a parked session, but not Open session", async () => {
+  it("still resumes a parked session with Open session", async () => {
     permissions = MEMBER_PERMISSIONS;
     const page = await show("operator@example.com", PARKED, PARKED_IDLE);
     expect(FakeSocket.made).toEqual([]);
-    expect(byText(page, "button", "Resume session")).not.toBeNull();
-    expect(byText(page, "button", "Open session")).toBeNull();
+    const buttons = [...page.querySelectorAll("button")].filter(
+      (b) => b.textContent === "Open session",
+    );
+    expect(buttons).toHaveLength(1);
+    const resume = vi
+      .spyOn(api, "resumeSession")
+      .mockResolvedValue({ status: "requested", landed: true });
+    await click(buttons[0]);
+    expect(resume).toHaveBeenCalledWith(7, null);
   });
 
   it("does not offer Open session on a kept run", async () => {
@@ -858,6 +862,44 @@ describe("without tickets:terminal", () => {
 });
 
 describe("Open session", () => {
+  it("parked and resumable: one Open session button that resumes", async () => {
+    const page = await show("operator@example.com", PARKED, PARKED_IDLE);
+    const buttons = [...page.querySelectorAll("button")].filter(
+      (b) => b.textContent === "Open session",
+    );
+    expect(buttons).toHaveLength(1);
+    expect(page.textContent).toContain("Your answer");
+    const resume = vi
+      .spyOn(api, "resumeSession")
+      .mockResolvedValue({ status: "requested", landed: true });
+    const open = vi.spyOn(api, "openSession");
+    await click(buttons[0]);
+    expect(resume).toHaveBeenCalledWith(7, null);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("parked, not resumable, inspect startable: the button opens read-only", async () => {
+    const page = await show(
+      "operator@example.com",
+      PARKED,
+      terminal({ ...PARKED_IDLE, resumable: false }),
+    );
+    expect(page.textContent).not.toContain("Your answer");
+    const open = vi.spyOn(api, "openSession").mockResolvedValue(PARKED_IDLE);
+    const resume = vi.spyOn(api, "resumeSession");
+    await click(byText(page, "button", "Open session"));
+    expect(open).toHaveBeenCalledWith(7);
+    expect(resume).not.toHaveBeenCalled();
+  });
+
+  it("an ended run offers the same button, which opens read-only", async () => {
+    const page = await show("operator@example.com", FINISHED, ENDED);
+    expect(page.textContent).not.toContain("Your answer");
+    const open = vi.spyOn(api, "openSession").mockResolvedValue(ENDED);
+    await click(byText(page, "button", "Open session"));
+    expect(open).toHaveBeenCalledWith(7);
+  });
+
   it("is offered on a kept run, with the date its workspace is kept until", async () => {
     const page = await show("operator@example.com", FINISHED, ENDED);
     expect(FakeSocket.made).toEqual([]);
@@ -884,7 +926,7 @@ describe("Open session", () => {
     expect(byText(page, "button", "Open session")).toBeNull();
     expect(page.textContent).toContain("Terminal not available");
     expect(page.textContent).toContain(
-      "This run has no terminal to show. Switch on Transcript to read what it did.",
+      "This run has no terminal to show. Turn on the Transcript switch above to read what it did.",
     );
     expect(page.textContent).toContain("The workspace was released.");
     expect(page.textContent).not.toContain(

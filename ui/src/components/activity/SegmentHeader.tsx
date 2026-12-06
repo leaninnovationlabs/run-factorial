@@ -1,4 +1,5 @@
 import type { StepRun } from "../../api/types";
+import type { ForgeHost } from "../../forge";
 import { formatCost, formatRunTime, formatTokens } from "../../format";
 import { runShown } from "../../status";
 import {
@@ -52,6 +53,7 @@ export function SegmentHeader({
   retry,
   forceComplete,
   redo,
+  forge,
   starting,
   startingRuntime,
   hidden = 0,
@@ -68,6 +70,7 @@ export function SegmentHeader({
   forceComplete?: ForceCompleteProps;
   /** This is the current step's latest attempt, and a redo would take its step. */
   redo?: RedoOffer;
+  forge: ForgeHost;
   starting?: boolean;
   startingRuntime?: Spawn | null;
   /** How many of the block's rows the activity's Focused switch left out. */
@@ -134,6 +137,7 @@ export function SegmentHeader({
           )}
         {run && redo && (
           <RedoStep
+            forge={forge}
             ticketId={redo.ticketId}
             projectId={redo.projectId}
             step={redo.step}

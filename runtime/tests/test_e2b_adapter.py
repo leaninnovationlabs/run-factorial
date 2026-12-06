@@ -8,7 +8,7 @@ import contextlib
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -17,8 +17,9 @@ import httpx
 import pytest
 from e2b import exceptions as e2b_exceptions
 from fake_e2b import FakeSandbox, FakeSandboxClient, Script, TuiScript
-from pydantic import SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr
 
+from runtime import ticket_command
 from runtime.adapters.e2b import ClaudeE2bAdapter, layout
 from runtime.adapters.e2b import adapter as adapter_module
 from runtime.adapters.e2b.adapter import SESSION_CAP_REASON, _read_state, _write_state
@@ -42,6 +43,7 @@ from runtime.adapters.e2b.layout import (
     SCRIPTS,
     SCRUB,
     STOP,
+    TICKET_COMMAND,
     TMUX_CONF,
     VIEW_ARGV,
     VIEW_ENV,
@@ -53,6 +55,7 @@ from runtime.contract import (
     PREVIEW_RENEWAL,
     AdapterUnavailable,
     AgentPrompts,
+    ForgeTarget,
     InspectNoSession,
     InspectPhase,
     InspectUnavailable,
@@ -251,13 +254,103 @@ async def test_a_routed_secret_rides_the_proxy_and_the_agent_sees_a_placeholder(
     assert RAILWAY not in state_text(tmp_path, run_id)
 
 
+class _RouteBeforePrefix(BaseModel):
+    """`SecretRoute` as a release from before `prefix` and `placeholder` reads it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    host: str
+    header: str
+
+
+class _StateBeforePrefix(adapter_module._RunState):
+    # The narrowing is the point: this is the earlier release's route.
+    secret_routes: tuple[_RouteBeforePrefix, ...] = ()  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+async def test_a_run_with_an_operator_route_writes_a_state_an_earlier_release_reads(
+    tmp_path: Path,
+) -> None:
+    """A rollback must not strand a run with a routed secret: an earlier release forbids keys it
+    does not know."""
+    _, _, run_id = await run_to_end(tmp_path, [Script(tui=at_prompt())], delivering_spec())
+
+    earlier = _StateBeforePrefix.model_validate_json(state_text(tmp_path, run_id))
+    assert earlier.secret_routes == (
+        _RouteBeforePrefix(
+            name="RAILWAY_TOKEN_X", host="backboard.railway.com", header="project-access-token"
+        ),
+    )
+
+
+RUN_TOKEN = "svc_e2bTestRunTokenMustNeverEnter000000"
+RUN_URL = "https://api.service.example/v1"
+BEARER_ROUTE = SecretRoute(
+    name="SERVICE_TOKEN",
+    host="api.service.example",
+    header="Authorization",
+    prefix="Bearer ",
+    placeholder="svc_injected-at-egress",
+)
+
+
+async def test_a_prefixed_route_sets_its_whole_header_and_the_agent_sees_its_own_placeholder(
+    tmp_path: Path,
+) -> None:
+    spec = delivering_spec(
+        secrets={
+            **delivering_spec().secrets,
+            "SERVICE_TOKEN": SecretStr(RUN_TOKEN),
+            "SERVICE_URL": SecretStr(RUN_URL),
+        },
+        egress=("backboard.railway.com", "api.service.example"),
+        secret_routes=(RAILWAY_ROUTE, BEARER_ROUTE),
+        secret_env=("DB_PASSWORD", "SERVICE_URL"),
+    )
+    _, client, run_id = await run_to_end(tmp_path, [Script(tui=at_prompt())], spec)
+
+    sandbox = client.only()
+    inject = sandbox.options.network.inject
+    assert inject["api.service.example"] == {"Authorization": f"Bearer {RUN_TOKEN}"}
+    assert inject["backboard.railway.com"] == {"project-access-token": RAILWAY}
+    env = env_file(sandbox)
+    assert env["SERVICE_TOKEN"] == "svc_injected-at-egress"
+    assert env["SERVICE_URL"] == RUN_URL
+    assert env["RAILWAY_TOKEN_X"] == adapter_module.PLACEHOLDER_ROUTED
+    assert RUN_TOKEN not in client.everything_seen()
+    assert RUN_TOKEN not in state_text(tmp_path, run_id)
+
+
+async def test_a_placeholder_that_carries_its_secret_is_refused(tmp_path: Path) -> None:
+    """The placeholder is written where the agent reads it, so the leak check covers it."""
+    client = FakeSandboxClient()
+    leaky = BEARER_ROUTE.model_copy(update={"placeholder": f"svc-{RUN_TOKEN}"})
+    spec = delivering_spec(
+        secrets={**delivering_spec().secrets, "SERVICE_TOKEN": SecretStr(RUN_TOKEN)},
+        egress=("api.service.example",),
+        secret_routes=(leaky,),
+        secret_env=(),
+    )
+
+    with pytest.raises(SpawnError, match=r"carry a secret in SERVICE_TOKEN$") as refused:
+        await adapter_for(tmp_path, client).spawn(spec)
+    assert refused.value.reason is SpawnReason.CONFIG
+    assert RUN_TOKEN not in client.everything_seen()
+
+
 GLAB_KEYS = ("GITLAB_TOKEN", "GITLAB_HOST", "GLAB_CHECK_UPDATE", "GLAB_NO_PROMPT")
 
 
 def _on_host(host: str) -> RunSpec:
     secrets = {"GH_TOKEN": SecretStr(TOKEN), "ANTHROPIC_API_KEY": SecretStr(API_KEY)}
     if host:
-        secrets |= {"GITLAB_TOKEN": SecretStr(TOKEN), "GIT_HTTP_HOST": SecretStr(host)}
+        secrets |= {
+            "GITLAB_TOKEN": SecretStr(TOKEN),
+            "GIT_HTTP_HOST": SecretStr(host),
+        }
+        if host != "github.com":
+            secrets["GIT_FORGE"] = SecretStr("gitlab")
     return make_spec(secrets=secrets)
 
 
@@ -280,6 +373,69 @@ async def test_glab_on_a_gitlab_run_gets_a_placeholder_token_and_its_host(
     assert TOKEN not in state_text(tmp_path, run_id)
 
 
+GHES = "ghe.example.com"
+
+
+async def test_an_enterprise_server_run_reaches_its_own_host_alone(tmp_path: Path) -> None:
+    """A GitHub Enterprise Server is GitHub, not GitLab: gh's placeholders and host, the
+    token behind the proxy on that host only, the clone from it, and no github.com host."""
+    spec = make_spec(forge=ForgeTarget(git_host=GHES, api_url=f"https://{GHES}/api/v3"))
+    _, client, _ = await run_to_end(tmp_path, [Script(tui=at_prompt())], spec)
+
+    sandbox = client.only()
+    allow = sandbox.options.network.allow
+    assert GHES in allow
+    assert not {*adapter_module.GITHUB_HOSTS} & set(allow)
+    basic = base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
+    inject = sandbox.options.network.inject
+    assert inject[GHES] == {"Authorization": f"Basic {basic}"}
+    assert not {"github.com", "api.github.com"} & set(inject)
+    env = env_file(sandbox)
+    assert env["GH_HOST"] == GHES
+    assert env["GH_ENTERPRISE_TOKEN"] == adapter_module.PLACEHOLDER_GH_TOKEN
+    assert not set(GLAB_KEYS) & set(env)
+    setup = next(c for c in sandbox.commands if c.envs.get("BASE"))
+    assert setup.envs["REMOTE"] == f"https://{GHES}/acme/widgets.git"
+    assert TOKEN not in client.everything_seen()
+
+
+async def test_a_private_ca_is_refused_before_any_sandbox(tmp_path: Path) -> None:
+    client = FakeSandboxClient(scripts=[Script(tui=at_prompt())])
+    adapter = adapter_for(tmp_path, client)
+    spec = make_spec(forge=ForgeTarget(git_host=GHES, ca_pem="-----BEGIN CERTIFICATE-----"))
+
+    with pytest.raises(SpawnError, match="host runtime") as refused:
+        await adapter.spawn(spec)
+    assert refused.value.reason is SpawnReason.CONFIG
+    assert client.sandboxes == {}
+
+
+async def test_the_run_spec_forge_wins_over_the_granted_one(tmp_path: Path) -> None:
+    secrets = {
+        "GH_TOKEN": SecretStr(TOKEN),
+        "ANTHROPIC_API_KEY": SecretStr(API_KEY),
+        "GIT_FORGE": SecretStr("gitlab"),
+        "GIT_HTTP_HOST": SecretStr("gitlab.example.com"),
+    }
+    spec = make_spec(secrets=secrets, forge=ForgeTarget(git_host=GHES))
+    _, client, _ = await run_to_end(tmp_path, [Script(tui=at_prompt())], spec)
+
+    sandbox = client.only()
+    assert GHES in sandbox.options.network.allow
+    assert "gitlab.example.com" not in sandbox.options.network.allow
+    assert set(sandbox.options.network.inject) & {GHES, "gitlab.example.com"} == {GHES}
+    assert not set(GLAB_KEYS) & set(env_file(sandbox))
+
+
+async def test_a_github_com_run_keeps_github_com_hosts(tmp_path: Path) -> None:
+    _, client, _ = await run_to_end(tmp_path, [Script(tui=at_prompt())])
+
+    sandbox = client.only()
+    assert {*adapter_module.GITHUB_HOSTS} <= set(sandbox.options.network.allow)
+    assert {"github.com", "api.github.com"} <= set(sandbox.options.network.inject)
+    assert "GH_HOST" not in env_file(sandbox)
+
+
 @pytest.mark.parametrize("host", ["", "github.com"])
 async def test_a_github_run_gets_no_glab_environment(tmp_path: Path, host: str) -> None:
     _, client, _ = await run_to_end(tmp_path, [Script(tui=at_prompt())], _on_host(host))
@@ -292,7 +448,7 @@ async def test_the_env_leak_check_passes_the_git_host_and_still_refuses_a_token(
 ) -> None:
     adapter = adapter_for(tmp_path, FakeSandboxClient())
     env = {"GITLAB_HOST": "gitlab.example.com", "LEAKED": f"x{TOKEN}"}
-    secrets = {"GH_TOKEN": TOKEN, "GIT_HTTP_HOST": "gitlab.example.com"}
+    secrets = {"GH_TOKEN": TOKEN, "GIT_HTTP_HOST": "gitlab.example.com", "GIT_FORGE": "gitlab"}
     with pytest.raises(SpawnError, match=r"carry a secret in LEAKED$") as refused:
         await adapter._write_launch(cast(Any, None), Launch(argv=("claude",), env={}), env, secrets)
     assert refused.value.reason is SpawnReason.CONFIG
@@ -356,6 +512,109 @@ async def test_a_resume_rearms_routes_and_rewrites_env_secrets_from_fresh_values
     assert env_file(sandbox)["DB_PASSWORD"] == fresh_db
 
 
+TICKET_KEYS = ("FACTORIAL_TICKET_KEY", "FACTORIAL_TICKET_PATH", "FACTORIAL_TICKET_REPO")
+TICKET_SECRETS = {
+    "FACTORIAL_TICKET_KEY": SecretStr("REF-1234"),
+    "FACTORIAL_TICKET_PATH": SecretStr("forge"),
+    "FACTORIAL_TICKET_REPO": SecretStr("acme/widgets-issues"),
+}
+TICKET_SOURCE = Path(ticket_command.__file__).read_text("utf-8")
+
+
+@pytest.fixture
+def probe_envs(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, str] | None]:
+    """The delivery check's environment, as each supervisor the adapter starts is handed it."""
+    seen: list[Mapping[str, str] | None] = []
+    supervise = adapter_module.E2bAdapter._supervise
+
+    def recording(
+        self: adapter_module.E2bAdapter,
+        run_dir: Path,
+        state: adapter_module._RunState,
+        sandbox: Any,
+        probe_env: Mapping[str, str] | None,
+    ) -> None:
+        seen.append(probe_env)
+        supervise(self, run_dir, state, sandbox, probe_env)
+
+    monkeypatch.setattr(adapter_module.E2bAdapter, "_supervise", recording)
+    return seen
+
+
+async def test_the_ticket_command_is_written_executable_into_every_sandbox(tmp_path: Path) -> None:
+    """The worker's own file, so the command always matches the adapter that launched the run,
+    run by the template's `python3` from a root-owned folder on the agent's PATH."""
+    _, client, _ = await run_to_end(tmp_path, [Script(tui=at_prompt())], make_spec())
+
+    sandbox = client.only()
+    text, user = sandbox.files[TICKET_COMMAND]
+    assert user == "root" and text.decode() == f"#!/usr/bin/env python3\n{TICKET_SOURCE}"
+    assert any("chmod 755" in c.command and TICKET_COMMAND in c.command for c in sandbox.commands)
+
+
+async def test_the_agent_sees_its_ticket_values_and_the_leak_check_lets_them_pass(
+    tmp_path: Path,
+) -> None:
+    spec = make_spec(secrets={**make_spec().secrets, **TICKET_SECRETS})
+    _, client, _ = await run_to_end(tmp_path, [Script(tui=at_prompt())], spec)
+
+    env = env_file(client.only())
+    assert [env[key] for key in TICKET_KEYS] == ["REF-1234", "forge", "acme/widgets-issues"]
+
+
+async def test_a_resume_hands_a_run_spawned_before_ticket_access_its_ticket_values(
+    tmp_path: Path, probe_envs: list[Mapping[str, str] | None]
+) -> None:
+    client = FakeSandboxClient(scripts=[Script(tui=TuiScript()), Script(tui=at_prompt())])
+    adapter = adapter_for(tmp_path, client)
+    handle = await adapter.spawn(make_spec())
+    assert not set(TICKET_KEYS) & set(env_file(client.only()))
+    await asyncio.sleep(0)
+    await adapter.interrupt(handle.run_id)
+    await adapter.drain()
+
+    await adapter.resume(
+        handle.run_id, "address the review", {**make_spec().secrets, **TICKET_SECRETS}
+    )
+    await _finish_session(adapter, handle.run_id)
+
+    assert env_file(client.only())["FACTORIAL_TICKET_PATH"] == "forge"
+    resumed = probe_envs[-1]
+    assert resumed is not None and resumed["FACTORIAL_TICKET_KEY"] == "REF-1234"
+
+
+async def test_a_resume_drops_a_ticket_value_its_fresh_values_no_longer_carry(
+    tmp_path: Path,
+) -> None:
+    client = FakeSandboxClient(scripts=[Script(tui=TuiScript()), Script(tui=at_prompt())])
+    adapter = adapter_for(tmp_path, client)
+    handle = await adapter.spawn(make_spec(secrets={**make_spec().secrets, **TICKET_SECRETS}))
+    assert env_file(client.only())["FACTORIAL_TICKET_REPO"] == "acme/widgets-issues"
+    await asyncio.sleep(0)
+    await adapter.interrupt(handle.run_id)
+    await adapter.drain()
+
+    fresh = {key: value for key, value in TICKET_SECRETS.items() if key != "FACTORIAL_TICKET_REPO"}
+    await adapter.resume(handle.run_id, "address the review", {**make_spec().secrets, **fresh})
+    await _finish_session(adapter, handle.run_id)
+
+    env = env_file(client.only())
+    assert env["FACTORIAL_TICKET_KEY"] == "REF-1234" and "FACTORIAL_TICKET_REPO" not in env
+    assert "FACTORIAL_TICKET_REPO" not in state_text(tmp_path, handle.run_id)
+
+
+async def test_the_delivery_check_is_handed_the_ticket_values(
+    tmp_path: Path, probe_envs: list[Mapping[str, str] | None]
+) -> None:
+    spec = delivering_spec(secrets={**delivering_spec().secrets, **TICKET_SECRETS})
+    await run_to_end(tmp_path, [Script(tui=at_prompt())], spec)
+
+    seen = probe_envs[0]
+    assert seen is not None
+    assert seen["FACTORIAL_TICKET_PATH"] == "forge" and seen["FACTORIAL_TICKET_KEY"] == "REF-1234"
+    assert not any(key.startswith("FACTORIAL_GATEWAY") for key in seen)
+
+
 async def test_a_runs_end_beside_a_serving_preview_scrubs_the_env_file(tmp_path: Path) -> None:
     """The sandbox stays awake, and publicly reachable, for the preview: an exposed value must
     not stay on its disk."""
@@ -392,6 +651,27 @@ async def test_a_project_secret_cannot_replace_a_variable_the_adapter_sets(
         )
     assert refused.value.reason is SpawnReason.CONFIG
     assert HOME_SEEN not in client.everything_seen()
+
+
+@pytest.mark.parametrize("delivery", ["env", "route"])
+async def test_a_project_secret_named_as_a_ticket_value_is_refused_not_handed_over(
+    tmp_path: Path, delivery: str
+) -> None:
+    """The leak check passes a ticket value, so a project secret under its name would reach the
+    agent's environment, and the run state, as it is."""
+    value = "rp-e2bTestProjectSecretMustNeverEnter"
+    route = SecretRoute(name="FACTORIAL_TICKET_REPO", host="backboard.railway.com", header="x-r")
+    overrides: dict[str, object] = (
+        {"secret_env": ("FACTORIAL_TICKET_REPO",), "secret_routes": ()}
+        if delivery == "env"
+        else {"secret_env": (), "secret_routes": (route,)}
+    )
+    secrets = {**make_spec().secrets, "FACTORIAL_TICKET_REPO": SecretStr(value)}
+    client = FakeSandboxClient()
+    with pytest.raises(SpawnError, match="FACTORIAL_TICKET_REPO") as refused:
+        await adapter_for(tmp_path, client).spawn(delivering_spec(secrets=secrets, **overrides))
+    assert refused.value.reason is SpawnReason.CONFIG
+    assert value not in client.everything_seen()
 
 
 async def test_an_exposed_secret_with_no_value_is_refused_like_a_route(tmp_path: Path) -> None:
@@ -455,7 +735,7 @@ async def test_the_session_launches_through_the_root_scripts_with_no_shell_inter
 
     sandbox = client.only()
     setup = next(c for c in sandbox.commands if c.envs.get("BASE"))
-    assert setup.envs == {"REPO": "acme/widgets", "BASE": "feature/x"}
+    assert setup.envs == {"REMOTE": "https://github.com/acme/widgets.git", "BASE": "feature/x"}
     assert "feature/x" not in setup.command
     argv = sandbox.files[ARGV][0].split(b"\0")
     assert argv[0] == b"claude" and b"-p" not in argv

@@ -24,6 +24,7 @@ from runtime.adapters._cli.environment import (
     host_session_environment,
     worktree_env,
 )
+from runtime.adapters._cli.forge import run_forge
 from runtime.adapters._cli.launch import ENV_SIGNALS
 from runtime.adapters.codex_cli.auth import (
     AUTH_MODE_BEDROCK,
@@ -276,7 +277,7 @@ def tui_environment(
     keeps of the worker's (`host_session_environment`; codex reads no base URL from it) with the
     run's git env and secrets; both carry the agent's git identity. Either way its HOME is
     `home`, the run's own (`HOME_DIRNAME`). The config pin comes last."""
-    identity = agent_git_identity(bot_login)
+    identity = agent_git_identity(bot_login, run_forge(secrets)[1])
     if credential_less:
         env = identity | _credential_free_environment(secrets, config_dir)
     else:

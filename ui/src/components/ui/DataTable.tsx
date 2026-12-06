@@ -64,6 +64,7 @@ export function DataTable<T, K extends string = string>({
   isHeadSticky = false,
   isTopAligned,
   stack,
+  foot,
 }: {
   /** What the table lists; its accessible name. */
   label: string;
@@ -91,14 +92,12 @@ export function DataTable<T, K extends string = string>({
    *  where one cell grows a field or an error under it and the others must stay level with it. */
   isTopAligned?: (row: T) => boolean;
   stack?: Stack<K>;
+  /** A last row that sums the others; on a phone, the last item. */
+  foot?: Record<K, ReactNode> | false;
 }) {
   const phone = useIsPhone();
   const all = rows ?? [];
-  const pages = rowsPerPage ? Math.max(1, Math.ceil(all.length / rowsPerPage)) : 1;
-  const current = Math.min(Math.max(page, 1), pages);
-  const shown = rowsPerPage ? all.slice((current - 1) * rowsPerPage, current * rowsPerPage) : all;
-  const from = all.length === 0 ? 0 : rowsPerPage ? (current - 1) * rowsPerPage + 1 : 1;
-  const to = rowsPerPage ? Math.min(current * rowsPerPage, all.length) : all.length;
+  const shown = pageOf(all, rowsPerPage, page);
 
   if (rows === undefined && isLoading)
     return <SkeletonRows rows={4} columns={Math.min(head.length, 5)} />;
@@ -130,6 +129,7 @@ export function DataTable<T, K extends string = string>({
                   href={rowHref?.(row)}
                 />
               ))}
+              {foot && <StackedRow head={head} stack={stack} values={foot} isTotal />}
             </ul>
           )}
         </>
@@ -215,21 +215,40 @@ export function DataTable<T, K extends string = string>({
                 ))
               )}
             </tbody>
+            {foot && (
+              <tfoot
+                className={cx("border-t border-default font-bold", isLoading && "opacity-loading")}
+              >
+                <tr>
+                  {head.map((column, index) => {
+                    const Cell = index === 0 ? "th" : "td";
+                    return (
+                      <Cell
+                        key={column.key}
+                        scope={index === 0 ? "row" : undefined}
+                        className={cx(
+                          "px-3 py-2",
+                          column.align === "end" ? "text-right tabular-nums" : "text-left",
+                        )}
+                      >
+                        {foot[column.key]}
+                      </Cell>
+                    );
+                  })}
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       )}
-      {rowsPerPage && all.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-default px-3 py-2">
-          <p className="text-body-sm text-subtle tabular-nums" aria-live="polite">
-            {from} to {to} of {all.length}
-          </p>
-          <Pagination
-            label={`${label} pages`}
-            pages={pages}
-            selectedIndex={current - 1}
-            onChange={(index) => onSetPage?.(index + 1)}
-          />
-        </div>
+      {rowsPerPage && (
+        <PageBar
+          label={label}
+          total={all.length}
+          rowsPerPage={rowsPerPage}
+          page={page}
+          onSetPage={onSetPage}
+        />
       )}
     </div>
   );
@@ -277,11 +296,13 @@ function StackedRow<K extends string>({
   stack,
   values,
   href,
+  isTotal = false,
 }: {
   head: Column<K>[];
   stack: Stack<K>;
   values: Record<K, ReactNode>;
   href?: string;
+  isTotal?: boolean;
 }) {
   const link = useRowLink(href ?? "");
   const names = new Map(head.map((column) => [column.key, column.content]));
@@ -290,7 +311,8 @@ function StackedRow<K extends string>({
     <li
       onClick={href ? link.onClick : undefined}
       className={cx(
-        "space-y-2 border-b border-default px-4 py-3 transition-colors duration-50 last:border-b-0 hover:bg-neutral-subtle-hovered",
+        "space-y-2 border-b border-default px-4 py-3 last:border-b-0",
+        isTotal ? "font-bold" : "transition-colors duration-50 hover:bg-neutral-subtle-hovered",
         href && link.className,
       )}
     >
@@ -392,6 +414,51 @@ export function pageWindow(pages: number, selected: number): (number | "gap")[] 
     else if (out.at(-1) !== "gap") out.push("gap");
   }
   return out;
+}
+
+/** A page past the last one shows the last, so a list that shrank under a reader is not empty. */
+function clampPage(total: number, rowsPerPage: number, page: number) {
+  const pages = Math.max(1, Math.ceil(total / rowsPerPage));
+  return { pages, current: Math.min(Math.max(page, 1), pages) };
+}
+
+/** The rows one page shows. One-based, as `DataTable`'s `page` is. */
+export function pageOf<T>(rows: T[], rowsPerPage: number | undefined, page: number): T[] {
+  if (!rowsPerPage) return rows;
+  const { current } = clampPage(rows.length, rowsPerPage, page);
+  return rows.slice((current - 1) * rowsPerPage, current * rowsPerPage);
+}
+
+/** Under a paged list: which rows are shown, and the pages. A table's own, and a grid's. */
+export function PageBar({
+  label,
+  total,
+  rowsPerPage,
+  page,
+  onSetPage,
+}: {
+  /** What the list lists; the pages are named after it. */
+  label: string;
+  total: number;
+  rowsPerPage: number;
+  page: number;
+  onSetPage?: (page: number) => void;
+}) {
+  if (total === 0) return null;
+  const { pages, current } = clampPage(total, rowsPerPage, page);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-default px-3 py-2">
+      <p className="text-body-sm text-subtle tabular-nums" aria-live="polite">
+        {(current - 1) * rowsPerPage + 1} to {Math.min(current * rowsPerPage, total)} of {total}
+      </p>
+      <Pagination
+        label={`${label} pages`}
+        pages={pages}
+        selectedIndex={current - 1}
+        onChange={(index) => onSetPage?.(index + 1)}
+      />
+    </div>
+  );
 }
 
 export function Pagination({

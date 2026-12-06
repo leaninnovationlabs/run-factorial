@@ -56,7 +56,7 @@ TICKET = {"ticket": "12", "ticket_owner": "operator", "repo": "acme/widgets"}
 BOT_LOGIN = "sentinel[bot]"
 
 ISSUE = IssueState(
-    number=12,
+    key="12",
     title="Add a widget",
     body="please",
     state="open",
@@ -65,7 +65,7 @@ ISSUE = IssueState(
 )
 
 UNASSIGNED = IssueState(
-    number=12, title="Add a widget", body="", state="open", labels=frozenset(), assignees=()
+    key="12", title="Add a widget", body="", state="open", labels=frozenset(), assignees=()
 )
 
 
@@ -210,6 +210,10 @@ class CountingState:
     async def pr_mergeability(self, number: int) -> Mergeability:
         self.calls["pr_mergeability"] += 1
         return await self._inner.pr_mergeability(number)
+
+    async def pr_merged_by(self, number: int) -> str | None:
+        self.calls["pr_merged_by"] += 1
+        return await self._inner.pr_merged_by(number)
 
     @property
     def approvals_bound_to_head(self) -> bool:

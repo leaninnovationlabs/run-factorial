@@ -5,15 +5,15 @@ A Jira project still keeps its code on GitHub or GitLab, so those halves must be
 apart. `CompositeStateSource` is the pairing: predicates keep calling `source.issue()` and
 `source.branches()` and do not know which adapter answered.
 
-Writes stay on `Projector` until the registries land. These protocols are the observe half
-only (tech-stack.md decision 90).
+These protocols are the observe half only; the writes are `TicketWrites` and `CodeWrites`
+(`adapters/bindings.py`, tech-stack.md decision 90).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from orchestrator.adapters.state import (
     BranchState,
@@ -29,7 +29,6 @@ from orchestrator.adapters.state import (
 )
 
 __all__ = [
-    "FORGE_KINDS",
     "CompositeStateSource",
     "Forge",
     "SourceForge",
@@ -38,10 +37,6 @@ __all__ = [
     "forge_kind_of",
     "views_from_source",
 ]
-
-
-#: Kinds that can host code. A tracker kind in this set is its own forge (decision 64).
-FORGE_KINDS: Final[frozenset[str]] = frozenset({"github", "gitlab"})
 
 
 def _login_matches(login: str, bot_login: str) -> bool:
@@ -55,26 +50,29 @@ def forge_kind_of(
 ) -> str | None:
     """Which code host this project uses.
 
-    A ticket source that is also a forge decides, and a missing one is GitHub (decision 64).
-    `settings["forge"]` names the forge only for a tracker that hosts no code (`jira`); with
-    none, that kind has no forge. On a GitHub or GitLab source the key is ignored: the
-    dashboard writes `"gitlab"` there as a form hint and never clears it, so a source switched
-    back to GitHub still carries it.
+    A ticket source that is also a forge decides (decision 64); the API keeps such a source on
+    the Git source's host, so the two agree. Otherwise `settings["forge"]` decides — the Git
+    source page's choice, set before any ticket source exists — and with none it is GitHub, or
+    no forge at all for a tracker that hosts no code (`jira`). Which kinds host code is the
+    registry's answer (`is_code_host`).
     """
-    if tracker_kind in FORGE_KINDS:
+    # Deferred: the registry imports this module.
+    from orchestrator.adapters.registry import is_code_host
+
+    if tracker_kind and is_code_host(tracker_kind):
         return tracker_kind
-    if not tracker_kind:
-        return "github"
     raw = settings.get("forge") if settings is not None else None
-    return raw if isinstance(raw, str) and raw in FORGE_KINDS else None
+    if isinstance(raw, str) and is_code_host(raw):
+        return raw
+    return None if tracker_kind else "github"
 
 
 @runtime_checkable
 class Tracker(Protocol):
     """Issue-side of one snapshot: the ticket, its conversation, and who may author delivery.
 
-    Writes (labels, assignees, comment, close) stay on `Projector` for now. `is_delivery_author`
-    is the issue-comment fence: a Jira tracker must not treat a GitHub bot login as its own.
+    `is_delivery_author` is the issue-comment fence: a Jira tracker must not treat a GitHub bot
+    login as its own.
     """
 
     async def issue(self) -> IssueState: ...
@@ -102,6 +100,7 @@ class Forge(Protocol):
     async def pr_reviews(self, number: int) -> Sequence[ReviewState]: ...
     async def pr_review_verdict(self, number: int) -> ReviewVerdict: ...
     async def pr_mergeability(self, number: int) -> Mergeability: ...
+    async def pr_merged_by(self, number: int) -> str | None: ...
 
     @property
     def approvals_bound_to_head(self) -> bool: ...
@@ -171,6 +170,9 @@ class SourceForge:
     async def pr_mergeability(self, number: int) -> Mergeability:
         return await self.inner.pr_mergeability(number)
 
+    async def pr_merged_by(self, number: int) -> str | None:
+        return await self.inner.pr_merged_by(number)
+
     @property
     def approvals_bound_to_head(self) -> bool:
         return self.inner.approvals_bound_to_head
@@ -188,11 +190,9 @@ def views_from_source(
     bot_login: str = "",
     author: AuthorFence = _login_matches,
 ) -> tuple[SourceTracker, SourceForge]:
-    """Split one `StateSource` into the two views `CompositeStateSource` pairs.
-
-    Same-host projects (GitHub issues on GitHub, GitLab issues on GitLab) wrap the same
-    source twice. A mixed pairing wraps two different sources.
-    """
+    """Split one `StateSource` into the two views `CompositeStateSource` pairs. The caller keeps
+    the half it needs: a tracker splits the snapshot of its ticket source, and a forge the
+    snapshot of the code repository."""
     return (
         SourceTracker(source, bot_login=bot_login, author=author),
         SourceForge(source, bot_login=bot_login, author=author),
@@ -242,6 +242,9 @@ class CompositeStateSource:
 
     async def pr_mergeability(self, number: int) -> Mergeability:
         return await self.forge.pr_mergeability(number)
+
+    async def pr_merged_by(self, number: int) -> str | None:
+        return await self.forge.pr_merged_by(number)
 
     @property
     def approvals_bound_to_head(self) -> bool:

@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this repo is
 
 This repo is the **factorial** ADLC orchestrator (`orchestrator/` + `runtime/` + `ui/`):
-GitHub or GitLab issues flow through the Agent Development Life Cycle, AI agents do the work of each
+GitHub or GitLab issues, or tickets on another tracker through the tracker contract, flow through the Agent Development Life Cycle, AI agents do the work of each
 phase on runtime adapters (`claude_cli`, `codex_cli`, and both CLIs in an E2B sandbox:
 `claude_e2b`, `codex_e2b`), and humans approve at defined gates.
 
@@ -118,11 +118,14 @@ nothing replaces it.
 
 ## Config formats
 
-All three use `specVersion: factorial/v1` and are read from a target repo's `.factorial/`
-folder. `adlc/v1` still parses: a pinned snapshot says it for ever (issue #138).
-`processes/process-<name>.yaml` (`kind: Process`), `agents/<name>/agent.yaml` (`kind: Agent`,
-folder name == the `agent:` name; prompts are markdown files, never inlined YAML),
-`mcp/<name>.yaml` (`kind: McpServer`, file stem == the tool prefix). The field reference is
+All are read from a target repo's `.factorial/` folder; the YAML ones use
+`specVersion: factorial/v1`. `adlc/v1` still parses: a pinned snapshot says it for ever (issue
+#138). `processes/process-<name>.yaml` (`kind: Process`), `agents/<name>/agent.yaml` (`kind:
+Agent`, folder name == the `agent:` name; prompts are markdown files, never inlined YAML; a
+skill may carry a `references/` folder), and one `.mcp.json` (`mcpServers`, Factorial's extras
+under `"factorial"`), which an agent selects from by name with `mcp: [names]` (tech-stack
+decision 116). A pinned snapshot from before it still reads `mcp/<name>.yaml` and `mcp: {local,
+shared}`; a commit that writes that form is refused. The field reference is
 [`docs/process-yaml.md`](docs/process-yaml.md); the commented sample is
 `docs/samples/factorial-simple/`. Two rules a session gets wrong by default:
 
@@ -144,8 +147,9 @@ be pinned; `@latest` is refused at parse time.
 
 ## Editing conventions
 
-- Scope discipline: this phase is **GitHub or GitLab** (issues, PRs/MRs, and CI). App Runtime,
-  Jira, deploy steps, multi-repo tickets, and Projects v2 are explicit non-goals (design.md §9).
+- Scope discipline: this phase is **GitHub or GitLab** (issues, PRs/MRs, and CI), plus any
+  tracker that implements the tracker contract (tech-stack decision 108). App Runtime, deploy
+  steps, multi-repo tickets, and Projects v2 are explicit non-goals (design.md §9).
 - The scripts' header comments are load-bearing documentation. Keep them true when you change
   behavior — stale comments have cost this project full validation runs.
 
@@ -197,8 +201,12 @@ be pinned; `@latest` is refused at parse time.
   (design.md §7.18).
 - **GitHub credentials are per project.** A project's App private key, webhook secret or
   token is its own row in the `secret` store, encrypted, written only by the connection route
-  and never read back out. No deployment setting holds a GitHub credential: none is in `.env`,
-  and `*.pem` stays gitignored.
+  and never read back out. No deployment setting holds a GitHub credential but the optional App of
+  decision 100 (`FACTORIAL_GITHUB_APP__*`), and `*.pem` stays gitignored.
+- **A tracker's credential never enters a run.** A run reaches a ticket only when it is in the
+  repository its code-host token covers; any other ticket reaches the run only as the inputs its
+  step declares (tech-stack decision 112). A later egress proxy for all of a run's traffic will change this,
+  not a per-integration door.
 - **Agents run in worktrees under the adapter's `local_root`**, never the operator's
   working copy, and the adapter refuses any resolved path that escapes that root.
 

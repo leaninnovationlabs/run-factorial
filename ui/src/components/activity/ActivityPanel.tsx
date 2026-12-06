@@ -28,7 +28,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { StepRun, TimelineEntry } from "../../api/types";
+import type { StepRun, TimelineEntry, TrackerDisplay } from "../../api/types";
 import type { ForgeHost } from "../../forge";
 import { formatElapsed } from "../../format";
 import { ROLE_DOT } from "../../status";
@@ -78,7 +78,8 @@ export interface ActivityPanelProps {
   /** `owner/name`, for the forge links in the rows. Absent until the project query lands. */
   repo: string | null | undefined;
   /** Where those links open. Absent means GitHub. */
-  forge?: ForgeHost;
+  forge: ForgeHost;
+  tracker?: TrackerDisplay | null;
   /** The step the ticket has stopped on, whose link blinks. Null while it is simply running. */
   held: Held | null;
   activeKey: string | null;
@@ -129,6 +130,7 @@ export function ActivityPanel({
   order,
   repo,
   forge,
+  tracker = null,
   held,
   activeKey,
   onActiveKeyChange,
@@ -311,6 +313,7 @@ export function ActivityPanel({
                     : undefined
                 }
                 redo={redo && segment.run?.id === redo.runId ? redo : undefined}
+                forge={forge}
                 starting={segment.key === startingKey}
                 hidden={hidden}
                 startingRuntime={startingRuntime}
@@ -340,6 +343,7 @@ export function ActivityPanel({
                       entry={entry}
                       repo={repo}
                       forge={forge}
+                      tracker={tracker}
                       held={segmentHeld}
                       current={segmentHeld !== null && isCurrent(entry)}
                       cancelled={cancelled.get(entry.id)}

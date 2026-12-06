@@ -37,7 +37,7 @@ async def test_gitlab_media_fetches_an_upload_with_the_project_token() -> None:
         transport=httpx.MockTransport(handler),
     )
     ref = gitlab_media_refs("![a](/uploads/abc/shot.png)")[0]
-    fetched = await media.resolve([(ItemRef("issue", 4), ref)])
+    fetched = await media.resolve([(ItemRef("issue", "4"), ref)])
     assert fetched[0] is not None
     assert getattr(fetched[0], "media_type", None) == "image/png"
     assert seen == [("https://gitlab.example/group/app/uploads/abc/shot.png", "glpat-test")]
@@ -69,7 +69,7 @@ async def test_gitlab_media_sends_the_token_to_the_gitlab_origin_alone() -> None
         "![c](https://gitlab.example:8443/z.png) "
         "![d](/uploads/abc/moved.png)"
     )
-    await media.resolve([(ItemRef("issue", 4), ref) for ref in refs])
+    await media.resolve([(ItemRef("issue", "4"), ref) for ref in refs])
     assert seen == [
         ("https://gitlab.example.evil.example/x.png", None),
         ("https://evil.example/y.png", None),
@@ -107,7 +107,7 @@ async def test_gitlab_media_fetches_no_address_inside_the_deployment() -> None:
         "![c](http://2130706433/z.png) ![d](/uploads/abc/moved.png) "
         "![e](https://8.8.8.8/ok.png)"
     )
-    outcomes = await media.resolve([(ItemRef("issue", 4), ref) for ref in refs])
+    outcomes = await media.resolve([(ItemRef("issue", "4"), ref) for ref in refs])
     assert seen == [
         "https://1.1.1.1/group/app/uploads/abc/moved.png",
         "https://8.8.8.8/ok.png",

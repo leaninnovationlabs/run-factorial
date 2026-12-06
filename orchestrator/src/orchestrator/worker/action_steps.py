@@ -16,6 +16,7 @@ from orchestrator.db.models import (
     StepRunStatus,
 )
 from orchestrator.events import EventType
+from orchestrator.github.client import ConnectionRefused
 from orchestrator.worker.failures import _PERMANENT_CONFIG_ERRORS, _fail_permanently, _fail_run
 from orchestrator.worker.tick_context import (
     _FAILED_STATUSES,
@@ -119,7 +120,7 @@ async def _start_action(tick: _Tick, step: ActionStep, *, attempt: int) -> None:
             github=contract,
         )
         result = await action(ctx)
-    except (LeaseLost, AgentRuntimeError):
+    except (LeaseLost, AgentRuntimeError, ConnectionRefused):
         # The same structural guard as `_start_attempt`'s: `_start_action` never renews a lease or
         # spawns today, but the bare `RuntimeError` catch below must not depend on that.
         #

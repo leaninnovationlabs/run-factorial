@@ -12,7 +12,14 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import type { ProjectDetail, ProjectReadiness, ReadinessItem, ReadinessKey } from "../../api/types";
 import { ConfigurationLedger } from "./ReadinessLedger";
-import { CHECKING, ledgerRows, retiredSection, sectionRows, UNCHECKED } from "./readiness";
+import {
+  CHECKING,
+  ledgerRows,
+  ROW_TITLES,
+  retiredSection,
+  sectionRows,
+  UNCHECKED,
+} from "./readiness";
 
 const item = (
   key: ReadinessKey,
@@ -43,6 +50,13 @@ const PROBED: ProjectReadiness = {
   ],
   warnings: [],
 };
+
+describe("ROW_TITLES", () => {
+  it("names the tracker's rows, so no message prints undefined", () => {
+    expect(ROW_TITLES.tracker).toBeTruthy();
+    expect(ROW_TITLES.tracker_users).toBeTruthy();
+  });
+});
 
 describe("ledgerRows", () => {
   it("holds a place for the gate approvers row after the other probe rows", () => {

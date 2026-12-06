@@ -4,7 +4,7 @@
  * changed in its own row. A project key is supplied as an environment variable or as a header the
  * egress proxy sets (decision 75), and the guide under the table says the difference, because the
  * choice decides whether the agent can read the value. Keys the orchestrator supplies another way
- * (the minted token, a runtime's key, the ticket source's) are listed too, so the table is the
+ * (the minted token, a runtime's key, the Git source's) are listed too, so the table is the
  * whole picture, and each says where it is changed. A reader without `projects:manage` sees the
  * table and no controls.
  */
@@ -21,6 +21,7 @@ import type {
   SecretDelivery,
   SecretDeliveryWrite,
 } from "../../api/types";
+import { forgeHost } from "../../forge";
 import { NO_VALUE } from "../../format";
 import { configurationHref } from "../project/place";
 import {
@@ -39,18 +40,17 @@ import {
   TextField,
   VisuallyHidden,
 } from "../ui";
-import { EGRESS_ALLOWLIST, listSetting } from "./PermitsBody";
+import { GITLAB_TOKEN, GITLAB_WEBHOOK_SECRET } from "./GitSourceFields";
+import { EGRESS_ALLOWLIST, egressHostsOf, listSetting } from "./PermitsBody";
 import { INTRO } from "./RowMessage";
 
 /** `worker.agent_steps._TOKEN_KEY`: minted per run on GitHub, never stored anywhere. */
 const GH_TOKEN = "GH_TOKEN";
-/** The project PAT a GitLab ticket source presents in place of a minted token. */
-const GITLAB_TOKEN = "GITLAB_TOKEN";
-/** What the Tickets page writes for a GitLab source, so each is changed there. Removing the
- *  token here would cut the project off from GitLab unless the deployment sets its own. */
-const GITLAB_SOURCE_SECRETS = new Set([GITLAB_TOKEN, "GITLAB_WEBHOOK_SECRET", "GITLAB_CA_BUNDLE"]);
+/** What the Git source page writes for GitLab, so each is changed there. Removing the token
+ *  here would cut the project off from GitLab unless the deployment sets its own. */
+const GITLAB_SOURCE_SECRETS = new Set([GITLAB_TOKEN, GITLAB_WEBHOOK_SECRET, "GITLAB_CA_BUNDLE"]);
 
-/** The GitHub connection's own secrets: written through the ticket source, never stored here. */
+/** The GitHub connection's own secrets: written through the Git source, never stored here. */
 const CONNECTION_SECRETS = new Set([
   "GITHUB_CONNECTION_PRIVATE_KEY",
   "GITHUB_CONNECTION_WEBHOOK_SECRET",
@@ -69,7 +69,8 @@ export function secretRows(project: ProjectDetail): SecretRow[] {
   const runtime = new Map(project.runtime_provided_secrets.map((r) => [r.name, r]));
   const stored = new Set(project.secret_names);
   const deliveries = new Map(project.secret_deliveries.map((d) => [d.name, d]));
-  const gitlab = project.ticket_source?.kind === "gitlab";
+  const gitlab =
+    forgeHost(project.ticket_source, project.settings, project.forge).kind === "gitlab";
   const names = [
     ...new Set([
       ...project.declared_secrets,
@@ -101,9 +102,10 @@ const DELIVERY = {
   header: { label: "Header", appearance: "information" },
 } as const;
 
-/** A row the operator may change here: stored on this project, and not the ticket source's. */
+/** A row the operator may change here: stored on this project, and not the Git source's. */
 function editable(project: ProjectDetail, row: SecretRow): boolean {
-  const gitlab = project.ticket_source?.kind === "gitlab";
+  const gitlab =
+    forgeHost(project.ticket_source, project.settings, project.forge).kind === "gitlab";
   return row.kind === "project" && !(gitlab && GITLAB_SOURCE_SECRETS.has(row.name));
 }
 
@@ -194,7 +196,7 @@ function removalOf(row: SecretRow) {
  *  it decides what the agent can do with the value: one option to a line, its tag where the table
  *  shows it, and what it means beside the tag. */
 function DeliveryGuide({ project }: { project: ProjectDetail }) {
-  const hasHosts = listSetting(project.settings, EGRESS_ALLOWLIST).length > 0;
+  const hasHosts = egressHostsOf(project).length > 0;
   return (
     <section
       className="-mx-4 space-y-3 border-t border-default px-4 pt-4"
@@ -289,13 +291,13 @@ function ValueCell({ row }: { row: SecretRow }) {
 }
 
 function SourceCell({ project, row }: { project: ProjectDetail; row: SecretRow }) {
-  const tickets = (
-    <Link to={configurationHref(project.id, "ticket-source")} className={LINK}>
-      Tickets
+  const gitSource = (
+    <Link to={configurationHref(project.id, "repository-setup")} className={LINK}>
+      Git source
     </Link>
   );
   if (row.kind === "minted") return <>Factorial mints it for each run</>;
-  if (row.kind === "managed") return <>The GitHub connection, on the {tickets} page</>;
+  if (row.kind === "managed") return <>The GitHub connection, on the {gitSource} page</>;
   if (row.kind === "runtime") {
     return (
       <div className="space-y-1">
@@ -312,7 +314,11 @@ function SourceCell({ project, row }: { project: ProjectDetail; row: SecretRow }
       </div>
     );
   }
-  return editable(project, row) ? <>This project</> : <>The ticket source, on the {tickets} page</>;
+  return editable(project, row) ? (
+    <>This project</>
+  ) : (
+    <>The GitLab connection, on the {gitSource} page</>
+  );
 }
 
 function SuppliedCell({ project, row }: { project: ProjectDetail; row: SecretRow }) {
@@ -357,10 +363,14 @@ export function SecretsBody({ project }: { project: ProjectDetail }) {
   const [removing, setRemoving] = useState<SecretRow | null>(null);
   const table = useRef<HTMLDivElement>(null);
 
-  const hosts = listSetting(project.settings, EGRESS_ALLOWLIST);
+  const own = listSetting(project.settings, EGRESS_ALLOWLIST);
+  const hosts = egressHostsOf(project);
   const pick = hosts.length > 0 && hosts.every((host) => !host.startsWith("*."));
-  // With one exact egress host there is nothing to choose, so a header starts on it.
-  const sole = (hosts.length === 1 && pick && hosts[0]) || "";
+  // With one exact egress host there is nothing to choose, so a header starts on it. The
+  // project's own host counts first: the deployment's default hosts are on every project, and a
+  // project adds a host for the token it routes.
+  const candidates = own.length > 0 ? own : hosts;
+  const sole = (candidates.length === 1 && pick && candidates[0]) || "";
 
   const current = rows.find((row) => row.name === editing);
   // With no egress host and no header saved, every key is an environment variable and no row

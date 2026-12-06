@@ -19,7 +19,12 @@ from githubkit.exception import RequestError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.adapters.registry import host_failure
+from orchestrator.adapters.registry import (
+    display_of,
+    host_failure,
+    project_people,
+    tracker_kind_for,
+)
 from orchestrator.adapters.state import BranchState
 from orchestrator.api.deps import RunObserver
 from orchestrator.api.schemas import ApprovalOut, ReviewOut
@@ -70,7 +75,7 @@ from orchestrator.worker.failures import spoken
 from orchestrator.worker.interrupts import pending_resume_request
 from orchestrator.worker.reconcile import escalated_since, pending_unblock_request
 from orchestrator.worker.retries import RetryRefusal, pending_step_retry, retry_refusal
-from orchestrator.worker.templates import _glob
+from orchestrator.worker.templates import _glob, ticket_values
 from orchestrator.worker.tick_context import (
     _FAILED_STATUSES,
     _next_attempt,
@@ -253,8 +258,8 @@ async def request_completion(
     """Ask the loop to check this run's postconditions now and accept it when they hold
     (decision 78). Returns the result and the request's event id, which the dashboard polls.
 
-    Refused unless the run is the latest attempt at the ticket's current step, of an agent or a
-    check step, in a status the loop may accept it from. An agent mid-turn is refused: the
+    Refused unless the run is the latest attempt at the ticket's current step, of an agent, check
+    or human gate step, in a status the loop may accept it from. An agent mid-turn is refused: the
     person interrupts it first. While one request is unanswered for this run another with the
     same `allow_unmet` records nothing, and `status` is then `pending`; one with the other
     `allow_unmet`, or one pending for another run, is refused.
@@ -280,9 +285,9 @@ async def request_completion(
     ):
         raise Conflict(f"Attempt {run.attempt} of {run.step_name} isn't the one this ticket is on.")
     step = (await pinned_config(session, ticket)).find_step(run.step_name)
-    if not isinstance(step, AgentStep | CheckStep):
+    if not isinstance(step, AgentStep | CheckStep | GateStep):
         raise Conflict(
-            f"{run.step_name} isn't an agent or check step, so it can't be forced complete."
+            f"{run.step_name} isn't an agent, check or gate step, so it can't be forced complete."
         )
     if run.kind == StepKind.AGENT and run.status == StepRunStatus.RUNNING:
         raise Conflict(
@@ -451,7 +456,7 @@ async def request_resume(
         # prompt injection could otherwise resume every park.
         raise Conflict(
             "This run paused at its session time limit, and only a person can resume it.",
-            hint="Press Resume on the ticket page in the dashboard.",
+            hint="Press Open session on the run's terminal in the dashboard.",
             code="ceiling",
         )
 
@@ -496,9 +501,10 @@ async def parked_at_its_step(session: AsyncSession, ticket: Ticket, run: StepRun
 
 
 #: Where to look instead, by the status a refused un-block found. The dashboard shows it
-#: beside the refusal, and an MCP caller reads it as `Next:`, so it names no tool.
+#: beside the refusal, and an MCP caller reads it as `Next:`, so it names no tool. `{pull}` and
+#: `{host}` are the project's own (`_not_blocked_hint`).
 _NOT_BLOCKED_HINTS: Final[dict[str, str]] = {
-    TicketStatus.WAITING_GATE: "It is waiting for a review. Review the pull request on GitHub.",
+    TicketStatus.WAITING_GATE: "It is waiting for a review. Review the {pull} on {host}.",
     TicketStatus.RUNNING: "It is running, so nothing needs to be unblocked.",
     TicketStatus.EXITED: "It has exited. Re-enter it to bring it back.",
 }
@@ -507,6 +513,15 @@ _NOT_BLOCKED_TOOL_HINTS: Final[dict[str, str]] = {
     TicketStatus.RUNNING: "Nothing is paused. Call factorial_ticket_get to see what it is doing.",
     TicketStatus.EXITED: "factorial_ticket_reenter",
 }
+
+
+async def _not_blocked_hint(session: AsyncSession, ticket: Ticket) -> str | None:
+    hint = _NOT_BLOCKED_HINTS.get(ticket.status)
+    if hint is None:
+        return None
+    project = await session.get_one(Project, ticket.project_id)
+    host = display_of(project, await tracker_kind_for(session, project))
+    return hint.format(pull=host.pull_name, host=host.name)
 
 
 async def request_unblock(session: AsyncSession, ticket: Ticket, actor: Actor) -> RequestResult:
@@ -523,7 +538,7 @@ async def request_unblock(session: AsyncSession, ticket: Ticket, actor: Actor) -
     if ticket.status != TicketStatus.BLOCKED:
         raise Conflict(
             "This ticket isn't blocked, so there is nothing to unblock.",
-            hint=_NOT_BLOCKED_HINTS.get(ticket.status),
+            hint=await _not_blocked_hint(session, ticket),
             code="not_blocked",
             tool_hint=_NOT_BLOCKED_TOOL_HINTS.get(ticket.status),
         )
@@ -596,7 +611,7 @@ async def request_approval(
     dashboard_only(
         actor,
         action="approve a step",
-        hint="Press Approve on the ticket page in the dashboard.",
+        hint="Press Approve Output on the ticket page in the dashboard.",
     )
     ticket = await ticket_of(session, run)
     step = await pinned_review_step(session, ticket, run)
@@ -754,7 +769,7 @@ async def _approval_refusal(
         ), offered
     if run.status == StepRunStatus.RUNNING:
         return Conflict(
-            "The agent is still working. Approve when it stops.", code="mid_turn"
+            "The agent is still working. Approve Output when it stops.", code="mid_turn"
         ), offered
     if not at_prompt:
         return Conflict(
@@ -764,7 +779,8 @@ async def _approval_refusal(
         ), offered
     if await pending_resume_request(session, ticket.id) is not None:
         return Conflict(
-            "A Resume of this run is still being answered. Approve when the agent stops again.",
+            "A Resume of this run is still being answered. "
+            "Approve Output when the agent stops again.",
             code="release_pending",
         ), offered
     if (
@@ -840,14 +856,10 @@ async def _branch_head(
     branches: Sequence[BranchState],
 ) -> BranchState:
     """The one branch the step's branch names, as `request_approval()` resolves it."""
-    repo = (
-        await session.execute(select(Project.github_repo).where(Project.id == ticket.project_id))
-    ).scalar_one()
-    values = {
-        "ticket": ticket.external_key,
-        "ticket_owner": ticket.owner_at_admission,
-        "repo": repo,
-    }
+    project = await session.get_one(Project, ticket.project_id)
+    values = ticket_values(
+        ticket, repo=project.github_repo, people=await project_people(session, project)
+    )
     glob = _glob(step.workspace.branch, values)
     head = sole_ref(branches, glob)
     if head is None:

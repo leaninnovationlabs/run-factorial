@@ -29,6 +29,10 @@ CODEX_BIN: Final = "codex"
 #: (`spawn_refusal`). An E2B template installs the CLI's latest instead, and its builder's smoke
 #: run checks the parse. The assistant's Bedrock relay knows this version's `namespace` tool and
 #: call (`runtime/assistant/adapters/codex_cli/relay.py`): a re-pin runs a tool call through it.
+#: This version leaves `shell_environment_policy`'s default excludes off, which is what lets
+#: `FACTORIAL_TICKET_KEY` and the run's `GH_TOKEN` or `GITLAB_TOKEN` reach the agent's shell:
+#: their names hold KEY and TOKEN, which those excludes strip. A re-pin re-checks it, or
+#: `factorial-ticket` refuses.
 PINNED_VERSION: Final = "0.164.0"
 FLAG_VERSION: Final = "--version"
 #: What `--version` prints before the version, on its first line.

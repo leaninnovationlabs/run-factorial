@@ -17,11 +17,13 @@ from fastmcp.exceptions import AuthorizationError
 from fastmcp.server.dependencies import get_access_token, get_context
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.adapters.bindings import Bindings
+from orchestrator.adapters.bindings import ProjectBindings
 from orchestrator.adapters.registry import (
+    UnknownHost,
     display_of,
     host_registries,
-    resolve_bindings,
+    resolve_project_bindings,
+    tracker_entry,
     tracker_kind_for,
 )
 from orchestrator.api.deps import (
@@ -30,17 +32,15 @@ from orchestrator.api.deps import (
     ConfigCommitWriter,
     RepoReader,
     github_config_source,
-    github_repo_reader,
     project_config_commit_writer,
     project_github,
     project_gitlab,
-    project_issue_writer,
+    repo_reader_over,
 )
 from orchestrator.api.services.errors import Unavailable
 from orchestrator.db.models import Project
 from orchestrator.db.session import session_scope
 from orchestrator.factorial import RepoConfigSource
-from orchestrator.github.issues import IssueWriter
 from orchestrator.gitlab.client import GitLabClient
 from orchestrator.settings import Settings, get_settings
 
@@ -70,19 +70,21 @@ GITLAB_MISSING = (
 class McpDeps:
     settings: Callable[[], Settings] = get_settings
     sessions: Sessions = session_scope
-    #: Opens an issue where the project's tickets live, on either host. Writes only ever go
-    #: through this port and `commit_writer`, never `bindings`: the assistant leaves both empty,
-    #: while its read ports still answer.
-    issue_writer: Callable[[Project], Awaitable[IssueWriter | None]] = project_issue_writer
+    #: False where nothing may write: the assistant's process. A write tool then refuses before
+    #: it calls a port or records an event, whatever its clients could do.
+    writes: bool = True
     #: The GitHub port. A GitLab project's tools read through `gitlab` (`tools/config.py`).
     config_source: Callable[[Project], Awaitable[RepoConfigSource | None]] = github_config_source
+    #: The assistant leaves it empty, while its read ports still answer.
     commit_writer: Callable[[Project], Awaitable[ConfigCommitWriter | None]] = (
         project_config_commit_writer
     )
-    #: The project's client and bot login.
+    #: The project's client and bot login. `ToolContext.bindings` builds on this port and
+    #: `gitlab`, so a ticket create opens its issue with their client.
     github: Callable[[Project], Awaitable[ApiGitHub | None]] = project_github
-    #: The observer a worker tick builds: the restart preview reads through it.
-    repo_reader: Callable[[Project], Awaitable[RepoReader | None]] = github_repo_reader
+    #: A stand-in for the observer the restart preview reads through. None builds it over
+    #: `ToolContext.bindings`, which reads the ticket at its tracker's reference.
+    repo_reader: Callable[[Project], Awaitable[RepoReader | None]] | None = None
     #: What a GitHub-reading tool says when its port is `None`.
     github_missing: str = GITHUB_NOT_CONNECTED
     #: A GitLab project's client, which opens its stored token.
@@ -102,19 +104,21 @@ class ToolContext:
     turn: ChatScope | None = None
 
     async def commit_writer(self, project: Project) -> ConfigCommitWriter:
-        writer = await self.deps.commit_writer(project)
+        writer = await self.deps.commit_writer(project) if self.deps.writes else None
         if writer is None:
             raise Unavailable(await self.unbound(project))
         return writer
 
-    async def issue_writer(self, project: Project) -> IssueWriter:
-        writer = await self.deps.issue_writer(project)
-        if writer is None:
+    async def bindings_to_write(self, project: Project) -> ProjectBindings:
+        """`bindings`, for a write: refused before any port is called where `deps.writes` is
+        off, and refused when the project has none."""
+        bindings = await self.bindings(project) if self.deps.writes else None
+        if bindings is None:
             raise Unavailable(await self.unbound(project))
-        return writer
+        return bindings
 
-    async def bindings(self, project: Project) -> Bindings | None:
-        """The project's tracker and forge over this context's read ports, for reading only."""
+    async def bindings(self, project: Project) -> ProjectBindings | None:
+        """The project's tracker and forge over this context's `github` and `gitlab` ports."""
         from orchestrator.worker.context import ProjectGitHub
 
         async def github(_session: AsyncSession, found: Project) -> ProjectGitHub | None:
@@ -127,17 +131,30 @@ class ToolContext:
             return await self.deps.gitlab(found)
 
         trackers, forges = host_registries(github, gitlab=gitlab)
-        return await resolve_bindings(self.session, project, trackers=trackers, forges=forges)
+        return await resolve_project_bindings(
+            self.session, project, trackers=trackers, forges=forges
+        )
 
     async def unbound(self, project: Project) -> str:
-        """What a tool says when the project's host is not connected."""
-        host = display_of(project, await tracker_kind_for(self.session, project))
+        """What a tool says when the project's host is not connected. A tracker that is not
+        installed is said to be so, never to want another host's connection."""
+        kind = await tracker_kind_for(self.session, project)
+        try:
+            tracker_entry(kind)
+        except UnknownHost as exc:
+            reason = str(exc)
+            return f"{reason[:1].upper()}{reason[1:]}."
+        host = display_of(project, kind)
         return self.deps.github_missing if host.github_app else self.deps.gitlab_missing
 
     async def repo_reader(self, project: Project) -> RepoReader:
-        reader = await self.deps.repo_reader(project)
+        if self.deps.repo_reader is not None:
+            reader = await self.deps.repo_reader(project)
+        else:
+            bindings = await self.bindings(project)
+            reader = None if bindings is None else repo_reader_over(bindings)
         if reader is None:
-            raise Unavailable(self.deps.github_missing)
+            raise Unavailable(await self.unbound(project))
         return reader
 
 

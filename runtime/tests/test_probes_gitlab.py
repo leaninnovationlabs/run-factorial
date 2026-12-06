@@ -49,6 +49,7 @@ async def test_gitlab_lists_merge_requests_when_the_host_is_not_github() -> None
     cli = _Cli()
     env = {
         "GIT_HTTP_HOST": "gitlab.com",
+        "GIT_FORGE": "gitlab",
         "GITLAB_TOKEN": "project-token",
     }
     found = await _matching_pulls(cli, _State(), "spec/42-*", env)  # type: ignore[arg-type]
@@ -120,6 +121,7 @@ async def test_gitlab_finds_marker_on_merge_request_notes() -> None:
     cli = _CommentCli()
     env = {
         "GIT_HTTP_HOST": "gitlab.com",
+        "GIT_FORGE": "gitlab",
         "GITLAB_TOKEN": "project-token",
     }
     state = _State()
@@ -145,6 +147,7 @@ async def test_gitlab_curl_passes_injected_ca_bundle() -> None:
     cli = _Cli()
     env = {
         "GIT_HTTP_HOST": "gitlab.example.com",
+        "GIT_FORGE": "gitlab",
         "GITLAB_TOKEN": "project-token",
         "CURL_CA_BUNDLE": "/tmp/factorial-gitlab-ca.pem",
     }

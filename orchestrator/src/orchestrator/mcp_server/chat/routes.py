@@ -4,9 +4,10 @@ Closed lists, so the model cannot send a person anywhere else. `DASHBOARD_ROUTES
 pages of `ui/src/components/shell/routes.tsx`, less its two "new" forms. An anchor is the name a
 control carries in its `data-assist-anchor` attribute.
 
-A project is a place with pages (tech-stack decision 69): its dashboard, its tickets, its
-configuration overview and one page per configuration section, whose `:section` is one of
-`SECTION_SLUGS` — the UI's `SectionSlug` (`ui/src/components/configuration/readiness.ts`).
+A project is a place with pages (tech-stack decision 69): its dashboard, its tickets, the page
+that initializes it, its configuration overview and one page per configuration section, whose
+`:section` is one of `SECTION_SLUGS` — the UI's `SectionSlug`
+(`ui/src/components/configuration/readiness.ts`).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ DASHBOARD_ROUTES: Final[tuple[str, ...]] = (
     "/projects",
     "/projects/:projectId",
     "/projects/:projectId/tickets",
+    "/projects/:projectId/initialize",
     "/projects/:projectId/configuration",
     "/projects/:projectId/configuration/:section",
     "/tickets/:ticketId",
@@ -31,6 +33,8 @@ DASHBOARD_ROUTES: Final[tuple[str, ...]] = (
     "/assistant",
     "/account/mcp",
     "/settings",
+    "/usage",
+    "/billing",
     "/members",
 )
 

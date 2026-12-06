@@ -52,6 +52,6 @@ objective. The run is complete only when your verdict comment is posted.
 
 - Do not change the design or the plan. A finding about either goes in the verdict.
 - Do not make a second fix pass, and do not fix Minor findings.
-- Do not stop and wait for input; nobody has to answer. Decide, and say in the verdict what
+- Do not stop and wait for input before you ask for review. Decide, and say in the verdict what
   you decided.
 - Do not merge, approve, add labels, or push to `__BASE_BRANCH__`.

@@ -415,7 +415,7 @@ async def test_observed_approval_merges_and_advances(world: World) -> None:
     assert ("comment", "ADLC complete — merged to main.") in world.projector.calls
     assert world.github.issue.labels == frozenset({"factorial:done"})
     # `terminal.actions.closeTicket` closes the issue, and only after the label and comment land.
-    assert ("close_issue", world.github.issue.number) in world.projector.calls
+    assert ("close_issue", world.issue_number) in world.projector.calls
     assert world.projector.calls[-1][0] == "close_issue"
     assert world.github.issue.state == "closed"
 
@@ -519,24 +519,39 @@ async def test_gate_approved_and_merged_before_the_poll_still_advances(world: Wo
     assert (await ticket_row(world)).status == TicketStatus.DONE
 
 
-async def test_gate_merged_without_approval_keeps_waiting(world: World) -> None:
-    """The honest outcome for a merge with NO qualifying approval: keep WAITING, visibly.
-
-    The gate's mandate is a named approver's approval — the merge itself is not one, and
-    blessing it would convert any review bypass on `main` into a silent auto-advance for exactly
-    the merges that skipped review. Nor is it a rejection: the closed-arm reads
-    closed-WITHOUT-merge as the reviewer's dismissal, which a merge is not. So the ticket stays
-    WAITING_GATE, deliberately, and the wait is recoverable: a retroactive approval on the merged
-    PR is honored on the next poll, without a re-merge, exactly like the race test above.
-
-    Bite note: against the pre-fix code only the RECOVERY half fails — the waiting half was also
-    the wedge's own (silent) behavior, so the first three ticks pass either way."""
+async def test_gate_advances_on_human_merge_without_approval(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A person merging the pick is their decision on it: the gate records them as the decider,
+    qualified as "merged", and advances without a second merge."""
+    world = await _build_world(maker, config=_process("proc"), bot_login=BOT_LOGIN)
     await advance_to_gate(world)
-    world.github.merge_externally()  # no approval at all
+    world.github.merge_externally(by="alice")  # no approval at all
+    world.projector.calls.clear()
+
+    await run_tick(world)
+
+    ticket = await ticket_row(world)
+    assert ticket.current_step == "done"
+    gate = next(run for run in await step_runs(world) if run.step_name == "spec_gate")
+    assert gate.status == StepRunStatus.APPROVED
+    assert gate.decided_by == "alice"
+    assert "merge_pr" not in world.projector.kinds()
+    approved = next(row for row in await event_rows(world) if row.type == "gate_approved")
+    assert approved.details["qualified_as"] == "merged"
+    assert approved.details["merged_sha"] is None
+
+
+async def test_gate_waits_on_bot_merge(maker: async_sessionmaker[AsyncSession]) -> None:
+    """The App's own merge is no person's decision, however its login is cased: a review bypass
+    on `main` must not become a silent advance. A retroactive approval still recovers it."""
+    world = await _build_world(maker, config=_process("proc"), bot_login=BOT_LOGIN)
+    await advance_to_gate(world)
+    world.github.merge_externally(by=BOT_LOGIN.upper())
     baseline = await event_types(world)
     world.projector.calls.clear()
 
-    for _ in range(3):
+    for _ in range(2):
         await run_tick(world)
 
     ticket = await ticket_row(world)
@@ -545,10 +560,194 @@ async def test_gate_merged_without_approval_keeps_waiting(world: World) -> None:
     assert await event_types(world) == baseline
     assert world.projector.calls == []
 
-    # A human sorts it out by approving retroactively -> the gate advances, still merge-free.
     world.github.approve("reviewer-1")
     await run_tick(world)
     assert (await ticket_row(world)).current_step == "done"
+    assert "merge_pr" not in world.projector.kinds()
+
+
+async def test_gate_waits_when_merger_unknown(world: World) -> None:
+    """A merge whose merger the forge does not report decides nothing: the gate waits."""
+    await advance_to_gate(world)
+    world.github.merge_externally(by=None)
+    baseline = await event_types(world)
+    world.projector.calls.clear()
+
+    await run_tick(world)
+
+    ticket = await ticket_row(world)
+    assert ticket.status == TicketStatus.WAITING_GATE
+    assert await event_types(world) == baseline
+    assert world.projector.calls == []
+
+
+async def test_gate_waits_on_merge_when_bot_login_unset(world: World) -> None:
+    """Without the App's login the merger cannot be told apart from the shared credential, so a
+    merge decides nothing."""
+    await advance_to_gate(world)
+    world.github.merge_externally(by="alice")
+    baseline = await event_types(world)
+    world.projector.calls.clear()
+
+    await run_tick(world)
+
+    assert (await ticket_row(world)).status == TicketStatus.WAITING_GATE
+    assert await event_types(world) == baseline
+    assert world.projector.calls == []
+
+
+async def test_gate_waits_on_another_bots_merge(maker: async_sessionmaker[AsyncSession]) -> None:
+    """Any person's merge decides a `pr_approval` gate, but a bot's is no person's decision."""
+    world = await _build_world(maker, config=_process("proc"), bot_login=BOT_LOGIN)
+    await advance_to_gate(world)
+    world.github.merge_externally(by="dependabot[bot]")
+
+    await run_tick(world)
+
+    assert (await ticket_row(world)).status == TicketStatus.WAITING_GATE
+
+
+async def test_gate_advances_on_a_named_bots_merge(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _build_world(
+        maker,
+        config=_process_with_gate("proc", approvers=["Dependabot[bot]"]),
+        bot_login=BOT_LOGIN,
+    )
+    await advance_to_gate(world)
+    world.github.merge_externally(by="dependabot[bot]")
+
+    await run_tick(world)
+
+    gate = next(run for run in await step_runs(world) if run.step_name == "spec_gate")
+    assert gate.decided_by == "dependabot[bot]"
+
+
+async def test_an_unreported_merger_is_announced_once(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _build_world(maker, config=_process("proc"), bot_login=BOT_LOGIN)
+    await advance_to_gate(world)
+    world.github.merge_externally(by=None)
+
+    for _ in range(2):
+        await run_tick(world)
+
+    assert (await event_types(world)).count("gate_merger_unknown") == 1
+    assert (await ticket_row(world)).status == TicketStatus.WAITING_GATE
+
+
+def _process_with_merge_gate(name: str) -> ProcessConfig:
+    raw = _process(name).model_dump(mode="json", by_alias=True)
+    raw["steps"][1]["gate"]["type"] = "merge"
+    raw["steps"][1]["gate"]["onApprove"]["merge"] = False
+    return ProcessConfig.model_validate(raw)
+
+
+async def test_a_merge_gate_ignores_an_approval(maker: async_sessionmaker[AsyncSession]) -> None:
+    world = await _build_world(maker, config=_process_with_merge_gate("proc"))
+    await advance_to_gate(world)
+    world.github.approve("reviewer-1")
+    world.projector.calls.clear()
+
+    for _ in range(2):
+        await run_tick(world)
+
+    assert (await ticket_row(world)).status == TicketStatus.WAITING_GATE
+    assert "merge_pr" not in world.projector.kinds()
+    (ignored,) = [r.details for r in await event_rows(world) if r.type == "gate_review_ignored"]
+    assert (ignored["reviewer"], ignored["reason"]) == ("reviewer-1", "merge_gate")
+
+
+async def test_a_merge_gate_advances_on_the_bot_logins_merge(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A token project's merger is the token owner, who is also the App's login there: the
+    merge gate takes any merge, as the accepted cost of a person who cannot approve their own
+    PR."""
+    world = await _build_world(maker, config=_process_with_merge_gate("proc"), bot_login=BOT_LOGIN)
+    await advance_to_gate(world)
+    world.github.merge_externally(by=BOT_LOGIN)
+
+    await run_tick(world)
+
+    assert (await ticket_row(world)).current_step == "done"
+    gate = next(run for run in await step_runs(world) if run.step_name == "spec_gate")
+    assert gate.decided_by == BOT_LOGIN
+    assert "merge_pr" not in world.projector.kinds()
+
+
+async def test_a_merge_gate_advances_without_a_bot_login(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _build_world(maker, config=_process_with_merge_gate("proc"))
+    await advance_to_gate(world)
+    world.github.merge_externally(by="alice")
+
+    await run_tick(world)
+
+    assert (await ticket_row(world)).current_step == "done"
+
+
+async def test_a_merge_gate_waits_when_the_merger_is_unknown(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _build_world(maker, config=_process_with_merge_gate("proc"))
+    await advance_to_gate(world)
+    world.github.merge_externally(by=None)
+
+    await run_tick(world)
+
+    assert (await ticket_row(world)).status == TicketStatus.WAITING_GATE
+
+
+async def test_a_merge_gate_holds_a_pull_request_closed_unmerged(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _build_world(maker, config=_process_with_merge_gate("proc"))
+    await advance_to_gate(world)
+    world.github.close_pr_unmerged()
+
+    await run_tick(world)
+
+    ticket = await ticket_row(world)
+    assert ticket.current_step == "spec_gate"
+    assert "gate_rejected" not in await event_types(world)
+
+
+async def test_a_merge_gate_rejects_on_an_approvers_changes_requested(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _build_world(maker, config=_process_with_merge_gate("proc"))
+    await advance_to_gate(world)
+    world.github.request_changes("reviewer-1")
+
+    await run_tick(world)
+
+    assert (await ticket_row(world)).current_step == "plan"
+    assert "gate_rejected" in await event_types(world)
+
+
+async def test_gate_stale_approval_then_merge_advances(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """An approval of an earlier head does not count, but the person's merge of the newer head
+    does: the gate advances on the merge, not on the stale approval."""
+    world = await _build_world(maker, config=_process("proc"), bot_login=BOT_LOGIN)
+    await advance_to_gate(world)
+    world.github.approve("reviewer-1")  # on sha-1
+    world.github.push(101, "sha-2")
+    world.github.merge_externally(by="alice")
+    world.projector.calls.clear()
+
+    await run_tick(world)
+
+    gate = next(run for run in await step_runs(world) if run.step_name == "spec_gate")
+    assert gate.status == StepRunStatus.APPROVED
+    assert gate.decided_by == "alice"
+    approved = next(row for row in await event_rows(world) if row.type == "gate_approved")
+    assert approved.details["qualified_as"] == "merged"
     assert "merge_pr" not in world.projector.kinds()
 
 

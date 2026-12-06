@@ -7,12 +7,14 @@ import { Code, CodeBlock, CopyButton } from "./Code";
 import { ConfirmPopup } from "./ConfirmPopup";
 import { Row, Section } from "./catalogue";
 import { DataTable } from "./DataTable";
+import { DiffBlock } from "./DiffBlock";
 import { ConfirmDialog, Drawer, ModalDialog, TextDrawer } from "./dialog";
 import { showFlag } from "./Flag";
 import { HoverCard } from "./HoverCard";
 import { InlineEditText } from "./InlineEdit";
 import { Legend } from "./Legend";
 import { StatusLozenge } from "./Lozenge";
+import { Meter } from "./Meter";
 import { Metric } from "./Metric";
 import { InlineMessage } from "./messages";
 import { Panel } from "./Panel";
@@ -24,6 +26,14 @@ import { EmptyState, Skeleton, SkeletonRows, Spinner } from "./states";
 import { SegmentedControl, Tab, TabList, TabPanel, Tabs } from "./Tabs";
 import { Tooltip } from "./Tooltip";
 import { WorkingDots } from "./WorkingDots";
+
+const DIFF = `--- a/.factorial/processes/process-simple.yaml
++++ b/.factorial/processes/process-simple.yaml
+@@ -3,4 +3,4 @@
+ kind: Process
+-lanes: 1
++lanes: 2
+ name: simple`;
 
 const YAML = `specVersion: factorial/v1
 kind: Process
@@ -124,6 +134,7 @@ export function CodeAndFigures() {
         <CopyButton value="factorial:blocked" />
       </Row>
       <CodeBlock text={YAML} label="process-simple.yaml" showLineNumbers />
+      <DiffBlock text={DIFF} label="Proposed change to process-simple.yaml" />
       <Row label="metrics">
         <Metric label="Cost">$ 4.20</Metric>
         <Metric label="Tokens">1.2M tok</Metric>
@@ -348,6 +359,18 @@ export function Figures() {
         <StatTile label="Tickets" value="8 done" caption="8 exited · 1 open" />
         <StatTile label="Tokens" value={null} caption="nothing has run yet" />
       </div>
+      {/* Compact: the same tile inside a card, which is the surface. */}
+      <div className="grid max-w-sm grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-default bg-surface px-4 py-3">
+        <StatTile
+          spacing="compact"
+          label="Velocity"
+          value="4.1 a week"
+          caption="86 done all time"
+        />
+        <StatTile spacing="compact" label="Spend" value="~$66.17" />
+        <StatTile spacing="compact" label="Lead time" value={null} />
+        <StatTile spacing="compact" label="Cost per done ticket" value="$5.80" isLoading />
+      </div>
       <StackedBar
         label="Spend by outcome"
         segments={[
@@ -363,6 +386,23 @@ export function Figures() {
           },
         ]}
       />
+      <div className="max-w-sm space-y-3">
+        <Meter label="Compute this week" value={6.4} max={20} valueText="6.4 of 20 hours used" />
+        <Meter
+          label="Compute this week, nearly used"
+          value={17.5}
+          max={20}
+          valueText="17.5 of 20 hours used"
+          appearance="warning"
+        />
+        <Meter
+          label="Compute this week, all used"
+          value={20}
+          max={20}
+          valueText="20 of 20 hours used"
+          appearance="danger"
+        />
+      </div>
       <Legend label="Outcomes" items={OUTCOME_LEGEND} />
       <BarList
         label="Cost by ticket"

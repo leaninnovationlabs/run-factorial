@@ -19,6 +19,7 @@ from githubkit.response import Response
 from orchestrator.github.client import GitHubClient
 from orchestrator.github.observer import (
     GitHubStateSource,
+    _issue_from_raw,
     _Review,
     _verdicts_from_reviews,
 )
@@ -55,7 +56,7 @@ from orchestrator.github.state import (
 )
 
 ISSUE = IssueState(
-    number=42,
+    key="42",
     title="Add a widget",
     body="please",
     state="open",
@@ -124,6 +125,22 @@ def test_github_state_source_satisfies_the_protocol() -> None:
     source = GitHubStateSource(GitHubClient(None), "acme/widgets", 42)
     assert isinstance(source, StateSource)
     assert source.repo == "acme/widgets"
+
+
+async def test_a_repository_source_refuses_an_issue_comment_read() -> None:
+    """The code host's half of a snapshot reads no ticket: no issue number, no comments."""
+    source = GitHubStateSource(GitHubClient(None), "acme/widgets", None)
+    with pytest.raises(RuntimeError, match="observes no ticket"):
+        await source.issue_comments()
+
+
+def test_a_listed_issue_carries_its_number_as_text() -> None:
+    issue = _issue_from_raw(
+        {"number": 42, "title": "t", "body": None, "state": "open", "labels": [], "assignees": []},
+        repo="acme/app",
+        listing="test",
+    )
+    assert issue is not None and issue.key == "42"
 
 
 async def test_snapshot_returns_what_it_was_given(snapshot: SnapshotState) -> None:
@@ -882,7 +899,7 @@ async def test_a_seeded_issue_answers_from_the_seed_and_delegates_the_rest(
     """The listing observed the issue this tick, so the seed keeps the one-snapshot-per-tick
     promise; every other read is still the inner source's, lazily (decision 30)."""
     seed = IssueState(
-        number=snapshot.issue_state.number,
+        key=snapshot.issue_state.key,
         title="seeded",
         body="",
         state="closed",
@@ -1189,7 +1206,7 @@ async def test_one_tick_lists_a_repo_s_branches_and_prs_once_for_all_its_tickets
     github = ProjectGitHub.over(_Client(None), contents, bot_login="bot")  # type: ignore[arg-type]
 
     async def reconcile(number: int) -> None:
-        source = github.state_source("acme/widgets", number)
+        source = github.state_source("acme/widgets", str(number))
         await source.issue_comments()
         await source.pull_requests()
         await source.branches()

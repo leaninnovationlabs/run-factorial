@@ -22,7 +22,7 @@ export function AssistantBar({ turn, onOpen }: { turn: ChatTurn | null; onOpen: 
   }, [live]);
 
   return (
-    <div className="fixed right-4 bottom-[calc(1rem+var(--tab-bar-clearance,0px))] z-layer overflow-hidden rounded-lg bg-surface-overlay shadow-overlay">
+    <div className="fixed right-4 bottom-[calc(1rem+var(--tab-bar-clearance,0px)+var(--foot-bar-clearance,0px))] z-layer overflow-hidden rounded-lg bg-surface-overlay shadow-overlay">
       <Pressable
         data-assistant-bar
         appearance="subtle"

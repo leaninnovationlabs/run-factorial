@@ -1,7 +1,7 @@
 import { useId, useRef, useState } from "react";
 import { useAdoptConfigHead, useUnknownHead } from "../../api/queries";
 import type { ConfigAdoption, UnknownHead } from "../../api/types";
-import { type ForgeHost, forgeName } from "../../forge";
+import { type ForgeHost, forgeName, pullName } from "../../forge";
 import { formatRelative, shortSha } from "../../format";
 import { Button, Checkbox, Code, ErrorMessage, Lozenge, ModalDialog } from "../ui";
 
@@ -18,7 +18,7 @@ export function AdoptHeadDialog({
   onAdopted,
 }: {
   projectId: number;
-  forge?: ForgeHost;
+  forge: ForgeHost;
   onClose: () => void;
   onAdopted: (result: ConfigAdoption) => void;
 }) {
@@ -78,7 +78,7 @@ export function AdoptHeadDialog({
     >
       <div className="space-y-4">
         <ErrorMessage error={head.error} />
-        {head.data && <Review head={head.data} host={forgeName(forge)} />}
+        {head.data && <Review head={head.data} host={forgeName(forge)} pull={pullName(forge)} />}
         {head.data && (
           <Checkbox
             label={
@@ -103,7 +103,7 @@ export function AdoptHeadDialog({
   );
 }
 
-function Review({ head, host }: { head: UnknownHead; host: string }) {
+function Review({ head, host, pull }: { head: UnknownHead; host: string; pull: string }) {
   if (!head.known_base) {
     return (
       <>
@@ -129,9 +129,9 @@ function Review({ head, host }: { head: UnknownHead; host: string }) {
   return (
     <>
       <p className="text-body">
-        These commits didn&apos;t come from Commit and sync or a merged pull request. Factorial
-        can&apos;t tell who made them, because agents share the App&apos;s identity and set their
-        own author. If you adopt them, Factorial records that you confirmed head{" "}
+        These commits didn&apos;t come from Commit and sync or a merged {pull}. Factorial can&apos;t
+        tell who made them, because agents share the App&apos;s identity and set their own author.
+        If you adopt them, Factorial records that you confirmed head{" "}
         <Code>{shortSha(head.head_sha)}</Code> and syncs it.
       </p>
       <section className="space-y-2">

@@ -15,38 +15,40 @@ Inside `github_once_per_tick`, which `loop.tick` and a refresh pass enter, admis
 ticket's reconcile and its spawn share that one resolution; the next tick resolves again, so a
 connection saved between ticks is the one it uses.
 None is a project with no connection: its ticks hold (`reconcile.reconcile_ticket`). Its
-`state_source` is called once per tick per ticket: one `StateSource` instance is one snapshot
-(github/state.py), and holding one across ticks would stop the loop observing. Inside a tick the
-sources share the repo's branch and PR listings (`RepoListings`), held on the tick, not on
-`ProjectGitHub`, which a run's supervisor can keep past it.
+`state_source` is called afresh each tick for each ticket, once for the issue and once for the
+repository: one `StateSource` instance is one snapshot (github/state.py), and holding one across
+ticks would stop the loop observing. Inside a tick the sources share the repo's branch and PR
+listings (`RepoListings`), held on the tick, not on `ProjectGitHub`, which a run's supervisor can
+keep past it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import Any, Literal, Protocol
+from typing import Any, Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.actions import ContractGitHub
-from orchestrator.adapters.bindings import Bindings
+from orchestrator.adapters.bindings import ProjectBindings
+from orchestrator.adapters.keys import issue_number
 from orchestrator.adapters.registry import (
     ForgeFactory,
     TrackerFactory,
-    display_of,
     host_registries,
-    resolve_bindings,
-    tracker_kind_for,
+    resolve_project_bindings,
+    unbound_reason,
 )
 from orchestrator.db.models import Project, Runtime, StepRun
 from orchestrator.factorial import AgentPins, RepoConfigSource, ResolvedAgent, resolve_agent
+from orchestrator.factorial.runtimes import row_registry_kind
 from orchestrator.github import (
     GitHubClient,
     GitHubContractOps,
@@ -62,7 +64,9 @@ from orchestrator.github.contents import Comparison
 from orchestrator.github.observer import RepoListings
 from orchestrator.github.pool import pool
 from orchestrator.github.state import Mergeability
+from orchestrator.plans import Plans, load_plans
 from orchestrator.settings import (
+    ManagedModel,
     ManagedSandbox,
     Settings,
     TerminalSettings,
@@ -85,38 +89,12 @@ from runtime.contract import RuntimeAdapter
 __all__ = [
     "AgentSource",
     "ProjectGitHub",
-    "Projector",
     "ReconcileDeps",
     "SessionPolicy",
     "github_once_per_tick",
     "production_deps",
     "utc_now",
 ]
-
-
-class Projector(Protocol):
-    """The mutations the worker is allowed to make on GitHub — `GitHubProjector`'s surface.
-
-    Declared here rather than imported so tests can substitute a recorder, and so the loop cannot
-    reach for a GitHub call the projector does not offer.
-    """
-
-    async def set_labels(self, issue_number: int, labels: Iterable[str]) -> None: ...
-
-    async def close_issue(self, issue_number: int) -> None: ...
-
-    async def set_assignees(self, issue_number: int, logins: Iterable[str]) -> None: ...
-
-    async def comment(self, issue_number: int, body: str) -> None: ...
-
-    async def merge_pr(
-        self,
-        pr_number: int,
-        *,
-        merge_method: Literal["merge", "squash", "rebase"] = "squash",
-        commit_title: str | None = None,
-        sha: str | None = None,
-    ) -> str: ...
 
 
 def utc_now() -> datetime:
@@ -172,10 +150,12 @@ class ProjectGitHub:
     """One project's GitHub: its connection's client and everything the worker builds on it."""
 
     client: GitHubClient
-    #: `(repo, issue_number) -> StateSource` — a fresh snapshot per tick.
-    state_source: Callable[[str, int], StateSource]
-    #: `repo -> Projector`, built lazily, only when a tick has something to write.
-    projector: Callable[[str], Projector]
+    #: `(repo, key) -> StateSource` — a fresh snapshot per tick. No key observes the repository
+    #: alone, which is all the code host reads.
+    state_source: Callable[[str, str | None], StateSource]
+    #: `repo -> GitHubProjector`, built lazily, only when a tick has something to write. The
+    #: tracker's writes and the forge's both come from it (`github/host.py`).
+    projector: Callable[[str], GitHubProjector]
     contents: RepoContents
     #: `repo -> MediaSource`: the images an input's text embeds (`worker/attachments.py`), built
     #: per spawn or resume whose text names one.
@@ -248,11 +228,14 @@ def github_once_per_tick() -> Iterator[None]:
         _this_tick.reset(token)
 
 
-def _state_source(client: GitHubClient, repo: str, issue_number: int) -> StateSource:
+def _state_source(client: GitHubClient, repo: str, key: str | None) -> StateSource:
     """A source that shares the live tick's repo listings, or lists for itself outside one."""
+    number = None if key is None else issue_number(key)
+    if key is not None and number is None:
+        raise ValueError(f"{key!r} is not a GitHub issue number")
     tick = _this_tick.get()
     shared = tick.listings if tick is not None and not tick.closed else None
-    return GitHubStateSource(client, repo, issue_number, shared=shared)
+    return GitHubStateSource(client, repo, number, shared=shared)
 
 
 async def _once_per_tick(
@@ -280,7 +263,8 @@ class ReconcileDeps:
     """Injected collaborators for one worker process."""
 
     #: Each project's GitHub (`github_for`). `None` leaves every GitHub project unconnected.
-    #: A run's `GH_TOKEN` is minted on the project's own client (`inputs.run_secrets`).
+    #: A run's `GH_TOKEN` is minted on the project's own client
+    #: (`run_credentials.grant_run_credentials`).
     resolve_github: GitHubSource | None = None
     #: Tracker factories by kind, beside the shipped hosts (`host_registries`); an entry here wins.
     trackers: Mapping[str, TrackerFactory] = field(default_factory=dict)
@@ -301,6 +285,13 @@ class ReconcileDeps:
     #: `settings.runtime.e2b.managed`: the team a runtime marked `sandbox_key: managed` runs
     #: in. Unset, such a runtime resolves no key and spawns nothing.
     managed_sandbox: ManagedSandbox = field(default_factory=ManagedSandbox)
+    #: Billing's plans (`orchestrator.plans`); unmetered where that package is absent.
+    plans: Plans = field(default_factory=load_plans)
+    #: `settings.model.managed`: the Claude key a runtime marked `model_key: managed` uses.
+    managed_model: ManagedModel = field(default_factory=ManagedModel)
+    #: Why no run may start or resume on the worker's host, or None. The offers gate creating a
+    #: runtime only, and one made before the deployment took the App's key still names the host.
+    host_refusal: str | None = None
     #: `step_run.id -> the kind its spawn recorded`. A run's kind never changes, so the event
     #: log is read once per run per process, not on every poll.
     spawned_kinds: dict[int, str] = field(default_factory=dict)
@@ -328,9 +319,9 @@ class ReconcileDeps:
     #: `ticket.id` → the `STEP_ENTERED` id `note_next_step_waiting` already judged. Process
     #: memory, like `parked_rechecks`: a steady waiting tick pays one read, not three.
     next_step_waiting_seen: dict[int, int] = field(default_factory=dict)
-    #: `ticket.id` → `(STEP_ENTERED id, step, scope, limit, attempt)` `note_sandbox_limit_waiting`
-    #: last said. Process memory, as above.
-    sandbox_limit_seen: dict[int, tuple[int, str, str, int, int]] = field(
+    #: `ticket.id` → `(STEP_ENTERED id, step, scope, limit, attempt, resets_at)`
+    #: `note_sandbox_limit_waiting` last said. Process memory, as above.
+    sandbox_limit_seen: dict[int, tuple[int, str, str, int, int, object]] = field(
         default_factory=dict
     )
     #: The managed-key starts this process let through whose transaction has not ended
@@ -353,17 +344,21 @@ class ReconcileDeps:
             return None
         return await _once_per_tick(project.id, lambda: resolve(session, project))
 
-    async def bindings_for(self, session: AsyncSession, project: Project) -> Bindings | None:
+    async def bindings_for(
+        self, session: AsyncSession, project: Project
+    ) -> ProjectBindings | None:
         """The tracker and forge this project uses. None when either side cannot be built."""
         trackers, forges = host_registries(self.github_for)
-        return await resolve_bindings(
+        return await resolve_project_bindings(
             session,
             project,
             trackers={**trackers, **self.trackers},
             forges={**forges, **self.forges},
         )
 
-    async def bindings_or_hold(self, session: AsyncSession, project: Project) -> Bindings | None:
+    async def bindings_or_hold(
+        self, session: AsyncSession, project: Project
+    ) -> ProjectBindings | None:
         """`bindings_for`, for the paths that hold a project without them: reconcile and
         admission. Held, not failed, on either host: a raise would count toward quarantine, which
         only a person's Requeue undoes, and the tickets should resume by themselves once the
@@ -372,11 +367,10 @@ class ReconcileDeps:
         if bindings is None:
             if project.id not in _held:
                 _held.add(project.id)
-                host = display_of(project, await tracker_kind_for(session, project))
                 logger.warning(
                     "project %s is held: %s Its tickets wait and resume once it is connected.",
                     project.name,
-                    host.unconfigured,
+                    await unbound_reason(session, project),
                 )
         elif project.id in _held:
             _held.discard(project.id)
@@ -419,6 +413,17 @@ class ReconcileDeps:
             repoint=True,
         )
 
+    async def host_refusal_for(self, session: AsyncSession, run: StepRun) -> str | None:
+        """Why `run`'s session may not continue, when it is the host's: on the kind its
+        spawn recorded, which an edit of the row does not move, else on the row's own."""
+        if self.host_refusal is None:
+            return None
+        kind = await self._spawned_kind(session, run)
+        if kind is None and run.runtime_id is not None:
+            row = await session.get(Runtime, run.runtime_id)
+            kind = row_registry_kind(row.type, row.details) if row is not None else None
+        return None if kind is not None and kind.endswith("_e2b") else HOST_SESSION_REFUSED
+
     async def _spawned_kind(self, session: AsyncSession, run: StepRun) -> str | None:
         """The kind `run`'s spawn recorded, read once per run per process: it never changes."""
         if run.id is None:
@@ -429,6 +434,22 @@ class ReconcileDeps:
             if kind is not None:
                 self.spawned_kinds[run.id] = kind
         return kind
+
+
+_SANDBOXES_ONLY: Final = (
+    "this deployment runs agents in cloud sandboxes only, because it holds its GitHub App's key, "
+    "which an agent on its own machine could read"
+)
+#: A host agent can read the deployment's settings, and the App's key reaches every installation.
+HOST_REFUSED: Final = (
+    f"{_SANDBOXES_ONLY}. Move the runtime to a cloud sandbox, or point the process at one that "
+    "runs there"
+)
+#: Moving the runtime cannot help: the session stays where its spawn recorded it.
+HOST_SESSION_REFUSED: Final = (
+    f"{_SANDBOXES_ONLY}. This session ran on that machine and cannot continue. Start a fresh "
+    "attempt on a runtime in a cloud sandbox"
+)
 
 
 def production_deps(settings: Settings | None = None) -> ReconcileDeps:
@@ -470,6 +491,9 @@ def production_deps(settings: Settings | None = None) -> ReconcileDeps:
         runtime_adapters=RuntimeAdapters(registry_build(partial(adapter_options, resolved))),
         load_runtime=load_runtime_by_slug,
         managed_sandbox=resolved.runtime.e2b.managed,
+        plans=load_plans(resolved),
+        managed_model=resolved.model.managed,
+        host_refusal=HOST_REFUSED if resolved.github_app.configured else None,
         now=utc_now,
         resolve_agent=resolve,
         mergeability_recheck=timedelta(seconds=resolved.worker.gate_mergeability_recheck_seconds),
@@ -511,7 +535,7 @@ def adapter_options(settings: Settings, kind: str) -> dict[str, Any]:
             options: dict[str, Any] = {
                 "state_root": e2b.state_root,
                 "deployment": e2b.deployment,
-                "egress": tuple(e2b.egress),
+                "egress": tuple(settings.runtime.allowed_egress),
             }
             if kind == "codex_e2b":
                 options["ask_tool"] = settings.terminal.codex_ask_tool

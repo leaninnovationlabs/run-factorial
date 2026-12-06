@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
+from runtime.adapters.claude_cli.spec import build_prompt as claude_build_prompt
 from runtime.adapters.codex_cli.environment import _credential_free_environment
 from runtime.adapters.codex_cli.spec import (
     _reject_model_alias,
@@ -94,10 +95,18 @@ def make_spec(**overrides: object) -> RunSpec:
 # --------------------------------------------------------------------------- prompt
 
 
+def test_a_pattern_branch_tells_the_agent_to_resolve_it_before_any_command() -> None:
+    prompt = build_prompt(make_spec())
+    assert "git ls-remote --heads origin 'spec/12-*'" in prompt
+    assert "--head" in prompt and "spec/12-*" in prompt
+    assert "use that name as your branch everywhere" in prompt
+    assert "fill `{slug}` with a short slug" in prompt
+
+
 def test_the_prompt_carries_workspace_instructions_and_fenced_inputs() -> None:
     prompt = build_prompt(make_spec())
     assert "- repo: acme/widgets" in prompt
-    assert "- branch to push: spec/12-{slug}" in prompt
+    assert "- your branch: spec/12-{slug}" in prompt
     assert "Write a spec." in prompt
     assert "## ticket_body" in prompt
     assert "```\nAdd a widget endpoint.\n```" in prompt
@@ -313,3 +322,22 @@ def test_bedrock_provider_block_uses_the_given_region() -> None:
         "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
     )
     assert parsed["model_providers"]["bedrock-grok"]["name"] == "Bedrock Grok 4.6"
+
+
+@pytest.mark.parametrize("build", [build_prompt, claude_build_prompt])
+def test_both_adapters_name_the_branches_the_instructions_refer_to(build) -> None:
+    # Agent instructions say only "your branch" and "the base branch"; this header is the one
+    # place the process file's names reach the agent.
+    sentence = (
+        'The instructions call these "your branch" and "the base branch". Use these exact '
+        "names in every git, gh and glab command."
+    )
+    prompt = build(make_spec())
+    assert "- your branch: spec/12-{slug}" in prompt
+    assert "- base branch: main" in prompt
+    assert sentence in prompt
+    assert "Your branch is a pattern, not a name" in prompt
+    named = Workspace(repo="acme/widgets", base="main", branch="sp/12-x")
+    fixed = build(make_spec(workspace=named))
+    assert sentence in fixed
+    assert "is a pattern" not in fixed

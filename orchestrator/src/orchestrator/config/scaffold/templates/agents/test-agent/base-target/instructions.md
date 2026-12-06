@@ -16,24 +16,35 @@ On GitHub, use `gh`. On GitLab, use `glab`, and read every "pull request (PR)" i
 and skills as a merge request (MR). Where the two differ, both commands are given: run only
 your forge's.
 
+## The ticket
+
+Read tickets and comment on yours with `factorial-ticket`, never with `gh issue` or `glab issue`:
+your ticket may be on another tracker, and the command takes the right path for this run.
+
+- `factorial-ticket view` prints your ticket, with its comments, as JSON.
+- `factorial-ticket view <key>` prints another ticket of this project, such as `12` or `REF-12`.
+- `factorial-ticket comment --body-file <file>` comments on your ticket, in Markdown. `-` reads
+  the comment from stdin.
+
+It exits 1 when Factorial refuses, and says why.
+
 ## Task input
 
-Your task names the ticket number `<N>`. The implementation lives on a branch named
-`__BRANCH_PREFIX__/<N>-<slug>`, already pushed by the build agent as an open pull request. The build
-agent chose `<slug>` in an earlier run, so find it rather than assume it:
+Your task names the ticket key `<N>`. The implementation lives on your branch, already
+pushed by the build agent as an open pull request. Find the pull request whose head is your
+branch:
 
 ```bash
 # GitHub
-gh pr list --state open --json number,headRefName,url \
-  --jq '.[] | select(.headRefName | startswith("__BRANCH_PREFIX__/<N>-"))'
+gh pr list --state open --head "<your branch>" --json number,headRefName,url
 # GitLab
-glab mr list | grep "__BRANCH_PREFIX__/<N>-"
+glab mr list --source-branch "<your branch>"
 ```
 
 Exactly one pull request should match. If none does, or more than one does, stop. There is
-no single PR to comment on yet, so post what you found on the ticket **issue** itself
-(`gh issue comment <N> --body "<what you found>"`, or on GitLab
-`glab issue note <N> --message "<what you found>"`) rather than guessing which PR to test.
+no single PR to comment on yet, so post what you found on the **ticket** itself (write the note
+to a new file from `mktemp`, then run `factorial-ticket comment --body-file <that file>`)
+rather than guessing which PR to test.
 
 ## Workspace
 

@@ -1,8 +1,10 @@
-# GitLab as a ticket source
+# GitLab as the Git source
 
-A project whose `ticket_source.kind` is `gitlab` uses that project's GitLab URL and
-`GITLAB_TOKEN` for observe, project, config, gates and run credentials. It never falls
-back to the GitHub App. GitHub projects are unchanged.
+A project whose Git source is GitLab uses that project's GitLab URL and `GITLAB_TOKEN`
+for observe, project, config, gates and run credentials. It never falls back to the GitHub
+App. GitHub projects are unchanged. The Git source page sets the host (`settings.forge`)
+and the connection first. The ticket source then reads GitLab Issues through that
+connection: a ticket source on the other host is not supported yet.
 
 ## Configure the orchestrator
 
@@ -14,10 +16,13 @@ FACTORIAL_GITLAB__BOT_LOGIN=...      # the username approvals and delivery probe
 FACTORIAL_GITLAB__CA_BUNDLE=...      # optional path to extra CA PEMs (any private PKI)
 ```
 
-On the project: set the ticket source to `kind: gitlab` and `external_ref` to
-`group/project` or a nested path such as `group/sub/project`. Store `GITLAB_TOKEN` in the project's secret store if it is not the
-process-wide token. `settings.gitlab.base_url` and `settings.gitlab.bot_login` override
-the process-wide values per project.
+On the project: set `settings.forge` to `gitlab`, then set the ticket source to
+`kind: gitlab` and `external_ref` to `group/project` or a nested path such as
+`group/sub/project`. Later, you can change the host only after you pause the project, and only
+if it has no tickets and no synced processes. For a project with tickets or processes, create a
+new project. Store `GITLAB_TOKEN` in the project's secret store if it is not the process-wide
+token. `settings.gitlab.base_url` and `settings.gitlab.bot_login` override the process-wide
+values per project.
 
 ### Rules for the GitLab URL and credentials of a project
 
@@ -44,6 +49,13 @@ project only when these two conditions are true:
 
 In all other cases, the project must keep its own `GITLAB_TOKEN`. For webhooks, it must also
 keep its own `GITLAB_WEBHOOK_SECRET`.
+
+When a person moves the project to a different GitLab server, or away from GitLab, the same save
+removes `GITLAB_TOKEN`, `GITLAB_WEBHOOK_SECRET` and `GITLAB_CA_BUNDLE` from the project. The
+answer names them. Enter them again for the new server. The removal does not revoke the token on
+GitLab. Work that already holds the token can finish with it, so revoke it there to stop it at
+once. On a project whose Git source is GitHub, `GITLAB_TOKEN` is an ordinary project secret. If
+that project moves to GitLab, its `GITLAB_TOKEN` becomes the token of the project.
 
 A host with a private CA (DoD, corporate, or otherwise) needs extra certificates. Set
 `FACTORIAL_GITLAB__CA_BUNDLE` to a PEM file, or keep the PEM text as the project secret

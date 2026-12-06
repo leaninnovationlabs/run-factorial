@@ -33,7 +33,8 @@
 .factory-board,
 .factory-board__frame,
 .factory-board__instruments,
-.factory-board__list {
+.factory-board__list,
+.factory-board__mini {
   /* Density. The only two the switch touches; everything else is derived. `Board` overrides both
      inline from the chosen density, so these are `DEFAULT_DENSITY`'s pair — the size everything
      outside the board itself is measured at before one frame is drawn. */
@@ -989,4 +990,65 @@
   .factory-board__reticle-corner {
     animation: none;
   }
+}
+
+/* --- the mini band ---------------------------------------------------------------------- */
+
+/* One project's band, small enough for a project's card (`MiniBand.tsx`). Five squares across
+   where the board has ten, at the Large density so a square still reads as a square. Six equal
+   columns, each as wide as its heading, like a lane on the board. */
+.factory-board__mini {
+  --fb-node: 7px;
+  --fb-gap: 3px;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  column-gap: 0.25rem;
+  font-size: 0.75rem;
+}
+
+.factory-board__mini-column {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+/* The quietest ink that still passes 4.5:1: the name is at the 12px floor, so it recedes by
+   colour. A letter starts a little inside its own box; pulling the name left by that much puts
+   its first stroke on the same vertical as the first square beneath it, which is the alignment
+   the board keeps for its own headings. */
+.factory-board__mini-name {
+  margin-left: -0.05em;
+  line-height: 0.9375rem;
+  white-space: nowrap;
+  color: var(--ds-text-subtlest);
+}
+
+.factory-board__mini-group {
+  display: grid;
+  grid-template-columns: repeat(5, var(--fb-node));
+  grid-auto-rows: var(--fb-node);
+  gap: var(--fb-gap);
+  margin-top: 0.25rem;
+}
+
+/* A lane that holds tickets is a link to them. The board's own hover cue: an outline on the
+   squares, which changes no layout. */
+a.factory-board__mini-column {
+  border-radius: 0.25rem;
+  color: inherit;
+  text-decoration: none;
+}
+
+a.factory-board__mini-column:hover .factory-board__mini-group,
+a.factory-board__mini-column:focus-visible .factory-board__mini-group {
+  outline: 1px solid var(--ds-border-bold);
+  outline-offset: 3px;
+}
+
+a.factory-board__mini-column:hover .factory-board__mini-name,
+a.factory-board__mini-column:focus-visible .factory-board__mini-name {
+  color: var(--ds-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }

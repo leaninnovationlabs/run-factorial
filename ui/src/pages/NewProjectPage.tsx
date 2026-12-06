@@ -1,8 +1,20 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { api } from "../api/client";
-import { useMultiOrg } from "../api/organizationQueries";
-import { useCreateProject } from "../api/queries";
+import { useLocation, useNavigate } from "react-router-dom";
+import { ApiError, api } from "../api/client";
+import { keys } from "../api/queries";
+import {
+  GITLAB_WEBHOOK_SECRET,
+  GitSourceFields,
+  issuesElsewhere,
+  REPOSITORY_STORED,
+  type Repositories,
+  RepositoriesMoved,
+  useGitSource,
+} from "../components/configuration/GitSourceFields";
+import { leaveForGitHub, useGitHubReturn } from "../components/configuration/githubReturn";
+import { FIELD_WIDTH } from "../components/configuration/RowMessage";
+import { RuntimeFirstMessage, useRuntimeReadiness } from "../components/runtimes/RuntimeFirst";
 import {
   Button,
   ErrorMessage,
@@ -12,245 +24,210 @@ import {
   PageHeader,
   Panel,
   RequiredLegend,
-  Select,
-  TextArea,
   TextField,
   usePageTitle,
 } from "../components/ui";
-
-const REPO_PATTERN = /^[^/\s]+(?:\/[^/\s]+)+$/;
-
-const FORGE_OPTIONS = [
-  { value: "github", label: "GitHub" },
-  { value: "gitlab", label: "GitLab" },
-];
+import { useOrg } from "../org";
 
 /**
- * Step one of configuring a project: name it and point it at a repo.
+ * Step one of configuring a project: name it, and set up its Git source — the host, the
+ * repository and the connection — with the same fields the Git source page draws, since every
+ * other page reads through that connection.
  *
- * Only the two things a project cannot exist without. The ticket source, config sync, secrets
- * and activation all live on the project page, because each of them can fail on its own (a repo
- * with no `.factorial/`, a `process.yaml` that does not parse) and each needs its own error next to
- * its own button — a five-step wizard that dead-ends on step four with a half-made project is
- * worse than a page you can come back to.
+ * The ticket source comes with it: the same host's issues, on the project's repository, the one
+ * source a project may have until a run can carry a second host's credential. The Tickets page
+ * still changes it. Once the connection holds, the page opens Initialize project, which offers
+ * the rest — the branch, a process template, its runtime, the labels and activation — or lets the
+ * person skip to the project's own pages.
+ *
+ * With the Factorial GitHub App, the sign-in to GitHub comes before the project exists, and what
+ * the form holds waits for the return.
+ *
+ * The project is created first, then its ticket source, then its connection. A step that fails
+ * leaves the project made and nothing locked: the next press saves the whole form onto that
+ * project, then repeats every step after the create, each of them a replace.
  */
 export function NewProjectPage() {
   const navigate = useNavigate();
-  const create = useCreateProject();
-  const [forge, setForge] = useState<"github" | "gitlab">("github");
-  const [name, setName] = useState("");
-  const [repo, setRepo] = useState("");
-  const [description, setDescription] = useState("");
-  const [gitlabUrl, setGitlabUrl] = useState("");
-  const [gitlabToken, setGitlabToken] = useState("");
-  const [gitlabWebhook, setGitlabWebhook] = useState("");
-  const [gitlabBot, setGitlabBot] = useState("");
-  const [gitlabCa, setGitlabCa] = useState("");
-  const [gitlabCaPath, setGitlabCaPath] = useState("");
-  // Only a single-organization deployment reads a CA file path from a project.
-  const caPathAllowed = !useMultiOrg();
-  const [followOnError, setFollowOnError] = useState<unknown>(null);
+  const client = useQueryClient();
+  const org = useOrg();
+  const { pathname } = useLocation();
+  const returned = useGitHubReturn();
+  const kept = returned.draft;
+  const [name, setName] = useState(kept?.name ?? "");
+  const [description, setDescription] = useState(kept?.description ?? "");
+  const [repo, setRepo] = useState(kept?.repo ?? "");
+  const [created, setCreated] = useState<number | null>(kept?.created ?? null);
+  const [moved, setMoved] = useState<Repositories | null>(null);
+  const [partial, setPartial] = useState(false);
+  const source = useGitSource({
+    projectId: 0,
+    initialHost: "github",
+    repo,
+    settings: undefined,
+    secretNames: [],
+    returned,
+    requireConnection: true,
+  });
+  const setup = useMutation({
+    mutationFn: async () => {
+      setMoved(null);
+      setPartial(false);
+      let id = created;
+      if (id === null) {
+        id = (
+          await api.createProject({
+            name: name.trim(),
+            github_repo: source.repoPath,
+            description: description.trim() || null,
+            settings: source.settingsFor(),
+          })
+        ).id;
+        setCreated(id);
+      } else {
+        // An empty description clears it: the PATCH reads null as "leave it alone".
+        await api.updateProject(id, {
+          name: name.trim(),
+          description: description.trim(),
+          github_repo: source.repoPath,
+          settings: source.settingsFor(),
+        });
+      }
+      const connection = source.connection();
+      try {
+        await api.putTicketSource(id, {
+          kind: source.host,
+          external_ref: source.issuesPath,
+          webhook_secret_ref: source.gitlab ? GITLAB_WEBHOOK_SECRET : null,
+        });
+        if (connection) {
+          try {
+            await api.putGitHubConnection(id, connection);
+          } catch (error) {
+            if (source.factorial) await showProject(id, error);
+            throw error;
+          }
+        }
+      } catch (error) {
+        setPartial(source.factorial);
+        throw error;
+      }
+      for (const [secret, value] of source.secrets()) {
+        await api.putSecret(id, secret, { value });
+      }
+      return id;
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: keys.projects, exact: true }),
+  });
+  /** A conflict: another member moved the project's repositories. */
+  const showProject = async (id: number, error: unknown) => {
+    client.invalidateQueries({ queryKey: keys.githubApp });
+    if (!(error instanceof ApiError) || error.status !== 409) return;
+    const now = await api.getProject(id).catch(() => null);
+    if (!now) return;
+    const found = { repo: now.github_repo, issues: issuesElsewhere(now) };
+    setMoved(source.drawnAs(found) ? null : found);
+  };
   usePageTitle(["Create project"]);
+  const readiness = useRuntimeReadiness();
 
   const nameProblem = name.trim() === "" ? "Give the project a name." : null;
-  const repoProblem = !REPO_PATTERN.test(repo.trim())
-    ? forge === "gitlab"
-      ? "Use group/project, including nested groups."
-      : "Use owner/name."
-    : null;
-  const urlProblem =
-    forge === "gitlab" && !/^https?:\/\//.test(gitlabUrl.trim())
-      ? "Enter the GitLab URL, including https://."
-      : null;
-  const tokenProblem =
-    forge === "gitlab" && gitlabToken.trim() === "" ? "Paste a GitLab access token." : null;
+
+  if (readiness !== "ready") {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Create project" />
+        <RuntimeFirstMessage readiness={readiness} />
+      </div>
+    );
+  }
+
+  // The call's own onSuccess, not the hook's: it does not run once the page is gone, so a person
+  // who moved on is not pulled back when the setup finishes.
+  const submit = () =>
+    setup.mutate(undefined, { onSuccess: (id) => navigate(`/projects/${id}/initialize`) });
 
   return (
     <div className="space-y-6">
       <PageHeader title="Create project" />
 
       <Panel>
-        <Form
-          validate={() => !nameProblem && !repoProblem && !urlProblem && !tokenProblem}
-          onSubmit={() => {
-            setFollowOnError(null);
-            create.mutate(
-              {
-                name: name.trim(),
-                github_repo: repo.trim(),
-                description: description.trim() || null,
-                settings:
-                  forge === "gitlab"
-                    ? {
-                        forge: "gitlab",
-                        gitlab: {
-                          base_url: gitlabUrl.trim().replace(/\/$/, ""),
-                          bot_login: gitlabBot.trim(),
-                          ...(caPathAllowed ? { ca_bundle: gitlabCaPath.trim() } : {}),
-                        },
-                      }
-                    : {},
-              },
-              {
-                onSuccess: (project) => {
-                  if (forge !== "gitlab") {
-                    navigate(`/projects/${project.id}`);
-                    return;
-                  }
-                  void (async () => {
-                    try {
-                      await api.putTicketSource(project.id, {
-                        kind: "gitlab",
-                        external_ref: repo.trim(),
-                        webhook_secret_ref: gitlabWebhook.trim() ? "GITLAB_WEBHOOK_SECRET" : null,
-                      });
-                      await api.putSecret(project.id, "GITLAB_TOKEN", {
-                        value: gitlabToken.trim(),
-                      });
-                      if (gitlabWebhook.trim()) {
-                        await api.putSecret(project.id, "GITLAB_WEBHOOK_SECRET", {
-                          value: gitlabWebhook.trim(),
-                        });
-                      }
-                      if (gitlabCa.trim()) {
-                        await api.putSecret(project.id, "GITLAB_CA_BUNDLE", {
-                          value: gitlabCa.trim(),
-                        });
-                      }
-                      navigate(`/projects/${project.id}`);
-                    } catch (error) {
-                      setFollowOnError(error);
-                    }
-                  })();
-                },
-              },
-            );
-          }}
-          className="space-y-4 p-4"
-        >
+        <Form validate={() => source.check() && !nameProblem} onSubmit={submit}>
           {({ attempted }) => (
-            <>
-              <RequiredLegend />
-              <TextField
-                label="Name"
-                isRequired
-                value={name}
-                autoFocus
-                onChange={(event) => setName(event.target.value)}
-                placeholder="widgets"
-                helperMessage="Must be unique in this organization."
-                errorMessage={attempted ? (nameProblem ?? undefined) : undefined}
-              />
-
-              <Select
-                label="Issue and code source"
-                isRequired
-                value={forge}
-                onChange={(event) =>
-                  setForge(event.target.value === "gitlab" ? "gitlab" : "github")
-                }
-                options={FORGE_OPTIONS}
-                helperMessage="GitHub uses the GitHub App. GitLab uses the token you paste below."
-              />
-
-              {forge === "github" ? (
+            <div className="divide-y divide-default">
+              <section className="space-y-3 p-4">
+                <h3 className="text-heading-sm text-default">Details</h3>
+                <RequiredLegend />
                 <TextField
-                  label="GitHub repository"
+                  label="Name"
+                  className={FIELD_WIDTH.name}
                   isRequired
-                  value={repo}
-                  onChange={(event) => setRepo(event.target.value)}
-                  placeholder="acme/widgets"
-                  isMonospaced
-                  helperMessage="The repository that holds the code and the .factorial/ config. Install the GitHub App on it first."
-                  errorMessage={
-                    (attempted || repo.trim() !== "") && repoProblem ? repoProblem : undefined
+                  value={name}
+                  autoFocus={returned.draft === null}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="widgets"
+                  helperMessage="Must be unique in this organization."
+                  errorMessage={attempted ? (nameProblem ?? undefined) : undefined}
+                />
+                <TextField
+                  label="Description"
+                  className={FIELD_WIDTH.prose}
+                  value={description}
+                  onChange={(event) => setDescription(event.target.value)}
+                  placeholder="What this project builds, for whom"
+                />
+              </section>
+
+              <section className="space-y-4 p-4">
+                <h3 className="text-heading-sm text-default">Git source</h3>
+                <GitSourceFields
+                  source={source}
+                  repo={repo}
+                  onRepo={setRepo}
+                  canManage
+                  cards
+                  attempted={attempted}
+                  onSignIn={(install) =>
+                    leaveForGitHub(
+                      org,
+                      pathname,
+                      {
+                        name,
+                        description,
+                        created,
+                        repo: source.repoPath,
+                        places: null,
+                      },
+                      install,
+                    )
                   }
                 />
-              ) : (
-                <>
-                  <TextField
-                    label="GitLab URL"
-                    isRequired
-                    value={gitlabUrl}
-                    onChange={(event) => setGitlabUrl(event.target.value)}
-                    placeholder="https://gitlab.example.com"
-                    isMonospaced
-                    helperMessage="Your self-hosted GitLab, including https://."
-                    errorMessage={attempted ? (urlProblem ?? undefined) : undefined}
-                  />
-                  <TextField
-                    label="GitLab project"
-                    isRequired
-                    value={repo}
-                    onChange={(event) => setRepo(event.target.value)}
-                    placeholder="group/app"
-                    isMonospaced
-                    helperMessage="Path with namespace, as group/project or group/sub/project. Issues and merge requests come from here."
-                    errorMessage={
-                      (attempted || repo.trim() !== "") && repoProblem ? repoProblem : undefined
-                    }
-                  />
-                  <TextField
-                    label="Access token"
-                    isRequired
-                    type="password"
-                    value={gitlabToken}
-                    onChange={(event) => setGitlabToken(event.target.value)}
-                    helperMessage="A group or project access token with the api, read_repository and write_repository scopes. Factorial stores it as a project secret."
-                    errorMessage={attempted ? (tokenProblem ?? undefined) : undefined}
-                  />
-                  <TextField
-                    label="Webhook secret"
-                    type="password"
-                    value={gitlabWebhook}
-                    onChange={(event) => setGitlabWebhook(event.target.value)}
-                    helperMessage="Optional. Use the same secret as the GitLab webhook that posts to /webhooks/gitlab."
-                  />
-                  <TextField
-                    label="Bot username"
-                    value={gitlabBot}
-                    onChange={(event) => setGitlabBot(event.target.value)}
-                    placeholder="factory-bot"
-                    helperMessage="Optional. The GitLab username that owns the token. Factorial uses it to ignore its own comments."
-                  />
-                  {caPathAllowed && (
-                    <TextField
-                      label="CA bundle path"
-                      value={gitlabCaPath}
-                      onChange={(event) => setGitlabCaPath(event.target.value)}
-                      placeholder="/etc/ssl/certs/org-ca.pem"
-                      isMonospaced
-                      helperMessage="Optional. The path to a PEM file on the host that runs Factorial. Any private CA works."
-                    />
+              </section>
+
+              <div className="space-y-4 p-4">
+                <RepositoriesMoved at={moved} />
+                {created === null ? (
+                  <ErrorMessage error={setup.error} title="Couldn't create the project" />
+                ) : (
+                  <ErrorMessage
+                    error={setup.error}
+                    title="The project is created, but its setup is not finished"
+                  >
+                    {partial && `${REPOSITORY_STORED} `}Fix what it says and press Finish setup.
+                  </ErrorMessage>
+                )}
+                <FormFooter align="end">
+                  {created === null ? (
+                    <LinkButton to="/projects">Cancel</LinkButton>
+                  ) : (
+                    <LinkButton to={`/projects/${created}`}>Open the project</LinkButton>
                   )}
-                  <TextArea
-                    label="CA bundle PEM"
-                    value={gitlabCa}
-                    onChange={(event) => setGitlabCa(event.target.value)}
-                    placeholder="Paste the PEM, starting with -----BEGIN CERTIFICATE-----"
-                    isMonospaced
-                    minimumRows={4}
-                    helperMessage="Optional. Paste extra CA certificates. Factorial stores them as the project secret GITLAB_CA_BUNDLE."
-                  />
-                </>
-              )}
-
-              <TextField
-                label="Description"
-                value={description}
-                onChange={(event) => setDescription(event.target.value)}
-                placeholder="Optional"
-              />
-
-              <ErrorMessage error={create.error ?? followOnError} />
-
-              <FormFooter align="end">
-                <LinkButton to="/projects">Cancel</LinkButton>
-                <Button type="submit" appearance="primary" isLoading={create.isPending}>
-                  Create project
-                </Button>
-              </FormFooter>
-            </>
+                  <Button type="submit" appearance="primary" isLoading={setup.isPending}>
+                    {created === null ? "Create project" : "Finish setup"}
+                  </Button>
+                </FormFooter>
+              </div>
+            </div>
           )}
         </Form>
       </Panel>

@@ -10,7 +10,7 @@ restore takes its paths from the two listings the server reads (tech-stack decis
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 
 from githubkit.exception import RequestFailed
 
@@ -91,19 +91,16 @@ async def seed_config_branch(
     client: GitHubClient,
     repo: str,
     branch: str,
-    config_dirs: Sequence[str],
+    config_dir: str,
     record: Callable[[str], Awaitable[None]],
-    *,
-    empty: bool = False,
 ) -> str:
-    """Create `branch` as an orphan commit holding only the first of `config_dirs` the default
-    branch's head has, byte for byte (its tree sha is reused), or only a README when `empty` or
-    the default branch has none. Returns the new commit's sha.
+    """Create `branch` as an orphan commit holding only `{config_dir}/README.md`. Returns the new
+    commit's sha.
 
-    Orphan so the branch carries config and nothing else. `empty` is for an operator starting from
-    a template: its files reach the branch only through the builder's commit, which recomputes
-    every path it writes (design.md §7.7). `record` gets the sha before the ref exists, so no
-    branch is ever left that the record does not name. Raises `ConfigBranchExists`.
+    Orphan and empty so the branch carries config and nothing else: files reach it only through
+    the builder's commits, which recompute every path they write (design.md §7.7). `record` gets
+    the sha before the ref exists, so no branch is ever left that the record does not name.
+    Raises `ConfigBranchExists`.
     """
     api = await client.api(repo)
     owner, name = split_repo(repo)
@@ -115,28 +112,14 @@ async def seed_config_branch(
     else:
         raise ConfigBranchExists(f"{repo} already has a `{branch}` branch")
 
-    folder: str | None = None
-    subtrees: dict[str, str] = {}
-    if empty:
-        message = f"Seed the {branch} config branch empty, to start from a template"
-    else:
-        default = (await api.rest.repos.async_get(owner, name)).parsed_data.default_branch
-        head = (await api.rest.repos.async_get_commit(owner, name, default)).parsed_data.sha
-        top = (await api.rest.git.async_get_tree(owner, name, head)).parsed_data.tree
-        subtrees = {item.path: item.sha for item in top if item.type == "tree" and item.path}
-        folder = next((d for d in config_dirs if subtrees.get(d)), None)
-        message = f"Seed the {branch} config branch from {default}@{head[:7]}"
-    # A repo with no config yet still gets a branch, so the builder has a base to commit onto;
     # git keeps no empty folder, hence the README.
     tree = (
         await api.rest.git.async_create_tree(
             owner,
             name,
             tree=[
-                {"path": folder, "mode": "040000", "type": "tree", "sha": subtrees[folder]}
-                if folder is not None
-                else {
-                    "path": f"{config_dirs[0]}/README.md",
+                {
+                    "path": f"{config_dir}/README.md",
                     "mode": "100644",
                     "type": "blob",
                     "content": _EMPTY_README,
@@ -148,7 +131,7 @@ async def seed_config_branch(
         await api.rest.git.async_create_commit(
             owner,
             name,
-            message=message,
+            message=f"Seed the {branch} config branch empty",
             tree=tree.sha,
             parents=[],
         )

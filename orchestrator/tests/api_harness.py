@@ -107,7 +107,7 @@ MCP_URL = f"{MCP_BASE}/mcp/"
 #: that sends it needs `auth.external_url=MCP_BASE`, as `mcp_settings()` has.
 DASHBOARD = {"Origin": MCP_BASE}
 #: A catalog file the chat surface offers: not under agents/ or skills/.
-EXAMPLE = ".factorial/mcp/product-docs.yaml.example"
+EXAMPLE = ".factorial/.mcp.json.example"
 CHAT_OWNER = "operator@example.com"
 
 
@@ -117,6 +117,7 @@ def make_settings(
     auth: AuthSettings | None = None,
     gitlab: GitLabSettings | None = None,
     managed: ManagedSandbox | None = None,
+    allowed_egress: Sequence[str] = (),
 ) -> Settings:
     """`managed` narrows the offers to the sandbox ones, which a managed key requires."""
     offered = sorted(ALL_OFFERS)
@@ -132,6 +133,7 @@ def make_settings(
         runtime=RuntimeSettings(
             e2b=E2bSettings(deployment="factorial-test", managed=managed or ManagedSandbox()),
             offered=offered,
+            allowed_egress=list(allowed_egress),
         ),
         # Every assistant sign-in too, for the same reason; the default is the two API keys.
         assistant=AssistantProcessSettings(offered=sorted(ALL_ASSISTANT_OFFERS)),
@@ -244,6 +246,25 @@ async def ensure_runtime(
         .on_conflict_do_nothing(index_elements=["organization_id", "slug"])
     )
     return slug
+
+
+async def ensure_ready_runtime(
+    session: AsyncSession, *, organization_id: int | None = None
+) -> None:
+    """A runtime whose credential counts as connected, so the organization may create a project.
+    Bedrock's credential is minted on the host, so the row needs none stored."""
+    await session.execute(
+        pg_insert(Runtime)
+        .values(
+            organization_id=organization_id or await default_organization_id(session),
+            slug="ready-bedrock",
+            name="ready-bedrock",
+            type="codex_bedrock",
+            details={"region": "us-east-1"},
+        )
+        .on_conflict_do_nothing(index_elements=["organization_id", "slug"])
+    )
+    await session.commit()
 
 
 async def probe_version_id(session: AsyncSession, project: Project) -> int:
@@ -376,18 +397,18 @@ def observed_repo(
     issue_state: str = "open",
     branches: Sequence[BranchState] = (),
     pulls: Sequence[PullRequestState] = (),
-    seen: list[tuple[str, int]] | None = None,
+    seen: list[str] | None = None,
 ) -> RepoReader:
     """A `RepoReader` over literals: the issue asked for is `issue_state`, and the repo holds
-    `branches` and `pulls`. `seen` records each `(repo, issue number)` it is asked for."""
+    `branches` and `pulls`. `seen` records each ticket key it is asked for."""
 
-    def read(repo: str, number: int) -> StateSource:
+    def read(key: str) -> StateSource:
         if seen is not None:
-            seen.append((repo, number))
+            seen.append(key)
         return SnapshotState(
-            repo=repo,
+            repo="acme/app",
             issue_state=IssueState(
-                number=number,
+                key=key,
                 title="Add a widget",
                 body="",
                 state=issue_state,
@@ -434,11 +455,10 @@ def mcp_deps_for(
     return McpDeps(
         settings=lambda: settings,
         sessions=sessions,
-        issue_writer=port(None),
         config_source=port(config_source),
         commit_writer=port(None),
         github=port(None),
-        repo_reader=port(repo_reader),
+        repo_reader=None if repo_reader is None else port(repo_reader),
     )
 
 

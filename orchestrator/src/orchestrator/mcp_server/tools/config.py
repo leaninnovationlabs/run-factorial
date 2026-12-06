@@ -1,8 +1,9 @@
 """Config tools: read what a lane runs, check a draft, and commit it to the `factorial` branch.
 
 `factorial_config_commit` presses the dashboard's Commit and sync (design.md §7.17). On this
-surface the service refuses any file it would write under `agents/` or `skills/` and any change
-to a gate's approvers.
+surface the service refuses any change to a gate's approvers, any deletion, and any new file
+outside `agents/` and `skills/`. It writes agent and skill files, and warns when an agent's file
+drops the prohibition sentence (tech-stack decision 107).
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from orchestrator.mcp_server.tools.params import ProjectArg
 __all__ = [
     "TOOLS",
     "Content",
+    "Created",
     "Edits",
     "Files",
     "WouldWriteOut",
@@ -67,6 +69,11 @@ class NewFileIn(BaseModel):
     )
 
 
+class CreatedFileIn(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
+    body: str = Field(max_length=MAX_CONFIG_CHARS)
+
+
 class FileEditIn(BaseModel):
     path: str = Field(min_length=1, max_length=512)
     body: str = Field(max_length=MAX_CONFIG_CHARS)
@@ -79,14 +86,23 @@ class FileEditIn(BaseModel):
 Files = Annotated[
     list[NewFileIn] | None,
     Field(
-        description="Catalog files to add, from `offered`. Never a path under agents/ or skills/."
+        description="Catalog files to add, from `offered`."
     ),
 ]
 Edits = Annotated[
     list[FileEditIn] | None,
     Field(
         description=(
-            "Rewrites of files the factorial branch has. Never a path under agents/ or skills/."
+            "Rewrites of files the factorial branch has. A file under agents/ must keep the "
+            "sentence that agents never merge, self-approve, add labels, or push to main."
+        )
+    ),
+]
+Created = Annotated[
+    list[CreatedFileIn] | None,
+    Field(
+        description=(
+            "New files the factorial branch lacks, under agents/ or skills/ only."
         )
     ),
 ]
@@ -184,6 +200,7 @@ class ConfigCommitOut(BaseModel):
     committed: bool
     sync: SyncOut | None = None
     sync_error: Untrusted | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 def _cut(text: str) -> tuple[str, bool]:
@@ -204,12 +221,16 @@ def _file_out(path: str, text: str, blob_sha: str) -> FileTextOut:
 
 
 def config_draft(
-    content: str, files: list[NewFileIn] | None, edits: list[FileEditIn] | None
+    content: str,
+    files: list[NewFileIn] | None,
+    edits: list[FileEditIn] | None,
+    create: list[CreatedFileIn] | None = None,
 ) -> ConfigDraft:
     return ConfigDraft(
         content=content,
         files=[NewFile(f.path, f.body) for f in files or ()],
         edits=[FileEdit(e.path, e.body, e.base_sha) for e in edits or ()],
+        created={c.path: c.body for c in create or ()},
     )
 
 
@@ -300,6 +321,7 @@ async def factorial_config_validate(
     content: Content,
     files: Files = None,
     edits: Edits = None,
+    create: Created = None,
     tc: ToolContext = Depends(tool_context),
 ) -> ToolResult:
     """Run exactly the checks factorial_config_commit runs, and write nothing. `valid` false
@@ -308,7 +330,7 @@ async def factorial_config_validate(
     row = await resolve_project(tc.session, tc.organization_id, project)
     source = await forge_config_source(tc, row)
     check = await check_config(
-        tc.session, source, row, config_draft(content, files, edits), surface="mcp"
+        tc.session, source, row, config_draft(content, files, edits, create), surface="mcp"
     )
     out = ConfigCheckOut(
         valid=check.valid,
@@ -341,15 +363,16 @@ async def factorial_config_commit(
     content: Content,
     files: Files = None,
     edits: Edits = None,
+    create: Created = None,
     message: Annotated[
         str | None, Field(max_length=200, description="The commit's subject line.")
     ] = None,
     tc: ToolContext = Depends(tool_context),
 ) -> ToolResult:
     """Validate, commit to the factorial branch as the App, then sync. A draft the head already
-    holds commits nothing and re-syncs, so a retry is safe. Any file under agents/ (a new
-    agent's stub included) or skills/, and any change to a gate's approvers, is dashboard-only.
-    Tickets in flight keep their pinned config."""
+    holds commits nothing and re-syncs, so a retry is safe. Agent and skill files may be written;
+    `warnings` names an agent file that dropped the prohibition sentence. Any change to a gate's
+    approvers is dashboard-only. Tickets in flight keep their pinned config."""
     return await run_config_commit(
         tc,
         current_actor(write=True),
@@ -357,6 +380,7 @@ async def factorial_config_commit(
         content=content,
         files=files,
         edits=edits,
+        create=create,
         message=message,
     )
 
@@ -370,6 +394,7 @@ async def run_config_commit(
     files: list[NewFileIn] | None,
     edits: list[FileEditIn] | None,
     message: str | None,
+    create: list[CreatedFileIn] | None = None,
     expected_head: str | None = None,
 ) -> ToolResult:
     row = await resolve_project(tc.session, tc.organization_id, project)
@@ -378,7 +403,7 @@ async def run_config_commit(
         await forge_config_source(tc, row),
         await forge_commit_writer(tc, row),
         row,
-        config_draft(content, files, edits),
+        config_draft(content, files, edits, create),
         actor=actor,
         message=message,
         expected_head=expected_head,
@@ -390,6 +415,7 @@ async def run_config_commit(
         committed=result.committed,
         sync=None if result.sync is None else _sync_out(result.sync),
         sync_error=None if result.sync_error is None else untrusted(result.sync_error, 600),
+        warnings=result.warnings,
     )
     what = f"committed {result.sha[:7]}" if result.committed else f"unchanged at {result.sha[:7]}"
     if out.sync is not None:
@@ -397,7 +423,8 @@ async def run_config_commit(
         tail = f"synced, {created} lanes created"
     else:
         tail = "sync failed; see sync_error"
-    return respond(out, f"{what}, {len(out.written)} files written; {tail}")
+    warned = f"; {len(out.warnings)} warnings" if out.warnings else ""
+    return respond(out, f"{what}, {len(out.written)} files written; {tail}{warned}")
 
 
 TOOLS: list[ToolSpec] = [factorial_config_read, factorial_config_validate, factorial_config_commit]

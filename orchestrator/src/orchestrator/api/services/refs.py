@@ -1,6 +1,8 @@
 """Turn the refs a caller types into rows. A project is named by its name, by the repo it reads
-issues from (`db.models.intake_repo`), or by `id:N`. A ticket is named by `owner/repo#N`, by `#N`
-with a project, or by `id:N`. `id:N` is factorial's own id, the one a dashboard page names.
+issues from (`db.models.intake_repo`), or by `id:N`. A ticket is named by its ref, its ticket
+source's reference and its key (`spell_ref`; `owner/repo#N` on GitHub and GitLab), by its key with
+a project, or by `id:N`. The project's tracker reads the key. `id:N` is factorial's own id, the
+one a dashboard page names.
 
 Every ref resolves within the caller's organization (design.md §2.11): an MCP token's, or an
 assistant conversation's. A row in another organization is not found, never refused, so a caller
@@ -15,7 +17,14 @@ from dataclasses import dataclass
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.services.errors import Invalid, NotFound
+from orchestrator.adapters.keys import KeyGrammar
+from orchestrator.adapters.registry import (
+    UnknownHost,
+    key_grammar,
+    registered_trackers,
+    tracker_kind_of,
+)
+from orchestrator.api.services.errors import Invalid, NotFound, Unavailable
 from orchestrator.db.models import (
     Project,
     StepRun,
@@ -32,15 +41,21 @@ __all__ = [
     "resolve_issue",
     "resolve_project",
     "resolve_ticket",
+    "spell_ref",
     "ticket_source",
 ]
 
-_REPO_ISSUE = re.compile(r"^(?P<repo>[^/\s#]+/[^/\s#]+)#(?P<number>[0-9]+)$")
-_NUMBER = re.compile(r"^#?(?P<number>[0-9]+)$")
+_SPELLED = re.compile(r"(?P<reference>[^#\s]+)#(?P<key>[^#\s]+)")
 # Explicit, so an all-digit issue number or project name is never read as a row id. Eighteen
 # digits always fit the bigint key, so a longer id is a miss rather than a database error.
 _ROW_ID = re.compile(r"^id:(?P<id>[0-9]{1,18})$")
-_FORMS = "owner/repo#N, #N with a project, or id:N"
+_FORMS = "the ref an output gave (owner/repo#N on GitHub and GitLab), the key with project, or id:N"
+
+
+def spell_ref(reference: str, key: str) -> str:
+    """A ticket's ref: where its ticket source keeps it, then its key. Every output spells a ref
+    this way, and `resolve_issue` reads it back."""
+    return f"{reference}#{key}"
 
 
 @dataclass(frozen=True)
@@ -49,7 +64,7 @@ class IssueRef:
 
     project: Project
     repo: str
-    number: int
+    key: str
 
 
 async def ticket_source(session: AsyncSession, project_id: int) -> TicketSource | None:
@@ -85,40 +100,9 @@ async def resolve_project(session: AsyncSession, organization_id: int, ref: str)
         if found is not None:
             return found
     elif "/" in ref:
-        matches = list(
-            (
-                await session.execute(
-                    select(Project)
-                    .outerjoin(TicketSource, TicketSource.project_id == Project.id)
-                    .where(
-                        Project.organization_id == organization_id,
-                        func.lower(intake_column()) == ref.lower(),
-                    )
-                    .order_by(Project.name)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if len(matches) == 1:
-            return matches[0]
-        if matches:
-            raise Invalid(
-                f"{ref} is the intake repository of {len(matches)} projects.",
-                hint="Name the project instead.",
-                candidates=[project.name for project in matches],
-            )
-    names = list(
-        (
-            await session.execute(
-                select(Project.name)
-                .where(Project.organization_id == organization_id)
-                .order_by(Project.name)
-            )
-        )
-        .scalars()
-        .all()
-    )
+        reading = await _reading_from(session, organization_id, ref)
+        if reading is not None:
+            return reading
     raise NotFound(
         f"No project has ID {by_id['id']}."
         if by_id
@@ -128,8 +112,46 @@ async def resolve_project(session: AsyncSession, organization_id: int, ref: str)
         tool_hint=f"Pass id:{ref} for the project with ID {ref}."
         if _ROW_ID.match(f"id:{ref}")
         else "Call factorial_projects_list to list them.",
-        candidates=names[:20],
+        candidates=await _project_names(session, organization_id),
     )
+
+
+async def _reading_from(session: AsyncSession, organization_id: int, ref: str) -> Project | None:
+    """The one project whose ticket source is at `ref`, without regard to case. A reference two
+    projects read from is refused instead of guessed: either guess would act on a project the
+    caller did not mean."""
+    matches = list(
+        (
+            await session.execute(
+                select(Project)
+                .outerjoin(TicketSource, TicketSource.project_id == Project.id)
+                .where(
+                    Project.organization_id == organization_id,
+                    func.lower(intake_column()) == ref.lower(),
+                )
+                .order_by(Project.name)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if len(matches) > 1:
+        raise Invalid(
+            f"{ref} is the intake repository of {len(matches)} projects.",
+            hint="Name the project instead.",
+            candidates=[project.name for project in matches],
+        )
+    return matches[0] if matches else None
+
+
+async def _project_names(session: AsyncSession, organization_id: int) -> list[str]:
+    names = await session.scalars(
+        select(Project.name)
+        .where(Project.organization_id == organization_id)
+        .order_by(Project.name)
+        .limit(20)
+    )
+    return list(names.all())
 
 
 async def _same_project(
@@ -167,41 +189,76 @@ async def _ticket_by_id(
 async def resolve_issue(
     session: AsyncSession, organization_id: int, ticket: str, project: str | None
 ) -> IssueRef:
-    """The issue a ref names, admitted or not. `#N` needs `project`. `owner/repo#N` takes the
-    project from the repo, or with `project` checks that project reads issues from that repo:
-    a repo several projects read from needs `project` to say which."""
+    """The issue a ref names, admitted or not. A ref (`spell_ref`) takes the project from its
+    ticket source's reference, or with `project` checks that project's tickets are there: a
+    reference several projects read from needs `project` to say which. A bare key needs
+    `project`. Either way the project's tracker reads the key."""
     ref = ticket.strip()
     if by_id := _ROW_ID.match(ref):
         row = await _ticket_by_id(session, organization_id, int(by_id["id"]), project)
-        if not row.external_key.isdigit():
-            raise Invalid(f"Ticket {ref} has no issue number (key {row.external_key!r}).")
         owner = (
             await session.execute(select(Project).where(Project.id == row.project_id))
         ).scalar_one()
         return IssueRef(
-            owner, intake_repo(owner, await ticket_source(session, owner.id)), int(row.external_key)
+            owner, intake_repo(owner, await ticket_source(session, owner.id)), row.external_key
         )
-    if repo_issue := _REPO_ISSUE.match(ref):
-        if project is None:
-            owner = await resolve_project(session, organization_id, repo_issue["repo"])
-            repo = intake_repo(owner, await ticket_source(session, owner.id))
-        else:
+    if spelled := _SPELLED.fullmatch(ref):
+        reference, key = spelled["reference"], spelled["key"]
+        if not _a_key(key):
+            raise _unreadable(ticket)
+        if project is not None:
             owner = await resolve_project(session, organization_id, project)
-            repo = intake_repo(owner, await ticket_source(session, owner.id))
-            if repo.lower() != repo_issue["repo"].lower():
-                raise Invalid(
-                    f"{ref} is not in project {owner.name}, which reads issues from {repo}.",
-                    tool_hint="Drop the project argument or correct it.",
-                )
-        return IssueRef(owner, repo, int(repo_issue["number"]))
-    if number := _NUMBER.match(ref):
-        if project is None:
-            raise Invalid(f"{ref} needs a project.", tool_hint=f"Pass project, or use {_FORMS}.")
-        owner = await resolve_project(session, organization_id, project)
-        return IssueRef(
-            owner, intake_repo(owner, await ticket_source(session, owner.id)), int(number["number"])
-        )
-    raise Invalid(f"Factorial can't read the ticket ref {ticket!r}.", tool_hint=f"Use {_FORMS}.")
+        elif (reading := await _reading_from(session, organization_id, reference)) is not None:
+            owner = reading
+        else:
+            raise NotFound(
+                f"No project reads tickets from {reference}.",
+                tool_hint="Call factorial_projects_list to list them.",
+                candidates=await _project_names(session, organization_id),
+            )
+        source = await ticket_source(session, owner.id)
+        where = intake_repo(owner, source)
+        if where.lower() != reference.lower():
+            raise Invalid(
+                f"{ref} is not in project {owner.name}, which reads issues from {where}.",
+                tool_hint="Drop the project argument or correct it.",
+            )
+        # A ref is exact: the key as the tracker spells it, never another spelling of it.
+        if _keys(_tracker_kind(owner, source)).parse(key) != key:
+            raise _unreadable(ticket)
+        return IssueRef(owner, where, key)
+    if not _a_key(ref):
+        raise _unreadable(ticket)
+    if project is None:
+        raise Invalid(f"{ref} needs a project.", tool_hint=f"Pass project, or use {_FORMS}.")
+    owner = await resolve_project(session, organization_id, project)
+    source = await ticket_source(session, owner.id)
+    key = _keys(_tracker_kind(owner, source)).parse(ref)
+    if key is None:
+        raise _unreadable(ticket)
+    return IssueRef(owner, intake_repo(owner, source), key)
+
+
+def _a_key(text: str) -> bool:
+    """Whether an installed tracker reads `text` as a key. Anything else is refused before a
+    project is looked up, so it is never reported as a project that does not exist."""
+    return any(entry.keys.parse(text) is not None for entry in registered_trackers().values())
+
+
+def _tracker_kind(owner: Project, source: TicketSource | None) -> str:
+    return tracker_kind_of(owner, source.kind if source is not None else None)
+
+
+def _keys(kind: str) -> KeyGrammar:
+    try:
+        return key_grammar(kind)
+    except UnknownHost as exc:
+        reason = str(exc)
+        raise Unavailable(f"{reason[:1].upper()}{reason[1:]}.") from exc
+
+
+def _unreadable(ticket: str) -> Invalid:
+    return Invalid(f"Factorial can't read the ticket ref {ticket!r}.", tool_hint=f"Use {_FORMS}.")
 
 
 async def resolve_ticket(
@@ -217,13 +274,13 @@ async def resolve_ticket(
         await session.execute(
             select(Ticket).where(
                 Ticket.project_id == issue.project.id,
-                Ticket.external_key == str(issue.number),
+                Ticket.external_key == issue.key,
             )
         )
     ).scalar_one_or_none()
     if row is None:
         raise NotFound(
-            f"{issue.repo}#{issue.number} is not a ticket.",
+            f"{spell_ref(issue.repo, issue.key)} is not a ticket.",
             tool_hint="Call factorial_ticket_get to see why it is not admitted yet.",
         )
     return row

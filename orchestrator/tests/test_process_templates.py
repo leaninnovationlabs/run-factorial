@@ -21,18 +21,20 @@ import pytest
 import yaml
 
 from orchestrator.config import (
+    PROMPT_PLACEHOLDERS,
     ConfigError,
     load_config_folder,
     parse_agent,
-    parse_mcp_server,
+    parse_mcp_json,
     parse_named_process,
     parse_process,
+    placeholders,
 )
 from orchestrator.config.lint import lint_process
-from orchestrator.config.models import AgentStep, GateStep, McpRefs
+from orchestrator.config.models import AgentStep, GateStep
 from orchestrator.config.process_templates import CONFIG_SHELLS, PROCESS_TEMPLATES
 from orchestrator.config.scaffold.assemble import assemble
-from orchestrator.config.scaffold.catalog import Forge
+from orchestrator.config.scaffold.catalog import TEMPLATE_ROOT, Forge
 from orchestrator.config.scaffold.propose import propose
 from orchestrator.config.scaffold.validate import validate_bundle
 from tests.api_harness import authed_client_for, build_app, make_settings
@@ -53,7 +55,7 @@ def sample_lane(key: str, *, root: Path = SAMPLE) -> Path:
 #: a README of its own (`seed_config_branch`), so no commit writes this one.
 NOT_SCAFFOLDED = frozenset({"README.md"})
 SUPERPOWERS_SAMPLE = SAMPLE.parent / "factorial-superpowers"
-MCP_SERVER = ".factorial/mcp/product-docs.yaml"
+MCP_SERVER = ".factorial/.mcp.json"
 MCP_EXAMPLE = f"{MCP_SERVER}.example"
 PLAN_AGENT = ".factorial/agents/plan-agent/agent.yaml"
 
@@ -64,6 +66,10 @@ def uncomment(text: str, key: str) -> str:
     indent: str | None = None
     for line in text.splitlines(keepends=True):
         opened = re.match(rf"^(\s*)# {key}:\s*$", line)
+        if re.match(rf"^\s*# {key}: \S", line):
+            indent = None
+            lines.append(line.replace("# ", "", 1))
+            continue
         if opened:
             indent = opened.group(1)
         elif indent is None or not line.startswith(f"{indent}#   "):
@@ -265,7 +271,7 @@ def test_a_first_commit_writes_the_whole_sample_folder(
     loaded = validate_bundle(bundle)
     assert bundle.stub_paths == frozenset()
     assert loaded.mcp_servers == {}
-    assert all(agent.mcp == McpRefs() for agent in loaded.agents.values())
+    assert all(agent.mcp == () for agent in loaded.agents.values())
     expected = set(sample_files(root, lane, others))
     if MCP_SERVER in expected:
         expected = expected - {MCP_SERVER} | {MCP_EXAMPLE}
@@ -280,11 +286,10 @@ def _cut(pattern: str, text: str) -> str:
 
 def as_sample(path: str, body: str) -> tuple[str, str]:
     """The one difference a sample may have from its first commit: it shows the MCP example
-    turned on. The server file is `product-docs.yaml`, without its "AN EXAMPLE, AND INERT"
-    paragraph; the plan agent's `mcp:` block is uncommented, without its "An example, and off"
-    paragraph."""
+    turned on. The example file is `.mcp.json`; the plan agent's `mcp:` line is uncommented,
+    without its "An example, and off" paragraph."""
     if path == MCP_EXAMPLE:
-        return MCP_SERVER, _cut(r"# AN EXAMPLE, AND INERT\..*?\n#\n", body)
+        return MCP_SERVER, body
     if path == PLAN_AGENT:
         return path, uncomment(_cut(r"#\n# An example, and off:.*?(?=# mcp:)", body), "mcp")
     return path, body
@@ -315,7 +320,7 @@ def test_the_mcp_example_works_once_turned_on() -> None:
     files[MCP_SERVER] = files.pop(MCP_EXAMPLE)
     files[PLAN_AGENT] = uncomment(files[PLAN_AGENT], "mcp")
     loaded = validate_bundle(dataclasses.replace(bundle, files=files))
-    assert loaded.agents["plan-agent"].mcp.shared == ("product-docs",)
+    assert loaded.agents["plan-agent"].mcp == ("product-docs",)
     assert set(loaded.mcp_servers) == {"product-docs"}
 
 
@@ -383,6 +388,37 @@ def test_primary_build_hands_the_ticket_to_code_review(text):
     assert "testing" not in done["comment"]
 
 
+# --- the starter prompts' ticket, on any tracker -----------------------------------------------
+
+TICKET_PROMPTS = sorted((TEMPLATE_ROOT / "agents").rglob("instructions.md"))
+
+
+@pytest.mark.parametrize(
+    "path", TICKET_PROMPTS, ids=lambda p: p.relative_to(TEMPLATE_ROOT).as_posix()
+)
+def test_a_starter_prompt_reaches_tickets_only_through_the_ticket_command(path: Path) -> None:
+    text = path.read_text()
+    # The commands, not the words: the ticket section names `gh issue` to forbid it.
+    assert not re.search(r"\b(?:gh|glab) issue (?:comment|view|note)\b", text)
+    assert "[Issue #" not in text and "Closes #" not in text and "#<N>" not in text
+    titles = re.findall(r'--title "([^"]*)"', text)
+    assert all(title.startswith("{pr_title_prefix} ") for title in titles), titles
+    # Any other name stays literal at spawn, so a misspelt one would reach the agent as written.
+    assert set(placeholders(text)) <= PROMPT_PLACEHOLDERS
+
+
+def test_only_an_agents_instructions_name_a_ticket_value() -> None:
+    """The values are substituted in `instructions.md` alone; a system prompt or a skill that
+    named one would show the agent the brace."""
+    named = {
+        path.relative_to(TEMPLATE_ROOT).as_posix()
+        for path in TEMPLATE_ROOT.rglob("*.md")
+        if path.name != "instructions.md"
+        and PROMPT_PLACEHOLDERS & set(placeholders(path.read_text()))
+    }
+    assert named == set()
+
+
 # --- the shells a new agent, skill, MCP server or process starts from ---------------------------
 
 EXAMPLE_START = "# --- example: uncomment and edit ---"
@@ -437,11 +473,9 @@ def test_no_shell_keeps_its_marker_once_named() -> None:
         assert all("__NAME__" not in body for body in named(kind, "x").values())
 
 
-def test_the_mcp_shell_is_refused_as_created_and_parses_once_its_example_is_uncommented() -> None:
-    text = named("mcp", "tracker")["server.yaml"]
-    with pytest.raises(ConfigError, match="transport"):
-        parse_mcp_server(text, name="tracker", origin="shell")
-    assert parse_mcp_server(uncommented(text), name="tracker", origin="shell").name == "tracker"
+def test_the_mcp_shell_is_a_mcp_json_with_its_one_server() -> None:
+    servers = parse_mcp_json(named("mcp", "tracker")[".mcp.json"], origin="shell")
+    assert set(servers) == {"tracker"}
 
 
 def test_the_process_shell_is_refused_as_created_and_parses_once_its_example_is_uncommented() -> (

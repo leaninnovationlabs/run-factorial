@@ -355,6 +355,8 @@ class ContainmentVerdict:
     preview_serves: bool
     undeclared_port_closed: bool
     declared_port_cut: bool
+    #: Rootless Docker, Postgres and Chromium work for the agent, and Docker gave it no root.
+    tools_ready: bool = False
 
     @property
     def ok(self) -> bool:
@@ -365,6 +367,7 @@ class ContainmentVerdict:
                 self.preview_serves,
                 self.undeclared_port_closed,
                 self.declared_port_cut,
+                self.tools_ready,
             )
         )
 
@@ -395,6 +398,38 @@ async def _probe(sandbox: Sandbox, command: str, user: str = "root") -> str:
     out = await sandbox.run(command, user=user, timeout_seconds=60)
     log.info("[%s] %s -> exit %s: %s %s", user, command, out.exit_code, out.stdout, out.stderr)
     return out.stdout.strip()
+
+
+#: Each prints its word only on success. No image pull: the run has no Docker Hub egress.
+_TOOL_CHECKS: Final = {
+    # Runs a container, since a daemon can start and still fail to run one; the image is the
+    # sandbox's own /usr behind usr-merged links, so no pull. Prints the daemon's log on a failure.
+    "docker": "d=$(mktemp -d);"
+    " ln -s usr/lib $d/lib; ln -s usr/lib64 $d/lib64; ln -s usr/bin $d/bin;"
+    " if docker info --format '{{.SecurityOptions}}' | grep -q rootless"
+    " && tar -cC $d . | docker import - factorial-probe > /dev/null"
+    " && docker run --rm -v /usr:/usr:ro factorial-probe /usr/bin/true; then echo docker;"
+    " else tail -n 30 ~/.docker/run/dockerd.log; fi",
+    "no-docker-group": "id -nG | grep -qw docker || echo no-docker-group",
+    "postgres": "pg_ctl --version > /dev/null && initdb --version > /dev/null"
+    " && pg-start > /dev/null"
+    " && psql -h localhost -U postgres -tAc 'select 1' | grep -qx 1"
+    " && echo postgres",
+    # With no PLAYWRIGHT_BROWSERS_PATH, as an agent's own `npx playwright` would look.
+    "chromium": "shell=$(find -L ~/.cache/ms-playwright -type f -perm -u+x"
+    " \\( -name chrome-headless-shell -o -name headless_shell \\) | head -n 1)"
+    ' && "$shell" --version > /dev/null'
+    ' && [ "$(readlink -f "$(command -v chromium)")" = "$(readlink -f "$shell")" ]'
+    " && echo chromium",
+}
+
+
+async def _tools_ready(sandbox: Sandbox) -> bool:
+    results = [
+        await _probe(sandbox, f"{command} # tool-{word}", AGENT_USER) == word
+        for word, command in _TOOL_CHECKS.items()
+    ]
+    return all(results)
 
 
 def _verdict_line(log_text: str, word: str) -> bool:
@@ -526,6 +561,7 @@ async def _containment(sandbox: Sandbox, fetch: Fetch, patience: float) -> Conta
     closed = agent_up and status == 502 and EDGE_CLOSED_PORT in body
 
     return ContainmentVerdict(
+        tools_ready=await _tools_ready(sandbox),
         agent_injected=agent_injected,
         preview_blocked=preview_blocked,
         preview_serves=preview_serves,

@@ -37,6 +37,7 @@ from runtime.adapters._cli.environment import (
     refuse_attachments,
     refuse_blind,
 )
+from runtime.adapters._cli.forge import forge_env
 from runtime.adapters._cli.host_session import (
     HostSession,
     new_run_id,
@@ -157,7 +158,8 @@ class CodexCliAdapter(HostSession, HostInspect):
                 "workspace: a runtime-served preview needs a cloud sandbox runtime",
                 reason=SpawnReason.CONFIG,
             )
-        secrets = run_spec.resolved_secrets()  # the one sanctioned unwrap (contract.py)
+        # the one sanctioned unwrap (contract.py)
+        secrets = {**run_spec.resolved_secrets(), **forge_env(run_spec.forge)}
         # Read before anything is created, like every other refusal here (auth.py).
         self._tui.credential(secrets, self._auth_mode)
         # Before the rework's `_adopt` below, which can stop a ghost run.
@@ -241,6 +243,7 @@ class CodexCliAdapter(HostSession, HostInspect):
         accident. The system prompt needs no file: it goes in the config's
         `developer_instructions` (tui.py)."""
         for skill in spec.skills:
-            folder = config_dir / SKILLS_DIRNAME / skill.name
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / "SKILL.md").write_text(skill.content, "utf-8")
+            for rel, data in skill.files().items():
+                path = config_dir / SKILLS_DIRNAME / skill.name / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)

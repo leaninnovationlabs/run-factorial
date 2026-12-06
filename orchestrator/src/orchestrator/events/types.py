@@ -38,11 +38,13 @@ class EventType(StrEnum):
     AGENT_FAILED = "agent_failed"
     POSTCONDITION_FAILED = "postcondition_failed"
     GATE_WAITING = "gate_waiting"
-    #: `GATE_APPROVED` and `GATE_REJECTED` carry `qualified_as` (`named`, `permission` or
-    #: `open`) and `permission` (the role GitHub reported, for `permission` only): a role can
-    #: change later, so the event keeps why the reviewer counted then. Both are null on a
-    #: rejection no review decided. A `GATE_REJECTED` that a change request on a step with a page
-    #: caused also carries `page_branch` and `page_sha`, where the page stood then.
+    #: `GATE_APPROVED` and `GATE_REJECTED` carry `qualified_as` (`named`, `permission`, `open`,
+    #: `merged` on an approval a person's merge decided, or `forced` on a dashboard Force
+    #: complete, which merges nothing) and `permission` (the role GitHub
+    #: reported, for `permission` only): a role can change later, so the event keeps why the
+    #: reviewer counted then. Both are null on a rejection no review decided. A `GATE_REJECTED`
+    #: that a change request on a step with a page caused also carries `page_branch` and
+    #: `page_sha`, where the page stood then.
     GATE_APPROVED = "gate_approved"
     GATE_REJECTED = "gate_rejected"
     STEP_COMPLETED = "step_completed"
@@ -105,6 +107,10 @@ class EventType(StrEnum):
     #: The loop gave up on a ticket whose tick raised `worker.quarantine_after` times in a row.
     #: Carries `error` (the exception's text) and `failures`. Not step-scoped: the tick died
     #: before it knew which step it was on, which is why no `agent_failed` fits.
+    #:
+    #: Also WRITTEN by the API, for each exited ticket of a ticket source whose kind or reference
+    #: a person changed (`PUT /projects/{id}/ticket-source`): `reason: ticket_source_moved`,
+    #: `moved_from`, `moved_to`, the requester, and `error`, the sentence the timeline shows.
     TICKET_QUARANTINED = "ticket_quarantined"
 
     #: A spawn could not reach its substrate's service (`runtime.contract.SubstrateUnavailable`,
@@ -163,8 +169,9 @@ class EventType(StrEnum):
     #: refused the spawn, and the ticket is blocked on that), `spawn_failed` (the substrate
     #: failed the spawn, `detail` says how; the ticket stays as it was), `unavailable` (the
     #: forge could not be read for `COMPLETION_UNREADABLE_FOR`),
-    #: `sandbox_limit` (the Factorial-managed key's limit is reached, with `scope`, `limit` and
-    #: `running` as `SANDBOX_LIMIT_WAITING` has them; the ticket stays as it was) or
+    #: `sandbox_limit` (the Factorial Managed Key's limit is reached, with `scope`, `limit`,
+    #: `running`, `resets_at` and `used_seconds` as `SANDBOX_LIMIT_WAITING` has them; the
+    #: ticket stays as it was) or
     #: `conflict_fixed` (the run was a conflict fix whose pull request needs none now: merged,
     #: closed, or fixed by a person's push; the ticket went back to its gate).
     STEP_RETRY_REFUSED = "step_retry_refused"
@@ -220,12 +227,16 @@ class EventType(StrEnum):
     #: `terminal.parked_recheck` and releases it once the refusal clears. Carries `step`,
     #: `runtime` (the slug) and `refusal`, which names the fix.
     SPAWN_REFUSED = "spawn_refused"
-    #: A start on the Factorial-managed key waits: its organization, or the whole pool, already
-    #: has as many active runs as its limit allows (`worker.sandbox_limit`). No row, no attempt,
-    #: no label; the next tick asks again. Carries `step`, `attempt` (the one that would have
-    #: started), `scope` (`organization` or `pool`), `limit`, `running` and `runtime` (the slug).
-    #: Written once per entry of the step, and again when the held attempt, the scope or the
-    #: limit changes.
+    #: A start on the Factorial Managed Key waits: its organization, or the whole pool, already
+    #: has as many active runs as its limit allows, or the organization used its hours for the
+    #: week (`worker.sandbox_limit`). No row, no attempt, no label; the next tick asks again.
+    #: Carries `step`, `attempt` (the one that would have started), `scope` (`organization`,
+    #: `pool` or `compute`), `limit` (hours for `compute`), `running` and `runtime` (the slug),
+    #: and for `compute` alone `resets_at` (ISO) and `used_seconds`. Hours of 0 read as scope
+    #: `organization` with limit 0: no reset releases them. Written once per entry of the
+    #: step, and again when the held attempt, the scope, the limit or the reset changes. Scope
+    #: `billing` (limit 0, any key): with billing on, the organization has no active trial or
+    #: subscription.
     SANDBOX_LIMIT_WAITING = "sandbox_limit_waiting"
 
     #: A human pressed Resume on a parked run (decision 26). Recorded by the API and
@@ -236,7 +247,11 @@ class EventType(StrEnum):
     SESSION_RESUME_REQUESTED = "session_resume_requested"
 
     #: The loop could not honour a `SESSION_RESUME_REQUESTED`: `request_id` names it and
-    #: `reason` says why. Without it a refused request would stay pending for ever.
+    #: `reason` says why. Without it a refused request would stay pending for ever. A reason of
+    #: `no_hours` also carries `resets_at` (ISO), absent where the Factorial Managed Key is not
+    #: available to the organization at all. A label release refused for `no_hours` writes one
+    #: too, with `via` and no `request_id`, once per park and reset; one refused for `no_plan`
+    #: (no active trial or subscription) writes one once per park.
     SESSION_RESUME_REFUSED = "session_resume_refused"
 
     #: A rework started a fresh session rather than continuing the previous attempt's. Carries
@@ -384,6 +399,8 @@ class EventType(StrEnum):
 
     #: Setup failed, a service never answered, or one stopped answering; or the loop could not
     #: start it. Carries `reason`, which may quote output from the sandbox: data, never executed.
+    #: `code` is `no_hours` when the organization's hours on the Factorial Managed Key refused it,
+    #: so that starting it again now is no way out; absent for any other failure.
     PREVIEW_FAILED = "preview_failed"
 
     #: The preview no longer serves: someone stopped it, its sandbox was released, or the
@@ -416,6 +433,11 @@ class EventType(StrEnum):
     #: `path`, `blob`, `size` and `changed`, null where unknown) when `observed`; `branch` as a
     #: glob when `no_branch`; `matches` when `ambiguous`; `reason` when `lookup_failed`.
     RUN_OUTPUTS_OBSERVED = "run_outputs_observed"
+
+    #: A working run's `run_outputs_observed`, read each time its branch moves off the commit
+    #: the last one read (first off its spawn head), so a plan's ticks show as the build pushes
+    #: them. Same details. The API shows it only while the run has no `run_outputs_observed`.
+    RUN_OUTPUTS_PROGRESS = "run_outputs_progress"
 
     #: A human asked, from the dashboard, for changes to a step whose preview they reviewed.
     #: Recorded by the API against the waiting gate's run and OBSERVED by the loop, like
@@ -476,15 +498,20 @@ class EventType(StrEnum):
 
     #: A review a waiting gate weighed and set aside (`worker/reviewers.py`). Carries
     #: `pr_number`, `reviewer`, `review_id`, `verdict` (`approved` or `changes_requested`),
-    #: `reason` (`app`, `bot`, `not_named` or `below_permission`), `permission` (the role seen,
-    #: for `below_permission`) and `required` (the gate's `approverPermission`). Written once per
-    #: review id per ticket, and never in a poll where the gate decides.
+    #: `reason` (`app`, `bot`, `not_named`, `below_permission`, or `merge_gate` for any
+    #: approval at a `type: merge` gate), `permission` (the role seen, for `below_permission`)
+    #: and `required` (the gate's `approverPermission`). Written once per review id per ticket,
+    #: and never in a poll where the gate decides.
     GATE_REVIEW_IGNORED = "gate_review_ignored"
 
     #: A waiting gate's pull request closed without a merge, so the gate holds instead of
     #: rejecting (decision 79). Carries `pr_number` and `head_sha`. Written once per pull request
     #: per gate run, with one comment on the ticket.
     GATE_PR_CLOSED = "gate_pr_closed"
+
+    #: A waiting gate's pull request merged and the forge named no merger, so the merge decides
+    #: nothing. Carries `pr_number` and `head_sha`. Written once per pull request per gate run.
+    GATE_MERGER_UNKNOWN = "gate_merger_unknown"
 
     #: A merging gate's reading of its pull request's mergeability. Carries `step`, `attempt`,
     #: `pr_number`, `head_sha`, `base_ref` and `state` (`conflicting`, `behind` or `clean`).
@@ -496,7 +523,7 @@ class EventType(StrEnum):
     CONFLICT_FIX_REQUESTED = "conflict_fix_requested"
 
     #: The loop could not honour a `CONFLICT_FIX_REQUESTED`: `request_id` names it and `reason`
-    #: says why (`no_fix_step`, `no_pull_request`, `already_merged`, `mergeable`,
+    #: says why (`no_fix_step`, `no_pull_request`, `already_merged`, `forced`, `mergeable`,
     #: `newer_attempt` or `unsafe_branch`).
     CONFLICT_FIX_REFUSED = "conflict_fix_refused"
 
@@ -531,10 +558,12 @@ class EventType(StrEnum):
     #: Beyond design.md §5's list, and not a state transition: a webhook is only a wake-up signal
     #: (design.md §2.1). Logging it makes "did the delivery arrive?" answerable when a poll and a
     #: webhook disagree, without making the webhook authoritative. Details: `repo`,
-    #: `github_event`, `delivery`, `woke` (`ticket`, `admission` or `project`), and what GitHub
-    #: says the delivery was about where it says it — `action`, `sender`, `number`,
-    #: `on_pull_request`, `branch`, `merged`, `label`, `review_state`, `conclusion`. Never a
-    #: title, body or comment.
+    #: `github_event` and `delivery` or `gitlab_event`, `woke` (`ticket`, `admission` or
+    #: `project`), and what the host says the delivery was about where it says it — `action`,
+    #: `sender`, `number`, `on_pull_request`, `branch`, `conclusion`; from GitHub also `merged`,
+    #: `label` and `review_state`, and from GitLab `labels_added` and `labels_removed`. A
+    #: tracker's own delivery has `tracker` and `woke` and the facts that tracker reads, and no
+    #: `repo`. Never a title, body or comment.
     WEBHOOK_RECEIVED = "webhook_received"
 
     #: Project-scoped, details `{branch, sha}`: the orchestrator seeded the config branch

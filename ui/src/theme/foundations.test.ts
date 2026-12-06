@@ -51,6 +51,7 @@ describe("the role classes", () => {
     "text-icon-danger": "color: var(--ds-icon-danger)",
     "bg-surface-sunken": "background-color: var(--ds-surface-sunken)",
     "bg-table-head": "background-color: var(--table-head)",
+    "bg-diff-added": "background-color: var(--diff-added)",
     "bg-neutral-subtle-hovered": "background-color: var(--ds-background-neutral-subtle-hovered)",
     "border-input": "border-color: var(--ds-border-input)",
     "divide-default": "border-color: var(--ds-border)",
@@ -192,8 +193,14 @@ describe("tokens.css", () => {
     return colour;
   }
 
-  /** WCAG contrast of `ink` on `ground`, each translucent one laid over what is under it. */
-  function contrast(theme: (name: string) => Rgba, ink: string, ground: string): number {
+  /** WCAG contrast of `ink` on `ground`, each translucent one laid over what is under it: the
+   *  `under` layers, innermost first, then the surface. */
+  function contrast(
+    theme: (name: string) => Rgba,
+    ink: string,
+    ground: string,
+    under: string[] = [],
+  ): number {
     const over = (top: Rgba, under: Rgba): Rgba => {
       const [r, g, b] = [0, 1, 2].map(
         (i) => top[3] * (top[i] ?? 0) + (1 - top[3]) * (under[i] ?? 0),
@@ -207,7 +214,11 @@ describe("tokens.css", () => {
       };
       return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
     };
-    const back = over(theme(ground), theme("--ds-surface"));
+    const base = under.reduceRight(
+      (below, layer) => over(theme(layer), below),
+      theme("--ds-surface"),
+    );
+    const back = over(theme(ground), base);
     const [high, low] = [luminance(over(theme(ink), back)), luminance(back)].sort((a, b) => b - a);
     return ((high ?? 0) + 0.05) / ((low ?? 0) + 0.05);
   }
@@ -232,6 +243,26 @@ describe("tokens.css", () => {
         `--ds-text-${role}`,
         `--ds-background-${role}`,
       ]),
+      // A diff's rows lie on its code block's neutral wash.
+      ...["added", "removed", "hunk"].map((role) => [
+        "--ds-text",
+        `--diff-${role}`,
+        "--ds-background-neutral",
+      ]),
+      ["--ds-text-subtle", "--diff-hunk", "--ds-background-neutral"],
+      // In the assistant's Drawer the same block lies on the overlay surface, a step lighter in dark.
+      ...["added", "removed", "hunk"].map((role) => [
+        "--ds-text",
+        `--diff-${role}`,
+        "--ds-background-neutral",
+        "--ds-surface-overlay",
+      ]),
+      ["--ds-text-subtle", "--diff-hunk", "--ds-background-neutral", "--ds-surface-overlay"],
+      // The config editor marks a problem's lines on its own surface and in its line numbers.
+      ...["removed", "attention"].flatMap((role) => [
+        ["--ds-text", `--diff-${role}`, "--ds-surface"],
+        ["--ds-text", `--diff-${role}`, "--ds-surface-sunken"],
+      ]),
     ];
     const edges = [
       ["--ds-border-input", "--ds-surface"],
@@ -245,10 +276,11 @@ describe("tokens.css", () => {
       dark: palette(declarations(':root[data-theme="dark"]')),
     };
     for (const [name, theme] of Object.entries(themes)) {
-      for (const [ink = "", ground = ""] of text) {
-        expect(contrast(theme, ink, ground), `${name}: ${ink} on ${ground}`).toBeGreaterThanOrEqual(
-          4.5,
-        );
+      for (const [ink = "", ground = "", ...under] of text) {
+        expect(
+          contrast(theme, ink, ground, under),
+          `${name}: ${ink} on ${[ground, ...under].join(" on ")}`,
+        ).toBeGreaterThanOrEqual(4.5);
       }
       for (const [edge = "", ground = ""] of edges) {
         expect(

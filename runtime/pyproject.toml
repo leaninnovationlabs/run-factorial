@@ -10,7 +10,7 @@ dependencies = [
     # The assistant's Bedrock backend streams from it (tech-stack decision 63); e2b already
     # brings it, and it is declared because it is used directly (decision 14).
     "httpx>=0.28",
-    "pydantic>=2.10",
+    "pydantic>=2.12",
 ]
 
 [project.scripts]

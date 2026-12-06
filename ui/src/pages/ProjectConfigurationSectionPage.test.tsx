@@ -12,9 +12,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UNREACHABLE } from "../api/client";
 import { ADMIN_PERMISSIONS, holding, MEMBER_PERMISSIONS } from "../api/organization.fixture";
 import { keys } from "../api/queries";
+import { TRACKERS } from "../api/trackers.fixture";
 import type { ProjectDetail, ReadinessCheck, ReadinessItem } from "../api/types";
 import { APP_PREFIX } from "../prefix";
-import { byText, choose, click, type Mounted, mount, settle, type } from "../testDom";
+import { byText, choose, click, type Mounted, mount, press, settle, type } from "../testDom";
 import { ProjectConfigurationSectionPage } from "./ProjectConfigurationSectionPage";
 import { PROJECT_ID, project } from "./project.fixture";
 
@@ -108,6 +109,9 @@ describe("a configuration page", () => {
   });
 });
 
+/** Only a paused project with no tickets may change its host. */
+const PAUSED = { active: false };
+
 const OUT_OF_REACH: ReadinessItem = {
   key: "app_access",
   process: null,
@@ -130,10 +134,32 @@ function answer(readiness: ReadinessItem[]) {
         }),
       );
     if (path.endsWith("/readiness")) return json({ readiness, warnings: [] });
+    if (path.endsWith("/api/trackers")) return json(TRACKERS);
+    if (path.endsWith("/github-connection") && !init?.method) return json(STORED);
     if (init?.method === "PATCH") return json(project(JSON.parse(String(init.body))));
     if (init?.method === "PUT") return json({ ...SOURCE, ...JSON.parse(String(init.body)) });
     return Promise.reject(new TypeError("offline"));
   });
+}
+
+/** A stored token: its list is asked for at once, and the offline answer leaves the typed field. */
+const STORED = {
+  mode: "token",
+  app_id: "",
+  bot_login: "",
+  installations: {},
+  private_key_set: false,
+  webhook_secret_set: false,
+  token_set: true,
+  webhook_url: "",
+};
+
+/** The typed field, once the list the connection asked for has failed. */
+async function repoField(root: HTMLElement): Promise<HTMLInputElement | null> {
+  const list = byText(root, "button", "List repositories");
+  if (list) await click(list);
+  await settle(5);
+  return field(root, "Repository URL");
 }
 
 const SOURCE = {
@@ -270,7 +296,7 @@ describe("Process", () => {
     const notice = byText(root, "h3", "Connect this project to GitHub")?.closest("section");
     expect(notice?.textContent).toContain("no GitHub connection yet");
     expect(byText(notice as HTMLElement, "a", "Connect GitHub")?.getAttribute("href")).toBe(
-      `/projects/${PROJECT_ID}/configuration/ticket-source`,
+      `/projects/${PROJECT_ID}/configuration/repository-setup`,
     );
     expect(byText(notice as HTMLElement, "a", "GitHub App guide")?.getAttribute("href")).toBe(
       "https://www.runfactorial.com/docs/github-app/",
@@ -293,6 +319,50 @@ describe("Process", () => {
     const notice = byText(root, "h3", "Connect this project to GitHub")?.closest("section");
     expect(notice?.textContent).toContain("Ask a project admin to connect it.");
     expect(byText(notice as HTMLElement, "a", "Connect GitHub")).toBeNull();
+  });
+
+  const REFUSED: ReadinessItem = {
+    ...SECRETS,
+    key: "app_access",
+    state: "blocked",
+    summary: "GitHub rejected this project's access token",
+    detail: "Save a new token on Git source.",
+  };
+  const CONNECTED: ReadinessItem = { ...NOT_CONNECTED, state: "ok", summary: "connected" };
+
+  it("shuts Edit and Sync while GitHub refuses a stored connection, and says where to fix it", async () => {
+    answer([REFUSED]);
+    const root = await page("process", { readiness: [NEVER_SYNCED, CONNECTED], processes: [] });
+    await settle(20);
+    const notice = byText(
+      root,
+      "h3",
+      "Fix the GitHub connection before you edit the process",
+    )?.closest("section");
+    expect(notice?.textContent).toContain("GitHub rejected this project's access token");
+    expect(byText(notice as HTMLElement, "a", "Open Git source")?.getAttribute("href")).toBe(
+      `/projects/${PROJECT_ID}/configuration/repository-setup`,
+    );
+    expect(root.textContent).not.toContain("never synced");
+    expect(button(root, "Edit config")?.disabled).toBe(true);
+    expect(button(root, "Sync config")?.disabled).toBe(true);
+  });
+
+  it("leaves the process open when only the intake repository is out of reach", async () => {
+    answer([
+      {
+        ...REFUSED,
+        summary: "northwind/intake is not in reach",
+        checks: [
+          check("northwind/harbor-invoices", "northwind/harbor-invoices", true),
+          check("northwind/intake", "northwind/intake", false),
+        ],
+      },
+    ]);
+    const root = await page("process", { readiness: [NEVER_SYNCED, CONNECTED], processes: [] });
+    await settle(20);
+    expect(root.textContent).not.toContain("Fix the GitHub connection");
+    expect(button(root, "Sync config")?.disabled).toBe(false);
   });
 
   it("draws no connection notice for a connected project", async () => {
@@ -408,11 +478,14 @@ describe("Git Source", () => {
     const shown = () =>
       [...root.querySelectorAll("h3")].some((h) => h.textContent === "Branch protection");
     expect(shown()).toBe(true);
-    await type(field(root, "Repository URL"), "");
+    await type(await repoField(root), "");
     expect(shown()).toBe(false);
-    await type(field(root, "Repository URL"), "https://github.com/northwind/harbor-ledger");
+    await type(await repoField(root), "https://github.com/northwind/harbor-ledger");
     expect(shown()).toBe(false);
-    await type(field(root, "Repository URL"), "https://github.com/northwind/harbor-invoices");
+    await type(await repoField(root), "https://github.com/northwind/harbor-invoices");
+    expect(shown()).toBe(true);
+    // GitHub reads a name in any case as the same repository.
+    await type(await repoField(root), "https://github.com/Northwind/Harbor-Invoices");
     expect(shown()).toBe(true);
   });
 
@@ -425,12 +498,123 @@ describe("Git Source", () => {
     ]);
   });
 
-  it("shows the host the ticket source set, and offers no choice of its own", async () => {
+  it("opens on the project's host, and lets a manager choose the other", async () => {
     answer([]);
-    const root = await page("repository-setup");
+    const root = await page("repository-setup", PAUSED);
     const host = field(root, "Repository host") as unknown as HTMLSelectElement | null;
     expect(host?.value).toBe("github");
-    expect(host?.disabled).toBe(true);
+    expect(host?.disabled).toBe(false);
+    expect(field(root, "Connect with")).not.toBeNull();
+    await choose(host, "gitlab");
+    expect(field(root, "GitLab URL")).not.toBeNull();
+    expect(field(root, "Connect with")).toBeNull();
+  });
+
+  it("says a host change moves the ticket source with it", async () => {
+    answer([]);
+    const root = await page("repository-setup", { ...PAUSED, ticket_source: SOURCE });
+    expect(root.textContent).toContain("Tickets come from GitHub Issues, through this connection.");
+    await choose(field(root, "Repository host"), "gitlab");
+    expect(root.textContent).toContain(
+      "Saving moves the ticket source to GitLab Issues on this repository.",
+    );
+  });
+
+  it("connects GitLab with its settings, and stores only the secrets typed", async () => {
+    answer([]);
+    const root = await page("repository-setup", PAUSED);
+    await choose(field(root, "Repository host"), "gitlab");
+    await type(field(root, "GitLab URL"), "https://gitlab.example.com/");
+    await type(field(root, "Access token"), "glpat-token");
+    await type(await repoField(root), "harbor/finance/invoices");
+    await click(byText(root, "button", "Save"));
+    await settle(20);
+
+    expect(patches()).toEqual([
+      {
+        github_repo: "harbor/finance/invoices",
+        settings: expect.objectContaining({
+          forge: "gitlab",
+          gitlab: { base_url: "https://gitlab.example.com", bot_login: "", ca_bundle: "" },
+        }),
+      },
+    ]);
+    const puts = fetchMock.mock.calls
+      .filter(([, init]) => init?.method === "PUT")
+      .map(([url, init]) => [
+        new URL(String(url), "http://api").pathname.slice(APP_PREFIX.length),
+        JSON.parse(String(init?.body)),
+      ]);
+    expect(puts).toEqual([
+      [`/api/projects/${PROJECT_ID}/secrets/GITLAB_TOKEN`, { value: "glpat-token" }],
+    ]);
+  });
+
+  it("says which stored GitLab secrets a new server removed, and not the one typed", async () => {
+    answer([]);
+    const answered = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+      init?.method === "PATCH"
+        ? Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ...project({}),
+                removed_secrets: ["GITLAB_CA_BUNDLE", "GITLAB_TOKEN", "GITLAB_WEBHOOK_SECRET"],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          )
+        : answered?.(url, init),
+    );
+    const root = await page("repository-setup", PAUSED);
+    await choose(field(root, "Repository host"), "gitlab");
+    await type(field(root, "GitLab URL"), "https://gitlab.example.com/");
+    await type(field(root, "Access token"), "glpat-token");
+    await type(await repoField(root), "harbor/finance/invoices");
+    await click(byText(root, "button", "Save"));
+    await settle(20);
+    expect(root.textContent).toContain(
+      "Factorial removed what was stored for the old server: CA certificate, webhook secret. Enter the new server's.",
+    );
+  });
+
+  it("refuses a repository URL on another host than the GitLab URL", async () => {
+    answer([]);
+    const root = await page("repository-setup", PAUSED);
+    await choose(field(root, "Repository host"), "gitlab");
+    await type(field(root, "GitLab URL"), "https://gitlab.example.com");
+    await type(field(root, "Access token"), "glpat-token");
+    await type(await repoField(root), "https://git.harbor.example/finance/invoices");
+    await click(byText(root, "button", "Save"));
+    await settle(20);
+    expect(root.textContent).toContain(
+      "The repository URL is on https://git.harbor.example, not on this GitLab URL.",
+    );
+    expect(patches()).toEqual([]);
+  });
+
+  it("points a GitHub repository on another host at the server URL, before asking the API", async () => {
+    answer([]);
+    const root = await page("repository-setup");
+    await type(await repoField(root), "https://github.harbor.example/finance/invoices");
+    await click(byText(root, "button", "Save"));
+    await settle(20);
+    expect(root.textContent).toContain(
+      "Use a URL on github.com or owner/name. For another server, set its URL under Additional configuration.",
+    );
+    expect(patches()).toEqual([]);
+  });
+
+  it("refuses a GitLab connection with no URL before asking the API, but not one with no token", async () => {
+    answer([]);
+    const root = await page("repository-setup", PAUSED);
+    await choose(field(root, "Repository host"), "gitlab");
+    await click(byText(root, "button", "Save"));
+    await settle(20);
+    expect(root.textContent).toContain("Enter the GitLab URL, including https://");
+    // A single-organization deployment's own token serves a project that stores none.
+    expect(root.textContent).not.toContain("Paste a GitLab access token.");
+    expect(patches()).toEqual([]);
   });
 
   it("takes a GitLab project's nested path as saved, so its branch checks show", async () => {
@@ -441,8 +625,8 @@ describe("Git Source", () => {
     });
     const host = field(root, "Repository host") as unknown as HTMLSelectElement | null;
     expect(host?.value).toBe("gitlab");
-    expect(field(root, "GitLab project")?.value).toBe("harbor/finance/invoices");
-    expect(root.textContent).not.toContain("Use group/project");
+    expect(field(root, "Repository URL")?.value).toBe("harbor/finance/invoices");
+    expect(root.textContent).not.toContain("Use the project's GitLab URL");
     expect(root.querySelector('[data-branch-checks="branch_protection"]')).not.toBeNull();
     expect(root.textContent).toContain("Factorial opens the merge requests");
     expect(root.textContent).toContain("GitLab applies these rules");
@@ -451,8 +635,8 @@ describe("Git Source", () => {
   it("takes a repository's URL and saves it as owner/name", async () => {
     answer([]);
     const root = await page("repository-setup");
-    await type(field(root, "Repository URL"), "https://github.com/northwind/harbor-ledger.git");
-    await click(byText(root, "button", "Save repository"));
+    await type(await repoField(root), "https://github.com/northwind/harbor-ledger.git");
+    await click(byText(root, "button", "Save"));
     await settle(20);
     expect(patches()).toEqual([{ github_repo: "northwind/harbor-ledger" }]);
   });
@@ -460,8 +644,8 @@ describe("Git Source", () => {
   it("refuses a repository that is not owner/name before asking the API", async () => {
     answer([]);
     const root = await page("repository-setup");
-    await type(field(root, "Repository URL"), "harbor-ledger");
-    await click(byText(root, "button", "Save repository"));
+    await type(await repoField(root), "harbor-ledger");
+    await click(byText(root, "button", "Save"));
     await settle(20);
     expect(root.textContent).toContain("Use a GitHub URL or owner/name.");
     expect(patches()).toEqual([]);
@@ -473,7 +657,10 @@ describe("Git Source", () => {
     const root = await page("repository-setup");
     await settle(20);
     const headings = [...root.querySelectorAll("section > div:first-child > h3")];
-    expect(headings.map((h) => h.textContent)).toEqual(["Repository", "Branch protection"]);
+    expect(headings.map((h) => h.textContent)).toEqual([
+      "Repository and connection",
+      "Branch protection",
+    ]);
     const state = root.querySelector("[data-branch-checks] h4")?.nextElementSibling;
     expect(state?.textContent).toBe(unread);
     expect(
@@ -507,6 +694,70 @@ describe("Git Source", () => {
     await click(toggle);
     expect(code?.hidden).toBe(false);
     expect(code?.textContent).toContain(UNPROTECTED.remedy);
+  });
+
+  const ACCESS: ReadinessItem = {
+    ...UNPROTECTED,
+    key: "app_access",
+    state: "blocked",
+    summary: "GitHub rejected this project's access token",
+    detail: "Save a new token on Git source.",
+    remedy: null,
+  };
+
+  // Above the form, not beside its button: the page's messages lead it.
+  function leads(root: HTMLElement, text: string): boolean {
+    const form = root.querySelector("form");
+    return root.textContent?.includes(text) === true && form?.textContent?.includes(text) === false;
+  }
+
+  it("checks GitHub after a save, and leads the page with what failed", async () => {
+    answer([ACCESS]);
+    const root = await page("repository-setup");
+    expect(root.textContent).not.toContain("can't reach GitHub");
+
+    await type(await repoField(root), "northwind/harbor-ledger");
+    await click(byText(root, "button", "Save"));
+    await settle(20);
+
+    expect(paths().filter((path) => path.endsWith("/readiness"))).toHaveLength(2);
+    expect(
+      leads(
+        root,
+        "Saved, but Factorial can't reach GitHub: GitHub rejected this project's access token",
+      ),
+    ).toBe(true);
+    // The fix is said once, under the field it is about.
+    expect(root.querySelector("form")?.textContent).toContain("Save a new token on Git source.");
+    expect(leads(root, "The note under the repository says what to fix.")).toBe(true);
+  });
+
+  it("says GitHub is in reach after a save that reaches it", async () => {
+    answer([{ ...ACCESS, state: "ok", summary: "northwind/harbor-invoices", detail: null }]);
+    const root = await page("repository-setup");
+    await type(await repoField(root), "northwind/harbor-ledger");
+    await click(byText(root, "button", "Save"));
+    await settle(20);
+    expect(leads(root, "Saved. Factorial can reach GitHub.")).toBe(true);
+  });
+
+  it("leads the page with a save that failed, and checks nothing", async () => {
+    answer([ACCESS]);
+    const others = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+      init?.method === "PATCH"
+        ? Promise.resolve(
+            new Response(JSON.stringify({ detail: "The repository moved." }), { status: 409 }),
+          )
+        : others?.(url, init),
+    );
+    const root = await page("repository-setup");
+    await type(await repoField(root), "northwind/harbor-ledger");
+    await click(byText(root, "button", "Save"));
+    await settle(20);
+    expect(leads(root, "Couldn't save the Git source")).toBe(true);
+    expect(root.textContent).not.toContain("can't reach GitHub");
+    expect(paths().filter((path) => path.endsWith("/readiness"))).toHaveLength(1);
   });
 
   it.each(["app-access", "branch-protection", "ci-workflows", "gate-approvers"])(
@@ -564,63 +815,54 @@ describe("Tickets", () => {
     expect(root.querySelector("h1")?.textContent).toBe("Tickets");
   });
 
-  it("offers GitLab, and Jira not yet to be chosen", async () => {
+  it("offers the Git source's host and every tracker that is not a code host", async () => {
     answer([]);
     const root = await page("ticket-source");
     const source = field(root, "Source") as unknown as HTMLSelectElement | null;
-    const options = [...(source?.options ?? [])].map((o) => [o.value, o.disabled]);
+    const options = [...(source?.options ?? [])].map((o) => [o.value, o.disabled, o.text]);
     expect(options).toEqual([
-      ["github", false],
-      ["gitlab", false],
-      ["jira", true],
+      ["github", false, "GitHub Issues"],
+      ["gitlab", true, "GitLab Issues (not with a GitHub Git source yet)"],
+      ["jira", false, "Jira"],
     ]);
+    expect(root.textContent).toContain("Uses the GitHub connection from the Git source.");
+    expect(field(root, "Connect with")).toBeNull();
+    expect(field(root, "Access token")).toBeNull();
   });
 
-  it("sets a GitLab source with its settings, and stores only the secrets typed", async () => {
+  it("follows a GitLab Git source, set before any ticket source", async () => {
     answer([]);
-    const root = await page("ticket-source");
-    await choose(field(root, "Source"), "gitlab");
-    await type(field(root, "GitLab URL"), "https://gitlab.example.com/");
-    await type(field(root, "GitLab project"), "harbor/finance/invoices");
-    await type(field(root, "Access token"), "glpat-token");
-    await click(byText(root, "button", "Set source"));
+    const root = await page("ticket-source", {
+      github_repo: "harbor/finance/invoices",
+      settings: { forge: "gitlab", gitlab: { base_url: "https://gitlab.example.com" } },
+      secret_names: ["GITLAB_TOKEN"],
+    });
+    const source = field(root, "Source") as unknown as HTMLSelectElement | null;
+    expect(source?.value).toBe("gitlab");
+    expect(field(root, "GitLab URL")).toBeNull();
+    await click(byText(root, "button", "Save"));
     await settle(20);
+    const put = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT");
+    expect(JSON.parse(String(put?.[1]?.body))).toEqual({
+      kind: "gitlab",
+      external_ref: "harbor/finance/invoices",
+      webhook_secret_ref: "GITLAB_WEBHOOK_SECRET",
+    });
+  });
 
-    const puts = fetchMock.mock.calls
-      .filter(([, init]) => init?.method === "PUT")
-      .map(([url, init]) => [
-        new URL(String(url), "http://api").pathname.slice(APP_PREFIX.length),
-        JSON.parse(String(init?.body)),
-      ]);
-    expect(puts).toEqual([
-      [
-        `/api/projects/${PROJECT_ID}/ticket-source`,
-        {
-          kind: "gitlab",
-          external_ref: "harbor/finance/invoices",
-          webhook_secret_ref: "GITLAB_WEBHOOK_SECRET",
-        },
+  it("asks for the Git source first while it has no connection, and saves nothing", async () => {
+    answer([]);
+    const root = await page("ticket-source", {
+      readiness: [
+        { ...SECRETS, key: "github_connection", state: "blocked", summary: "not connected" },
       ],
-      [`/api/projects/${PROJECT_ID}/secrets/GITLAB_TOKEN`, { value: "glpat-token" }],
-    ]);
-    expect(patches()).toEqual([
-      {
-        settings: expect.objectContaining({
-          forge: "gitlab",
-          gitlab: { base_url: "https://gitlab.example.com", bot_login: "", ca_bundle: "" },
-        }),
-      },
-    ]);
-  });
-
-  it("refuses a GitLab source with no URL before asking the API", async () => {
-    answer([]);
-    const root = await page("ticket-source");
-    await choose(field(root, "Source"), "gitlab");
-    await click(byText(root, "button", "Set source"));
+    });
     await settle(20);
-    expect(root.textContent).toContain("Enter the GitLab URL, including https://.");
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT")).toEqual([]);
+    const notice = byText(root, "h3", "Set up the Git source first")?.closest("section");
+    expect(byText(notice as HTMLElement, "a", "Open Git source")?.getAttribute("href")).toBe(
+      `/projects/${PROJECT_ID}/configuration/repository-setup`,
+    );
+    expect(byText(root, "button", "Save")?.hasAttribute("disabled")).toBe(true);
   });
 
   it("sets the source to the project's repository by default", async () => {
@@ -628,7 +870,7 @@ describe("Tickets", () => {
     const root = await page("ticket-source");
     expect(field(root, "Issues repository")?.value).toBe("northwind/harbor-invoices");
 
-    await click(byText(root, "button", "Set source"));
+    await click(byText(root, "button", "Save"));
     await settle(20);
 
     const put = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT");
@@ -645,7 +887,7 @@ describe("Tickets", () => {
   it("has nothing to save until the source changes", async () => {
     answer([]);
     const root = await page("ticket-source", { ticket_source: SOURCE });
-    expect(byText(root, "button", "Update source")?.hasAttribute("disabled")).toBe(true);
+    expect(byText(root, "button", "Save")?.hasAttribute("disabled")).toBe(true);
   });
 });
 
@@ -655,6 +897,175 @@ describe("Runtime", () => {
     const root = await page("permits");
     expect(root.querySelector("h1")?.textContent).toBe("Runtime");
     expect(root.textContent).toContain("Egress hosts");
+  });
+
+  const hostRows = (root: HTMLElement) =>
+    [...root.querySelectorAll('[aria-label="Permitted egress hosts"] tbody tr')].map((row) =>
+      [...row.querySelectorAll("td")].map((cell) => cell.textContent?.trim()),
+    );
+  const removes = (root: HTMLElement) =>
+    [...root.querySelectorAll("button")]
+      .map((button) => button.getAttribute("aria-label") ?? "")
+      .filter((name) => name.startsWith("Remove "));
+  const typed = async (root: HTMLElement) => {
+    await click(byText(root, "button", "Add host"));
+    await click(byText(document.body, '[role="menuitem"]', "Another host"));
+    return root.querySelector<HTMLInputElement>('input[placeholder^="Add a host"]');
+  };
+
+  it("shows the deployment's egress hosts as Deployment rows, with no remove", async () => {
+    const root = await page("runtime", {
+      allowed_egress: ["pypi.org", "registry.npmjs.org"],
+      default_egress: ["pypi.org"],
+      egress_purposes: { "pypi.org": "Python packages", "registry.npmjs.org": "npm packages" },
+      settings: { egress_allowlist: ["api.example.com", "pypi.org"] },
+    });
+    expect(hostRows(root)).toEqual([
+      ["pypi.org", "Python packages", "Deployment", ""],
+      ["registry.npmjs.org", "npm packages", "Deployment", ""],
+      ["api.example.com", "-", "Added", ""],
+      ["pypi.org", "Python packages", "Default", ""],
+    ]);
+    expect(removes(root)).toEqual(["Remove api.example.com", "Remove pypi.org"]);
+  });
+
+  it("lists the hosts a sandbox run always reaches first, with no remove", async () => {
+    const root = await page("runtime", {
+      always_egress: [
+        { host: "github.com", purpose: "GitHub", when_used: false },
+        { host: "*.githubusercontent.com", purpose: "GitHub", when_used: false },
+        { host: "api.anthropic.com", purpose: "Claude API", when_used: false },
+        {
+          host: "docs.example.com",
+          purpose: "MCP server docs, when an agent uses it",
+          when_used: true,
+        },
+      ],
+      settings: { egress_allowlist: ["api.example.com"] },
+    });
+    expect(hostRows(root)).toEqual([
+      ["github.com", "GitHub", "Always", ""],
+      ["*.githubusercontent.com", "GitHub", "Always", ""],
+      ["api.anthropic.com", "Claude API", "Always", ""],
+      ["docs.example.com", "MCP server docs, when an agent uses it", "When used", ""],
+      ["api.example.com", "-", "Added", ""],
+    ]);
+    expect(removes(root)).toEqual(["Remove api.example.com"]);
+    await type(await typed(root), "raw.githubusercontent.com");
+    expect(root.textContent).toContain("A sandbox run always reaches this host.");
+  });
+
+  it("refuses to add a host every project already reaches", async () => {
+    const root = await page("runtime", { allowed_egress: ["registry.npmjs.org"] });
+    await type(await typed(root), "Registry.npmjs.org");
+    expect(root.textContent).toContain("Always reachable for every project.");
+    expect(byText(root, "button", "Add")?.hasAttribute("disabled")).toBe(true);
+    const form = root.querySelector("form");
+    await act(async () => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await settle();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);
+  });
+
+  it("counts a host under a wildcard default as always reachable", async () => {
+    const root = await page("runtime", { allowed_egress: ["*.example.org"] });
+    await type(await typed(root), "mirror.example.org");
+    expect(root.textContent).toContain("Always reachable for every project.");
+    await type(root.querySelector('input[placeholder^="Add a host"]'), "example.org");
+    expect(root.textContent).not.toContain("Always reachable for every project.");
+  });
+
+  const EDITABLE = {
+    always_egress: [{ host: "github.com", purpose: "GitHub", when_used: false }],
+    default_egress: ["pypi.org"],
+    egress_purposes: { "pypi.org": "Python packages", "files.example.com": "File mirror" },
+    settings: { egress_allowlist: ["api.example.com", "pypi.org"] },
+  };
+  const editField = (root: HTMLElement, label: string) => {
+    const named = [...root.querySelectorAll("label")].find(
+      (element) => element.textContent?.trim() === label,
+    );
+    const field = named ? document.getElementById(named.htmlFor) : null;
+    return field instanceof HTMLInputElement ? field : null;
+  };
+  const editing = async (root: HTMLElement, name: string) => {
+    await click(root.querySelector(`button[aria-label="Edit ${name}"]`));
+    return editField(root, "Host");
+  };
+
+  it("offers Edit on Added and Default rows only", async () => {
+    const root = await page("runtime", EDITABLE);
+    const edits = [...root.querySelectorAll("button")]
+      .map((button) => button.getAttribute("aria-label") ?? "")
+      .filter((name) => name.startsWith("Edit "));
+    expect(edits).toEqual(["Edit api.example.com", "Edit pypi.org"]);
+  });
+
+  it("saves an edit as one change that adds the new host and removes the old", async () => {
+    const root = await page("runtime", EDITABLE);
+    const field = await editing(root, "api.example.com");
+    expect(field?.value).toBe("api.example.com");
+    await type(field, "Files.Example.com");
+    expect(editField(root, "For")?.placeholder).toBe("File mirror");
+    await type(editField(root, "For"), "  Build cache ");
+    await press("Enter", editField(root, "Host") ?? document);
+    await settle();
+    expect(patches()).toEqual([
+      {
+        egress_allowlist: { add: ["files.example.com"], remove: ["api.example.com"] },
+        egress_notes: { set: { "files.example.com": "Build cache" } },
+      },
+    ]);
+  });
+
+  it("cancels an edit on Escape, and treats an unchanged host as a cancel", async () => {
+    const root = await page("runtime", EDITABLE);
+    const field = await editing(root, "api.example.com");
+    await type(field, "other.example.com");
+    await press("Escape", field ?? document);
+    expect(editField(root, "Host")).toBeNull();
+    await editing(root, "api.example.com");
+    await click(byText(root, "button", "Save"));
+    expect(editField(root, "Host")).toBeNull();
+    expect(patches()).toEqual([]);
+  });
+
+  it("refuses an invalid host or another row's host, and sends nothing", async () => {
+    const root = await page("runtime", EDITABLE);
+    const field = await editing(root, "api.example.com");
+    await type(field, "10.0.0.1");
+    expect(root.textContent).toContain("Enter a host such as api.example.com");
+    await press("Enter", field ?? document);
+    await type(field, "pypi.org");
+    expect(root.textContent).toContain("Already permitted.");
+    await click(byText(root, "button", "Save"));
+    await type(field, "");
+    expect(root.textContent).not.toContain("Enter a host.");
+    await click(byText(root, "button", "Save"));
+    expect(root.textContent).toContain("Enter a host.");
+    await type(field, "github.com");
+    expect(root.textContent).toContain("A sandbox run always reaches this host.");
+    await settle();
+    expect(patches()).toEqual([]);
+  });
+
+  it("shows a host's note over its catalog purpose", async () => {
+    const root = await page("runtime", {
+      ...EDITABLE,
+      egress_notes: { "pypi.org": "Our wheels" },
+    });
+    expect(hostRows(root).find((row) => row[0] === "pypi.org" && row[2] === "Default")?.[1]).toBe(
+      "Our wheels",
+    );
+  });
+
+  it("suggests a host no deployment list holds", async () => {
+    const root = await page("runtime", { allowed_egress: ["registry.npmjs.org"] });
+    const field = await typed(root);
+    expect(field?.placeholder).toBe("Add a host, such as api.example.com");
+    await type(field, "10.0.0.1");
+    expect(root.textContent).toContain("Enter a host such as api.example.com or *.example.com.");
   });
 });
 
@@ -667,12 +1078,12 @@ describe("a reader who may read the config but not change it", () => {
   };
   const PAGES: [string, Partial<ProjectDetail>, string[]][] = [
     ["details", {}, ["Save details"]],
-    ["repository-setup", {}, ["Save repository"]],
-    ["ticket-source", {}, ["Set source", "Create missing labels"]],
+    ["repository-setup", {}, ["Save"]],
+    ["ticket-source", {}, ["Save", "Create missing labels"]],
     [
       "runtime",
       { settings: { egress_allowlist: ["registry.npmjs.org"] } },
-      ["Add", "Remove registry.npmjs.org"],
+      ["Add host", "Remove registry.npmjs.org"],
     ],
     [
       "secrets",

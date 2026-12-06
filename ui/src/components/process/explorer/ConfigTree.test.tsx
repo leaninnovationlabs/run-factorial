@@ -11,6 +11,7 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ConfigFile, FileProposal } from "../../../api/types";
 import { click, hover, mount, settle } from "../../../testDom";
+import type { Problem } from "../problems";
 import { ConfigTree } from "./ConfigTree";
 import type { ExplorerFile } from "./tree";
 
@@ -192,6 +193,65 @@ describe("ConfigTree", () => {
     await view.unmount();
   });
 
+  const problem = (over: Partial<Problem>): Problem => ({
+    key: `${over.tone ?? "error"}|${over.line ?? 0}`,
+    tone: "error",
+    path: MANIFEST,
+    line: 4,
+    endLine: 4,
+    message: "Extra inputs are not permitted.",
+    ...over,
+  });
+  const WITH_PROBLEMS = new Map([
+    [MANIFEST, [problem({}), problem({ tone: "warning", line: 9, message: "No such role." })]],
+  ]);
+
+  it("marks a file the checks found problems in with its worst problem and its count", () => {
+    const html = draw({ problems: WITH_PROBLEMS });
+    // The errors, not the sum: an error is what blocks the commit. The number alone fits the row,
+    // and the button's name says the rest.
+    expect(html).toMatch(
+      /aria-label="agent.yaml: 1 error, 1 warning"[^>]*>(?:<[^>]+>)*<svg[^>]*status-error[^>]*>(?:<[^>]+>)*<\/svg><span class="text-danger">1<\/span><\/button>/,
+    );
+  });
+
+  it("counts warnings when a file has nothing worse", () => {
+    const html = draw({
+      problems: new Map([
+        [PROMPT, [problem({ tone: "warning" }), problem({ tone: "warning", line: 5 })]],
+      ]),
+    });
+    expect(html).toMatch(
+      /aria-label="system-prompt.md: 2 warnings"[^>]*>(?:<[^>]+>)*<svg[^>]*status-warning[^>]*>(?:<[^>]+>)*<\/svg><span class="text-warning">2<\/span><\/button>/,
+    );
+  });
+
+  it("marks every folder above a file with problems, folded or open", () => {
+    for (const expanded of [ALL_OPEN, new Set([".factorial"])]) {
+      const html = draw({ problems: WITH_PROBLEMS, expanded });
+      expect(html).toContain('aria-label="Validation issues in agents: 1 error, 1 warning"');
+    }
+    expect(draw({ problems: WITH_PROBLEMS })).toContain(
+      'aria-label="Validation issues in plan-agent: 1 error, 1 warning"',
+    );
+  });
+
+  it("lists a file's problems by line when its mark is pressed", async () => {
+    const view = await mount(tree({ problems: WITH_PROBLEMS }));
+    await click(view.container.querySelector('[aria-label="agent.yaml: 1 error, 1 warning"]'));
+    const opened = document.querySelector('[role="dialog"]');
+    expect(opened?.textContent).toContain("1 error, 1 warning");
+    expect(opened?.textContent).toContain("Line 4Extra inputs are not permitted.");
+    expect(opened?.textContent).toContain("Line 9No such role.");
+    await view.unmount();
+  });
+
+  it("marks nothing with no problems found", () => {
+    const html = draw({});
+    expect(html).not.toContain("Validation issues in");
+    expect(html).not.toContain('data-glyph="status-error"');
+  });
+
   it("says nothing about a manifest that resolves", () => {
     const html = draw({ files: [repoFile(MANIFEST)] });
     expect(html).not.toContain("Unusable");
@@ -320,5 +380,39 @@ describe("ConfigTree", () => {
       "plan-agent",
     );
     await view.unmount();
+  });
+});
+
+describe("ConfigTree's indent", () => {
+  /** Where a row's icon starts, in pixels: its padding, then each box before the icon and the
+   *  row's gap-1.5 after each. The widths are the classes' own: size-6, w-3.5, a size-3.5 box. */
+  const iconStart = (row: Element) => {
+    let x = Number.parseInt((row as HTMLElement).style.paddingLeft || "0", 10);
+    for (const child of row.children) {
+      const width = child.matches(".size-6")
+        ? 24
+        : child.matches(".w-3\\.5") || child.querySelector('input[type="checkbox"]')
+          ? 14
+          : null;
+      if (width === null) return x;
+      x += width + 6;
+    }
+    throw new Error("no icon");
+  };
+  const starts = (over: Partial<Parameters<typeof ConfigTree>[0]>) => {
+    const root = document.createElement("div");
+    root.innerHTML = draw(over);
+    return [...root.querySelectorAll("li > div")].map(iconStart);
+  };
+
+  // .factorial, agents, plan-agent, then its two files: 24px of chevron, a 14px checkbox slot
+  // when the tree selects, and 6px after each.
+  const REPO = [repoFile(MANIFEST), repoFile(PROMPT)];
+  it.each([
+    ["a selectable tree", { files: FILES }, [50, 66, 82, 98, 98]],
+    ["a tree with nothing selectable", { files: REPO }, [30, 46, 62, 78, 78]],
+    ["a tree with no selection", { files: REPO, onToggle: undefined }, [30, 46, 62, 78, 78]],
+  ])("sets a child's icon one indent right of its parent's in %s", (_, over, expected) => {
+    expect(starts(over)).toEqual(expected);
   });
 });

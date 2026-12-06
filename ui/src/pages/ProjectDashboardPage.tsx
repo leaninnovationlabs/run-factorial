@@ -88,9 +88,14 @@ export function ProjectDashboardPage() {
         <SectionMessage
           appearance="warning"
           title="Finish configuration to activate"
-          actions={
-            canReadConfig ? [{ text: "View project settings", to: firstBlockerHref(project) }] : []
-          }
+          actions={[
+            ...(canConfigure && project.processes.length === 0
+              ? [{ text: "Initialize project", to: `${projectHref(project.id)}/initialize` }]
+              : []),
+            ...(canReadConfig
+              ? [{ text: "View project settings", to: firstBlockerHref(project) }]
+              : []),
+          ]}
         >
           {blocking.length > 0 ? (
             <ul className="list-disc space-y-0.5 pl-4">

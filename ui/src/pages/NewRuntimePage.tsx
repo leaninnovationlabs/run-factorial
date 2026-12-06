@@ -1,7 +1,7 @@
 /**
  * Create a runtime: a CLI, how it signs in and where it runs, each chosen on cards with the keys
- * that choice asks for under them, then its name. Its own page, like `/projects/new`: the slug it fixes is the one thing a repo
- * will depend on.
+ * that choice asks for under them, then its name. Its own page, like `/projects/new`: the slug it
+ * fixes is the one thing a repo will depend on.
  *
  * The cards are what this deployment offers (`GET /api/runtime-options`), and the API refuses
  * the rest. Until that list is read, the page shows no cards. One request stores the runtime and
@@ -10,11 +10,13 @@
  * mutation. Each key has its own Test: the model key's sends only the model credential, the
  * sandbox key's only the sandbox key, and each outcome stands until its own fields or the cards
  * it depends on change. When the organization may use the deployment's managed sandbox key, the
- * Sandbox step offers it as its own card beside the own E2B one: it opens nothing and stores no
- * key or template. The page waits for the organization as it waits for the offered list, so the
- * card never appears under the person; an organization it cannot read gets no managed card. A
- * Codex runtime that signs in with ChatGPT opens its own page with `?connect=chatgpt`, which
- * starts the device login there.
+ * Sandbox step offers it as a card: it opens nothing and stores no key or template. Where that card
+ * can be chosen and has weekly hours, it stands alone, and a button under the cards puts the own
+ * one in its place. The page waits for the organization as it waits for the offered list, so the card never appears
+ * under the person; an organization it cannot read gets no managed card. A Codex runtime that
+ * signs in with ChatGPT opens its own page with `?connect=chatgpt`, which starts the device
+ * login there. A Claude API runtime may run on Factorial's Claude key where `managed_model` says
+ * the deployment lends one: a choice under the cards, which then asks for no model key.
  *
  * The name and the slug follow the cards until the operator edits one; then the slug follows the
  * name. `?slug=` presets the slug, and the cards when it has the shape of a suggested one.
@@ -31,8 +33,8 @@ import { CreateAuthFields } from "../components/runtimes/CreateAuthFields";
 import { CreateSandboxFields } from "../components/runtimes/CreateSandboxFields";
 import { CreateSummary } from "../components/runtimes/CreateSummary";
 import {
-  type Auth,
-  authCards,
+  type AuthTile,
+  authTiles,
   type Choice,
   CLI_CARDS,
   type Cli,
@@ -46,9 +48,13 @@ import {
   defaultChoice,
   deferredLogin,
   detailsFor,
+  effectiveModelKey,
   fieldsFor,
+  hasHours,
   ISOLATION_FOR,
+  type ModelKey,
   managedCovers,
+  otherKey,
   reconcile,
   type SandboxCard,
   type SandboxKey,
@@ -67,6 +73,7 @@ import {
   suggestSlug,
 } from "../components/runtimes/runtimes";
 import {
+  Button,
   ErrorDetails,
   ErrorMessage,
   PageHeader,
@@ -123,6 +130,8 @@ export function NewRuntimePage() {
   );
   const organization = useOrganizationDetail();
   const limit = organization.data?.managed_sandbox_limit ?? null;
+  const hours = organization.data?.managed_weekly_hours;
+  const hasNoFreeHours = organization.data?.free_compute === false && hours === 0;
   // An organization with no limit above 0 cannot use the managed key, so nothing is covered.
   const managed = useMemo(
     () => (limit !== null && limit > 0 ? new Set(options.data?.managed_sandbox) : NONE),
@@ -138,10 +147,11 @@ export function NewRuntimePage() {
     return wanted !== null && SLUG_RE.test(wanted) ? wanted : null;
   }, [params]);
   const [picked, setPicked] = useState<Choice | null>(null);
-  // Only a pick of the managed or the own card sets this: a forced own (uncovered) is never the
-  // person's choice.
+  // Set by a pick of the managed or the own card, the switch between them, or typing an own key
+  // while no managed key is known: a forced own (uncovered) is never the person's choice.
   const [keyPicked, setKeyPicked] = useState<SandboxKey | null>(null);
   const [codexSignIn, setCodexSignIn] = useState<CodexSignIn>("chatgpt");
+  const [modelKeyPicked, setModelKeyPicked] = useState<ModelKey>("managed");
   const [nameEdit, setNameEdit] = useState<string | null>(null);
   const [slugEdit, setSlugEdit] = useState<string | null>(presetSlug);
   const [authVersion, setAuthVersion] = useState(0);
@@ -167,8 +177,12 @@ export function NewRuntimePage() {
   const states = cardStates(offered, choice);
   const type = typeFor(choice.cli, choice.auth);
   const isolation = ISOLATION_FOR[choice.sandbox];
+  const canSwitchKey =
+    hasHours(hours) && managedCovers(managed, choice) && states.sandbox.cloud.enabled;
   const target = type && isolation ? { type, isolation } : null;
-  const fields = fieldsFor(choice, codexSignIn);
+  const lent = options.data?.managed_model === true;
+  const modelKey = effectiveModelKey(choice, lent, modelKeyPicked);
+  const fields = fieldsFor(choice, codexSignIn, modelKey);
   const authCurrent = authCheck?.version === authVersion ? authCheck : null;
   const sandboxCurrent = sandboxCheck?.version === sandboxVersion ? sandboxCheck : null;
   const sandboxResult = sandboxCurrent?.result ?? null;
@@ -227,6 +241,14 @@ export function NewRuntimePage() {
     }
   }
 
+  function pickSandbox(card: SandboxCard) {
+    const next = choiceForSandboxCard(card);
+    // A pick only where both keys could be chosen: under a disabled managed card the own card is
+    // the one way to the cloud, not a choice against managed.
+    if (next.sandboxKey && managedCovers(managed, choice)) setKeyPicked(next.sandboxKey);
+    pick(next);
+  }
+
   function readCredentials(element: HTMLFormElement): Record<string, string> {
     const data = new FormData(element);
     return Object.fromEntries(fields.map((each) => [each, String(data.get(each) ?? "")]));
@@ -248,10 +270,10 @@ export function NewRuntimePage() {
     try {
       const checked = await api.checkRuntime({
         type: target.type,
-        details: detailsFor(choice),
+        details: detailsFor(choice, modelKey),
         credentials,
       });
-      const template = defaultBuild(orderBuilds(checked.templates))?.pin ?? null;
+      const template = defaultBuild(checked.templates)?.pin ?? null;
       set({ version, result: checked, error: null, template });
     } catch (caught) {
       set({
@@ -289,7 +311,7 @@ export function NewRuntimePage() {
         slug,
         type: target.type,
         details: {
-          ...detailsFor(choice),
+          ...detailsFor(choice, modelKey),
           ...(chosenTemplate ? { template: chosenTemplate } : {}),
         },
         ...(fields.length > 0 ? { credentials } : {}),
@@ -371,9 +393,16 @@ export function NewRuntimePage() {
               appearance="tile"
               label="Authentication"
               name="auth"
-              value={choice.auth}
-              onChange={(value) => pick({ auth: value as Auth })}
-              options={cardOptions(authCards(choice.cli), states.auth)}
+              value={modelKey === "managed" ? "factorial_key" : choice.auth}
+              onChange={(value) => {
+                const tile = value as AuthTile;
+                if (tile === "factorial_key" || tile === "api_key") {
+                  setModelKeyPicked(tile === "factorial_key" ? "managed" : "own");
+                  authChanged();
+                }
+                pick({ auth: tile === "factorial_key" ? "api_key" : tile });
+              }}
+              options={authTiles(choice.cli, lent, states.auth)}
             />
             <CreateAuthFields
               choice={choice}
@@ -382,6 +411,7 @@ export function NewRuntimePage() {
                 setCodexSignIn(value);
                 authChanged();
               }}
+              modelKey={lent && type === "claude_api" ? modelKey : null}
               onEdit={authChanged}
               missing={missing}
               test={{
@@ -398,20 +428,37 @@ export function NewRuntimePage() {
               label="Sandbox"
               name="sandbox"
               value={sandboxCardOf(choice)}
-              onChange={(value) => {
-                const next = choiceForSandboxCard(value as SandboxCard);
-                // A pick only where both cards could be chosen: under a disabled managed card
-                // the own card is the one way to the cloud, not a choice against managed.
-                if (next.sandboxKey && managedCovers(managed, choice)) {
-                  setKeyPicked(next.sandboxKey);
-                }
-                pick(next);
-              }}
-              options={sandboxCardOptions(states.sandbox, managed, limit, choice)}
+              onChange={(value) => pickSandbox(value as SandboxCard)}
+              options={sandboxCardOptions(states.sandbox, managed, limit, choice, hours)}
             />
+            {canSwitchKey && (
+              <Button appearance="link" onClick={() => pickSandbox(otherKey(choice.sandboxKey))}>
+                {choice.sandboxKey === "managed"
+                  ? "Use your own Sandbox Provider key"
+                  : "Use the Factorial Managed Key"}
+              </Button>
+            )}
+            {states.sandbox.cloud.enabled &&
+              (organization.data?.billing_access === "none" ? (
+                <p className="text-body text-subtle">
+                  This organization has no active trial or subscription. An owner can subscribe to
+                  use Factorial's sandbox.
+                </p>
+              ) : (
+                hasNoFreeHours &&
+                !organization.data?.billing_access && (
+                  <p className="text-body text-subtle">
+                    Free hours come with the first organization you create.
+                  </p>
+                )
+              ))}
             {sandboxCardOf(choice) === "own" && (
               <CreateSandboxFields
-                onEdit={sandboxChanged}
+                onEdit={() => {
+                  sandboxChanged();
+                  // An organization that loads late must not drop the key being typed.
+                  if (managed.size === 0) setKeyPicked("own");
+                }}
                 missing={missing}
                 templates={templates}
                 template={chosenTemplate}
@@ -466,6 +513,7 @@ export function NewRuntimePage() {
           secrets={fields}
           hasTemplate={chosenTemplate !== null}
           limit={limit}
+          hours={hours}
           problem={problem}
           isPending={pending}
         />

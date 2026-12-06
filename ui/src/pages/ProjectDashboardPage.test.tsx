@@ -124,6 +124,32 @@ describe("the project's dashboard page", () => {
     expect(byText(root, "button", "View pending configuration step")).not.toBeNull();
   });
 
+  it("offers a manager Initialize on a project with no process, beside every blocker", async () => {
+    const root = await page(
+      withProject({
+        active: false,
+        blockers: ["Connect this project to GitHub."],
+        readiness: [
+          {
+            key: "github_connection",
+            process: null,
+            runtime_slug: null,
+            state: "blocked",
+            summary: "No GitHub connection",
+            detail: null,
+            remedy: null,
+            link: null,
+          },
+        ],
+      }),
+    );
+    expect(root.textContent).toContain("Finish configuration to activate");
+    expect(root.textContent).toContain("GitHub connection: No GitHub connection");
+    expect(byText(root, "a", "Initialize project")?.getAttribute("href")).toBe(
+      `/projects/${PROJECT_ID}/initialize`,
+    );
+  });
+
   it("tells a member why nothing is admitted, with the way into the settings and no admission", async () => {
     const root = await page((qc) => {
       withProject({ active: false, blockers: ["Create the missing labels."] })(qc);

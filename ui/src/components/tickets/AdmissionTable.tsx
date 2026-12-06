@@ -1,6 +1,7 @@
-import type { PendingIssue } from "../../api/types";
-import { type ForgeHost, issueHref } from "../../forge";
+import type { PendingIssue, TrackerDisplay } from "../../api/types";
+import { ticketHref } from "../../forge";
 import { NO_VALUE } from "../../format";
+import { ticketLabel } from "../../ticketKey";
 import { Code, DataTable, EmptyState, Lozenge, Tag } from "../ui";
 
 const HEAD = [
@@ -25,13 +26,11 @@ const HEAD = [
  */
 export function AdmissionTable({
   issues,
-  repo,
-  forge,
+  tracker,
   isLoading,
 }: {
   issues: PendingIssue[] | undefined;
-  repo: string;
-  forge?: ForgeHost;
+  tracker: TrackerDisplay | null;
   isLoading: boolean;
 }) {
   return (
@@ -49,18 +48,11 @@ export function AdmissionTable({
         />
       }
       cells={(issue) => ({
-        // A plain link to GitHub, not the ticket page's `IssueActions`: there is no ticket, so
+        // A plain link to the tracker, not the ticket page's `IssueActions`: there is no ticket, so
         // there is nothing for the description panel — which reads through a ticket — to fetch.
         issue: (
           <div className="min-w-0">
-            <a
-              href={issueHref(repo, issue.external_key, forge)}
-              target="_blank"
-              rel="noreferrer"
-              className="font-medium hover:underline"
-            >
-              #{issue.external_key}
-            </a>
+            <TicketLink ticketKey={issue.external_key} tracker={tracker} />
             {issue.title && (
               <p className="line-clamp-2 max-w-md text-body-sm text-subtle">{issue.title}</p>
             )}
@@ -70,6 +62,16 @@ export function AdmissionTable({
         awaiting: <Awaiting issue={issue} />,
       })}
     />
+  );
+}
+
+function TicketLink({ ticketKey, tracker }: { ticketKey: string; tracker: TrackerDisplay | null }) {
+  const href = ticketHref(ticketKey, tracker);
+  if (!href) return <span className="font-medium">{ticketLabel(ticketKey)}</span>;
+  return (
+    <a href={href} target="_blank" rel="noreferrer" className="font-medium hover:underline">
+      {ticketLabel(ticketKey)}
+    </a>
   );
 }
 

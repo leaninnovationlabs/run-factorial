@@ -11,14 +11,23 @@
  * it goes back to the field unless the person has since pressed or focused somewhere else.
  *
  * Over the field wait what the person pointed at and the files they attached, as chips, each
- * with a way out; the paperclip picks a file and a paste of one attaches it (`files.ts`).
+ * with a way out; the paperclip picks a file, and a paste or a drop of one attaches it
+ * (`files.ts`).
  *
  * The draft stays until the API takes it: a refused send keeps what was written, and says why.
  * The assistant's provider holds the draft (`draft.ts`), so it outlives the frame this is drawn
  * in; with no holder given, the composer keeps its own.
  */
 
-import { type FocusEvent, type KeyboardEvent, type Ref, useEffect, useRef, useState } from "react";
+import {
+  type FocusEvent,
+  type KeyboardEvent,
+  type Ref,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import type { ChatTurn } from "../../api/types";
 import { ActionError, cx, IconButton, TextArea } from "../ui";
 import { type Draft, EMPTY_DRAFT, isEmpty } from "./draft";
@@ -53,6 +62,7 @@ export function Composer({
   onSend,
   onStop,
   inputRef,
+  attachRef,
   compact = false,
   acceptsImages = true,
 }: {
@@ -68,6 +78,8 @@ export function Composer({
   /** Settles when the API has answered; a refusal makes Stop pressable again. */
   onStop: (turnId: number) => Promise<unknown>;
   inputRef?: Ref<HTMLTextAreaElement>;
+  /** Where the frame's drop zone hands its files, to be attached as a picked one is. */
+  attachRef?: Ref<(files: File[]) => void>;
   /** A frame beside the page: one row that grows with its lines, and no line under it. */
   compact?: boolean;
   /** Whether the assistant's backend takes an image; a text file always goes. */
@@ -122,6 +134,7 @@ export function Composer({
     if (added.length === 0) return;
     hold((was) => ({ ...was, files: [...was.files, ...added].slice(0, MAX_FILES) }));
   }
+  useImperativeHandle(attachRef, () => (files: File[]) => void add(files));
 
   async function send() {
     if (isEmpty(held) || busy || sending) return;

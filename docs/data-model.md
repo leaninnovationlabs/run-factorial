@@ -1,6 +1,6 @@
 # Factorial — Data Model
 
-**Status:** v0.15 · 2026-11-05 · Postgres. DDL: Alembic revision 0001; the SQLAlchemy models are
+**Status:** v0.18 · 2026-12-04 · Postgres. DDL: Alembic revision 0001; the SQLAlchemy models are
 the source of truth (tech-stack decision 2).
 
 ## Decisions (agreed 2026-08-19)
@@ -14,7 +14,8 @@ the source of truth (tech-stack decision 2).
   (revision 0017), and by the repository it was read from as well since revision 0042. A ticket
   picks one at admission and keeps it. Revised from "one process per
   project", which the history had encoded as `(project_id, version)`.
-- People in GitHub and Jira are logins stored as text. Dashboard accounts and roles came in v0.13.
+- Factorial stores a person on a tracker as text: a login on GitHub or GitLab, a username on
+  Jira Data Center. Dashboard accounts and roles came in v0.13.
 - Artifact *content* lives in GitHub only; Postgres stores locator metadata.
 
 ## Decisions (added v0.2)
@@ -100,6 +101,24 @@ the source of truth (tech-stack decision 2).
   The backfill copied each project's `github_repo`, which is wrong for a project whose
   repository had already changed: nothing recorded the earlier one.
 
+## Decisions (added v0.16)
+
+- **Managed compute time is derived, not stored** (revision 0047, tech-stack decision 102):
+  `step_run.sandbox_key`, `organization.created_by_user_id` and `organization.free_compute`, with
+  two partial indexes, and no balance table. The week's use is a sum over `step_run` and the
+  session marks in `event`.
+
+## Decisions (added v0.17)
+
+- **A run's Factorial token was a row** (revision 0052, tech-stack decision 109):
+  `gateway_token`, keyed by the SHA-256 of the token. Revision 0054 drops it (v0.18).
+
+## Decisions (added v0.18)
+
+- **The run gateway's table is dropped** (revision 0054, tech-stack decision 112): no run gets a
+  Factorial token, so `gateway_token` has no reader or writer. The downgrade recreates it empty,
+  as 0052 made it. Old `gateway_called` rows stay in `event`, which is append-only.
+
 ## ER diagram
 
 ```mermaid
@@ -117,6 +136,8 @@ erDiagram
     ORGANIZATION |o--o{ ROLE : "defines (custom, later)"
     APP_USER ||--o{ ORGANIZATION_MEMBER : "belongs"
     APP_USER ||--o{ EMAIL_VERIFICATION : "proves its mailbox"
+    APP_USER ||--o{ GITHUB_REPO_PROOF : "proves repositories"
+    ORGANIZATION ||--o{ GITHUB_REPO_PROOF : "scopes"
     ROLE ||--o{ ORGANIZATION_MEMBER : "grants"
     ROLE ||--o{ ORGANIZATION_INVITE : "offers"
     ROLE ||--o{ ROLE_PERMISSION : "holds"
@@ -142,6 +163,13 @@ erDiagram
         text name
         jsonb settings "organization-level knobs (validated by Pydantic); empty today"
         text updated_by
+        bigint created_by_user_id FK "account that created it; SET NULL on delete; NULL = not known"
+        bool free_compute "gets the weekly hours; default true"
+        timestamptz trial_ends_at "billing trial end; NULL = none"
+        timestamptz paid_until "paid period end; NULL = none"
+        int weekly_hours "billing hours a week; NULL = plan default; >= 0"
+        text stripe_customer_id "unique; NULL = never went to Checkout"
+        text stripe_subscription_id "the subscription the last reconcile chose"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -231,10 +259,14 @@ erDiagram
     TICKET_SOURCE {
         bigint id PK
         bigint project_id FK
-        text kind "github | jira"
-        text external_ref "repo or Jira project key"
+        text kind "a registered tracker: github, gitlab, jira, …"
+        text external_ref "repo, or the tracker's own project reference"
         text webhook_secret_ref
         timestamptz last_polled_at
+        timestamptz webhook_verified_at "the code host's webhook"
+        timestamptz webhook_failed_at
+        timestamptz tracker_webhook_verified_at "a tracker's own webhook"
+        timestamptz tracker_webhook_failed_at
         timestamptz created_at
         timestamptz updated_at
     }
@@ -298,7 +330,7 @@ erDiagram
         bigint id PK
         bigint project_id FK
         bigint ticket_source_id FK
-        text external_key "issue number / Jira key"
+        text external_key "issue number, or a Jira issue key such as ABC-12"
         bigint process_version_id FK "pinned at admission"
         text owner_at_admission
         text title "observed issue title, nullable"
@@ -324,6 +356,8 @@ erDiagram
         text runtime_run_id "the adapter's own id for the run"
         text runtime_kind "claude_managed | codex | claude; NULL for gates, actions and checks"
         bigint runtime_id FK "registry row that ran it; SET NULL on delete"
+        text sandbox_key "managed | own; NULL = no sandbox, or pre-0047"
+        text model_key "managed | own; NULL = not claude_api, or pre-0050"
         text status "running|idle|waiting|succeeded|failed|timeout|cancelled|interrupted|approved|rejected"
         text failure_reason
         text decided_by "gate: approver login"
@@ -494,8 +528,15 @@ admission pass reads active projects only, so a project is configured in several
 source, process version, secrets) without pulling anything in, and defaults to `false` until an
 operator says otherwise. It gates *admission* alone — tickets already in flight keep reconciling
 when a project is paused, because dropping one mid-process would strand its branch and its PR.
-**ticket_source** is separate because what a project *reacts to* (GitHub issues or a Jira project)
-can differ from where artifacts live; one per project for now.
+**ticket_source** is separate because what a project *reacts to* (GitHub or GitLab issues, or another tracker's project)
+can differ from where artifacts live; one per project for now. The tracker is addressed by
+`external_ref` and the code host by `project.github_repo` (tech-stack decision 108). `kind` names
+a tracker registered in the orchestrator's code (`adapters/registry.py`). The API decides which
+kinds a write may name, and no CHECK lists them (revision 0051). `webhook_verified_at` and
+`webhook_failed_at` are the code host's last verified and last failed delivery. A tracker off the
+code host has a webhook of its own, which stamps `tracker_webhook_verified_at` and
+`tracker_webhook_failed_at` (revision 0055), so neither readiness row reports the other's health.
+Changing the source's tracker clears the tracker's stamps.
 
 **process_version** — append-only snapshots of the parsed ADLC config. Admission stamps the
 selected lane's most recently synced snapshot onto the ticket; a config edit produces a new
@@ -535,7 +576,12 @@ it is the operator's kill switch and no pin may outlast it.
 happens at spawn time and is never written to `event.details` or artifacts. `sandbox_delivery`
 (revision 0030) is how a run is supplied the value: `env`, the default and every existing row's,
 or `header`, with `egress_host` and `egress_header` both set. A CHECK holds the pairing. A write
-replaces the whole row, the choice included (tech-stack decision 75).
+replaces the whole row, the choice included (tech-stack decision 75). A tracker that is not the
+code host keeps its connection here too, one row per name its registration's `credentials` lists,
+the secret its webhook verifies with among them. Only `PUT /projects/{id}/tracker-connection`
+writes those rows, and no read returns a value. The Secrets routes neither list nor write them, no
+run receives one whatever its manifest declares, and a ticket source that changes kind deletes
+the old tracker's.
 
 **runtime** (revision 0011) — a substrate an organization's operator defines once and a repo's
 `process.yaml` names by `slug` (`runtime: <slug>`). The slug is unique per organization (revision
@@ -602,7 +648,15 @@ check row ran on no substrate, and NULL means that for each. `runtime_id` (revis
 the registry row that executed an agent run; NULL on an agent run means one from before every
 process named a runtime. It is
 SET NULL on delete so history outlives a deleted runtime — the API refuses the delete only while a
-live run still references it, which the database cannot know. `idle` (revision 0020) serves
+live run still references it, which the database cannot know. `sandbox_key` (revision 0047) says
+whose E2B key ran the run, `managed` or `own`, held by a CHECK. The worker stamps it beside
+`runtime_id` before the spawn, and nothing changes it, so a key move or a deleted runtime does
+not; NULL is a run in no sandbox, or one from before the revision, which backfilled nothing. The
+weekly allowance sums the `managed` ones (tech-stack decision 102) through
+`step_run_managed_ended_idx`, on `(ended_at)` partially over `sandbox_key = 'managed'`.
+`model_key` (revision 0050) says whose Claude key ran a `claude_api` run in the same way; the
+monthly Claude credit (decision 105) sums the `managed` ones' `cost_usd` through
+`step_run_managed_model_ended_idx`. `idle` (revision 0020) serves
 sessions (tech-stack decision 56): an agent run alive at its prompt, non-terminal and outside the
 step deadline — not `waiting`, which means a gate. Every agent run is a session, so revision 0032
 dropped the `interactive` column that marked one. One session log can
@@ -642,7 +696,9 @@ new kinds don't need migrations.
 dashboard, audit trail, and per-ticket lifecycle view are queries over this table (indexed by
 `(ticket_id, id)` and `(project_id, id)`, by `(step_run_id, id)` partially over the preview
 and inspect-shell lifecycle types, which the awake cap and the inspect pass read
-deployment-wide, and by `(project_id, created_at)` partially over `ticket_done` and
+deployment-wide, by `(step_run_id, id)` partially over `agent_interrupted`, `agent_parked` and
+`agent_resumed`, the marks the weekly allowance reads: `event_session_marks_idx`, revision 0047,
+and by `(project_id, created_at)` partially over `ticket_done` and
 `ticket_exited`, which the delivery metrics count per week: `event_closure_idx`, revision 0022).
 No updates or deletes, enforced by convention for now.
 Three project-scoped types are also read as input: `config_branch_created` (`details: {branch, sha}`),
@@ -665,10 +721,27 @@ deletes a row.
 in every org-scoped URL, and immutable after create like `runtime.slug`; `name` can change, and
 `updated_by` says who changed it, because an organization's own change is not an event
 (`event.project_id` is NOT NULL). `settings` is the organization's JSONB bag, validated by
-`OrganizationSettings` (revision 0035), which has no fields yet. The
-foreign keys from `project`, `runtime`, `mcp_token`, `chat_conversation` and `chat_spend` are
+`OrganizationSettings` (revision 0035). `managed_runtime_removed: true` means the organization
+deleted its Factorial Managed runtime, so the API does not seed it again (tech-stack decision 117).
+The foreign keys from `project`, `runtime`, `mcp_token`, `chat_conversation` and `chat_spend` are
 RESTRICT: deleting an organization with projects would cascade through every ticket and event.
 The migration seeds `default`, and the downgrade refuses while a second one exists.
+`created_by_user_id` (revision 0047) is the account that created it through the API, SET NULL on
+delete. The revision filled it only where an owner's `added_by` is that owner's own email, and
+never for `default`. `free_compute` (revision 0047, default true) says whether the deployment's
+weekly hours apply (tech-stack decision 102): a create sets it true only for the account's first
+organization, and every row from before the revision keeps it true. `trial_ends_at`,
+`paid_until` and `weekly_hours` (revision 0048, all NULL by default) are the billing
+entitlement (tech-stack decision 103), read only while billing is on. `stripe_customer_id` and
+`stripe_subscription_id` (revision 0049) are Stripe's ids (tech-stack decision 104). The
+customer id is unique, because a webhook names a customer and that must find one organization.
+Only the reconcile writes `paid_until` for an organization with a customer id, from what Stripe
+answers.
+
+**billing_event** (revision 0049) — an organization's billing history, append-only like `event`.
+`event` cannot hold it, because `event.project_id` is NOT NULL. The reconcile adds one
+`billing_state_changed` row each time the paid period or the subscription changes. `payload` has
+the old and new values and the status from Stripe. CASCADE with the organization.
 
 **app_user** (revision 0035) — one account per email, stored lowercase, because the session
 cookie carries the email and an SSO provider may return it in any case. `password_hash` is null
@@ -712,6 +785,16 @@ limits count an account's rows of the last day, and issuing a token deletes that
 older than a day. CASCADE from the account. These rows are not events: a token says nothing a
 reader of the audit trail needs.
 
+**github_repo_proof** (revision 0046) — the repositories GitHub said a person administers, which
+a project on the deployment's own App may be connected to (design.md §7.1 item 7). One row for each
+`(user_id, organization_id)`, replaced by a new sign-in. `session_key` is the SHA-256 of the
+dashboard session's cookie: the proof answers only the session that made it. `repositories` is
+`[{id, full_name, installation_id}]`, and `truncated` says GitHub listed more than was read.
+`expires_at` is ten minutes after the write, judged by the database's clock; expired rows are
+deleted at the next sign-in, and a sign-out deletes its own session's. No token is stored. CASCADE
+from the account and the organization, so a proof never blocks a delete. It is not an event: the
+saved connection is what stands, in `settings.github`.
+
 **organization_removal** (revision 0036) — who was removed from an organization, or left it.
 Keyed `(organization_id, email)`, as the account and the invite are, so the row outlives the
 account. RESTRICT from the organization. Only the allowed-domain SSO join reads it; accepting an
@@ -747,7 +830,8 @@ proposals and backend state. It leaves the events and `mcp_token` rows its write
 `WHERE status = 'queued'` and one `WHERE status = 'running'`, allow one queued and one running
 turn per conversation, so a second send while a turn is live is a conflict the database enforces.
 A third partial index on `created_at` `WHERE status = 'queued'` serves the claim. Tokens and cost
-sit on the turn, with `cost_source` as on `step_run`.
+sit on the turn, with `cost_source` as on `step_run`. `model_key` (revision 0057) is `managed`
+when the turn ran on the deployment's lent Claude key and `own` otherwise.
 
 **chat_item** (revision 0024) — one thing the Drawer draws: a message, one tool call (written at
 the call and updated with its result), a proposal card, a chart. `rev` comes from the sequence
@@ -784,6 +868,10 @@ it is zero or null) to the row of the conversation's organization and owner for 
 `started_at`. So a cost reported
 twice counts once, and the rows outlive the turns: deleting a conversation, or retention, cannot
 give back a day's budget. Nothing purges them.
+Revision 0058 adds `managed_cost_usd`, `managed_input_tokens` and `managed_output_tokens`, which
+the trigger fills for a `model_key = managed` turn. It now fires on a token change too, and for a
+managed turn it records tokens with no cost. The model credit reads these columns, so deleting a
+conversation does not give credit back.
 
 `mcp_token` gains `chat` in both CHECKs (`access`, `minted_via`) and `chat_turn_id`, a foreign key
 to `chat_turn` ON DELETE SET NULL. A chat token has the scopes `factorial:read` and
@@ -832,9 +920,13 @@ Initial keys:
 | `default_process` | which lane an issue carrying no `factorial:process:<key>` label enters (design.md §2.10); absent means every issue must name one, which is allowed |
 | `mcp_allowlist` | list of MCP servers this project's agents may be given (design.md §7.5); absent or empty permits none |
 | `runtime_allowlist` | E2B runtime slugs this project may name (tech-stack decision 25); host runtimes are always permitted, and absent permits no E2B runtime |
-| `egress_allowlist` | hosts this project's E2B runs may reach beyond GitHub and the model API, e.g. a package registry; absent adds none |
+| `egress_allowlist` | hosts this project's E2B runs may reach beyond GitHub and the model API, e.g. a package registry; seeded at create with the `egress_host` rows marked default, absent adds none |
+| `egress_notes` | `{host: note}` for hosts in `egress_allowlist`: at most 80 characters, shown in the egress table only, never read by an egress decision. A settings write drops the notes of hosts it removes |
 | `permission_ceiling` | the most any agent manifest in this project may request beyond the default GitHub App token profile (design.md §7.1 amendment, decision S7); absent means the default profile itself is the ceiling |
-| `github` | the project's GitHub connection, minus its secrets (design.md §7.1 item 7): `mode` (`app` or `token`), `app_id`, `bot_login` and `installations` (owner to installation id). Only the connection route writes it; the key, webhook secret and token are `GITHUB_CONNECTION_*` rows in `secret` |
+| `forge` | the project's code host, `github` or `gitlab`, written by the Git source page (tech-stack decision 64); absent means GitHub. A GitHub or GitLab ticket source is always on this host (revision 0045), and the host changes only while the project is paused and has no tickets and no synced processes. `PUT /projects/{id}/ticket-source` also writes it, with the Git source's host, when the tracker it names hosts no code: such a source no longer names the code host, so this key alone does |
+| `github` | the project's GitHub connection, minus its secrets (design.md §7.1 item 7): `mode` (`app`, `token` or `factorial`), `bot_login` and `installations` (owner to installation id); `app_id` in mode `app`; `base_url` and `ca_bundle` for a server other than github.com. Mode `factorial` adds `repositories` (lowercase full name to the repository ID a person proved), `code_repository` and `intake_repository` (the role each was chosen for; the second is null when issues come from the first) and `confirmed_by` (that person's GitHub login), and takes its bot login from the deployment's settings. Only the connection route writes it; the key, webhook secret and token are `GITHUB_CONNECTION_*` rows in `secret`, and a save in mode `factorial` deletes them |
+| `jira` | the project's Jira Data Center connection, minus its secrets: `base_url` (the address people open Jira at, with any context path), and the optional `issue_type` (the type of an issue Factorial opens, `Task` when absent), `close_transition`, and `ca_pem` (the PEM of a private certificate authority that signed Jira's HTTPS certificate). Connecting adds `account`, the username the personal access token belongs to. The tracker-connection route writes it once Jira accepts the token; a whole-settings write checks its shape. The token and the webhook secret are the `JIRA_ACCESS_TOKEN` and `JIRA_WEBHOOK_SECRET` rows in `secret` |
+| `tracker_users` | for a tracker that is not the code host, `{code-host login: tracker user}`: the user on the tracker of each login a process file names. Read both ways, a login without regard to case. A login with no entry is never assigned and approves nothing, and no two logins may name one tracker user. Written by `PATCH /projects/{id}/tracker-users`, which refuses a tracker that is the code host, since its users are its logins. A whole-settings `PATCH /projects/{id}` also replaces it, or drops it when the settings leave it out; that write checks the map's shape, but not whether the tracker is the code host |
 
 `default_process` is here rather than in the repo for the reason the two boundary keys below are:
 `.factorial/` is the folder agents open pull requests against, so a repo-side default would let an
@@ -844,7 +936,11 @@ slug-checked on read — a project migrated onto several lanes keeps its one exi
 name, whatever that is — and whether the named lane still exists is `retired_at`'s question, not
 this bag's.
 
-`mcp_allowlist` is the one key here that is a **security boundary**, not a knob: `.factorial/mcp/*.yaml`
+`tracker_users` is operator state for the reason `default_process` is: a map in the repo would
+let an agent choose who `{ticket_owner}` is, and so who approves a gate. It translates rather than
+matching one spelling on both hosts, because the same name on another host can be someone else.
+
+`mcp_allowlist` is the one key here that is a **security boundary**, not a knob: `.factorial/.mcp.json`
 lives in the repo agents write to, so what a repo declares is a selection, and this list is what
 permits it. Each entry is `{name, transport, url | command + args, tools[]}` and is matched exactly
 against the declared server. It lives in `settings` rather than its own table because it is

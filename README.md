@@ -332,7 +332,7 @@ you open the overview or the page of one of them. Press **Check repository** to 
 
 Outside a project, the left navigation shows **Overview**, **Projects** and **Assistant**. The
 Assistant opens as a full page. Below them, the **Settings** group holds **Runtimes**, **MCP
-access** and **Assistant settings**. The organization name is at the bottom of the left
+access**, **Assistant settings** and **Usage**. The organization name is at the bottom of the left
 navigation. Click it to switch to a different organization.
 
 **Overview** shows the factory. It draws one square for each ticket, in a band for each
@@ -353,9 +353,11 @@ each push to `main`.
 
 ## Security
 
-Each project connects to GitHub on its Ticket source page, with a GitHub App or with a token.
+Each project connects to GitHub on its Git source page, with a GitHub App or with a token.
 Factorial keeps the private key, the webhook secret and the token encrypted in the `secret`
-table. No deployment setting holds a GitHub credential.
+table. An operator can also give the deployment one GitHub App of its own, which projects use
+without a key of their own ([`docs/setup.md`](docs/setup.md#a-github-app-of-the-deployment)). Your
+own install does not need it.
 
 With an App, the orchestrator mints a token for each run. The token is valid for one hour. It
 gives access to named repositories only. The orchestrator mints each agent's token from its
@@ -363,8 +365,8 @@ manifest's `permissions:` block, under the project's permission ceiling
 ([`docs/design.md`](docs/design.md) §7). With a token, each run gets the stored token, which
 does not expire. The page tells you what that costs before you choose it.
 
-> **Do not put a GitHub key or token in `.env`.** The file holds no GitHub setting, and
-> `*.pem` stays gitignored.
+> **Do not put the GitHub key or token of a project in `.env`.** Only the optional App of the
+> deployment has settings there, and `*.pem` stays gitignored.
 
 The App never gets `workflows: write`. CI runs agent code with repository secrets before
 a person sees it, so an agent must not be able to edit its own gates

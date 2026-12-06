@@ -48,8 +48,7 @@ export function toolChips(agents: AgentDetail[]): ToolChip[] {
     chips.set(key, chip);
   };
   for (const agent of agents) {
-    for (const name of agent.mcp_shared) add("mcp", "shared", name, agent.name);
-    for (const name of agent.mcp_local) add("mcp", "local", name, agent.name);
+    for (const name of agent.mcp) add("mcp", "shared", name, agent.name);
     for (const name of agent.skills_shared) add("skill", "shared", name, agent.name);
     for (const name of agent.skills_local) add("skill", "local", name, agent.name);
   }
@@ -60,11 +59,10 @@ export function toolChips(agents: AgentDetail[]): ToolChip[] {
   );
 }
 
-/** Where a chip's file sits under the config folder: a shared one at the folder's top, an agent's
- *  own under that agent. */
+/** Where a chip's file sits under the config folder: a shared skill at the folder's top, an
+ *  agent's own under that agent, and every MCP server in the one `.mcp.json`. */
 export function toolPath(chip: ToolChip): string {
+  if (chip.kind === "mcp") return ".mcp.json";
   const owner = chip.scope === "local" ? `agents/${chip.agents[0]}/` : "";
-  return chip.kind === "skill"
-    ? `${owner}skills/${chip.name}/SKILL.md`
-    : `${owner}mcp/${chip.name}.yaml`;
+  return `${owner}skills/${chip.name}/SKILL.md`;
 }

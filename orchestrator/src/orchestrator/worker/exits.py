@@ -11,12 +11,12 @@ from typing import Final
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.labels import EXIT_LABELS, LABEL_EXIT
 from orchestrator.db.models import Event, StepKind, StepRun, StepRunStatus, Ticket, TicketStatus
 from orchestrator.events import EventType
 from orchestrator.events.types import REQUESTED_VIA_WORDS, RequestedVia, requested_via
-from orchestrator.github import EXIT_LABELS, LABEL_EXIT
 from orchestrator.github.state import IssueState
-from orchestrator.worker.inputs import release_run_credential
+from orchestrator.worker.run_credentials import release_run_credentials
 from orchestrator.worker.runtime_adapters import RuntimeRefused
 from orchestrator.worker.tick_context import _runs_for, _Tick
 from runtime.contract import AgentRuntimeError
@@ -109,7 +109,12 @@ async def _request_via(session: AsyncSession, request_id: int) -> RequestedVia:
 
 
 async def _exit_wanted(
-    session: AsyncSession, ticket: Ticket, issue: IssueState, terminal_step: str
+    session: AsyncSession,
+    ticket: Ticket,
+    issue: IssueState,
+    terminal_step: str,
+    *,
+    closes_on_merge: bool,
 ) -> str | None:
     """Which of the ways in fired, or None (decision 29): a request names its surface.
 
@@ -118,14 +123,18 @@ async def _exit_wanted(
     if (
         issue.state == "closed"
         and ticket.current_step != terminal_step
-        and ticket.status != TicketStatus.WAITING_GATE
+        and not (ticket.status == TicketStatus.WAITING_GATE and closes_on_merge)
     ):
         # Not at the terminal step and not waiting on a gate: an issue closed while work remains
         # is a departure. At the terminal step it is the opposite — the build agent's own
         # `Closes #N` closes the issue when the spec PR merges, and the terminal step runs on
-        # its own tick. At a gate it is the same merge seen one tick earlier: a reviewer who
-        # merged between polls has closed the issue before the gate could observe the approval,
-        # and the gate's own evaluation — not an exit — is what that tick owes it (decision 29).
+        # its own tick. At a gate it is the same merge seen one tick earlier, when a merge closes
+        # this ticket: a reviewer who merged between polls has closed the issue before the gate
+        # could observe the approval, and the gate's own evaluation — not an exit — is what that
+        # tick owes it (decision 29). On a tracker whose merges close nothing, a closed ticket at
+        # a gate is a person's, and one outside the code repository is read so too: a merge may
+        # close it, as GitHub closes an issue named `Closes owner/repo#N`, but Factorial does not
+        # rely on a merge closing a ticket outside the code repository.
         # A label or a request still exits either: those are gestures, not a side effect of
         # merging.
         return "issue_closed"
@@ -187,7 +196,7 @@ async def cancel_live_run(tick: _Tick, *, reason: str, force: bool) -> LiveRunSt
     latest.failure_reason = reason
     # A gate run's mergeability reading, kept for the worker's life otherwise.
     tick.deps.mergeability_seen.pop(latest.id, None)
-    await release_run_credential(tick, latest.id)
+    await release_run_credentials(tick, latest.id)
     return LiveRunStop(latest=latest, cancelled=latest, unstoppable=unstoppable)
 
 

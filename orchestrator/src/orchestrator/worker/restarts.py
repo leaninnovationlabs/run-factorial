@@ -13,15 +13,15 @@ from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.db.models import Event, ProcessVersion, StepRun, StepRunStatus, TicketStatus
-from orchestrator.events import EventType
-from orchestrator.events.workspaces import WHY_NOT_SERVABLE
-from orchestrator.github import (
+from orchestrator.adapters.labels import (
     INTERRUPTED_LABELS,
     LABEL_INTERRUPTED,
     LABEL_WAITING,
     WAITING_LABELS,
 )
+from orchestrator.db.models import Event, ProcessVersion, StepRun, StepRunStatus, TicketStatus
+from orchestrator.events import EventType
+from orchestrator.events.workspaces import WHY_NOT_SERVABLE
 from orchestrator.logs import note
 from orchestrator.worker.exits import LiveRunStop, cancel_live_run, pending_request
 from orchestrator.worker.footprint import (

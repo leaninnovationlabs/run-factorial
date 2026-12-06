@@ -96,8 +96,8 @@ class Harness(Protocol):
         ...
 
     @property
-    def egress_hosts(self) -> tuple[str, ...]:
-        """Hosts the CLI must reach: its vendor API."""
+    def egress(self) -> tuple[tuple[str, str], ...]:
+        """Hosts the CLI must reach, its vendor's, each with what the egress table calls it."""
         ...
 
     @property
@@ -313,10 +313,11 @@ def attachment_files(attachments: Sequence[RunAttachment]) -> dict[str, tuple[by
 
 
 def skill_files(spec: RunSpec) -> dict[str, tuple[bytes, str, int]]:
-    """Each skill as the CLI reads it from its config dir, the agent's own."""
+    """Each skill's folder as the CLI reads it from its config dir, the agent's own."""
     return {
-        f"{CONFIG_DIR}/skills/{skill.name}/SKILL.md": (skill.content.encode(), AGENT_USER, 0o600)
+        f"{CONFIG_DIR}/skills/{skill.name}/{rel}": (data, AGENT_USER, 0o600)
         for skill in spec.skills
+        for rel, data in skill.files().items()
     }
 
 

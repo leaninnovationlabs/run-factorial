@@ -193,6 +193,14 @@
      gap in the panel; a step darker, it reads as the panel's own band. Dark keeps `surface-sunken`,
      already a step off its lighter panel. */
   --table-head: var(--ds-background-neutral);
+  /* Not ADS tokens: GitHub's diff row tints (Primer's `diffBlob` line backgrounds), so a change
+     looks as it does on the pull request. Increased contrast keeps them: its text already passes.
+     `attention` is Primer's attention-subtle, the same family's amber: the config editor marks a
+     warning's lines with it, and an error's with `removed`. */
+  --diff-added: #dafbe1;
+  --diff-removed: #ffebe9;
+  --diff-hunk: #ddf4ff;
+  --diff-attention: #fff8c5;
   --ds-shadow-raised: 0px 1px 1px #1e1f2140, 0px 0px 1px #1e1f214f;
   --ds-shadow-overlay: 0px 8px 12px #1e1f2126, 0px 0px 1px #1e1f214f;
   --ds-shadow-overflow: 0px 0px 8px #1e1f2129, 0px 0px 1px #1e1f211f;
@@ -370,6 +378,10 @@
   --ds-surface-overlay-hovered: #303134;
   --ds-surface-overlay-pressed: #3d3f43;
   --table-head: var(--ds-surface-sunken);
+  --diff-added: #2ea04326;
+  --diff-removed: #f851491a;
+  --diff-hunk: #388bfd1a;
+  --diff-attention: #bb800926;
   --ds-shadow-raised: 0px 0px 0px 1px #00000000, 0px 1px 1px #01040480, 0px 0px 1px #01040480;
   --ds-shadow-overlay: 0px 0px 0px 1px #bdbdbd1f, 0px 8px 12px #0104045c, 0px 0px 1px 1px #01040480;
   --ds-shadow-overflow: 0px 0px 12px #0104048f, 0px 0px 1px #01040480;
@@ -538,6 +550,10 @@
     --ds-surface-overlay-hovered: #303134;
     --ds-surface-overlay-pressed: #3d3f43;
     --table-head: var(--ds-surface-sunken);
+    --diff-added: #2ea04326;
+    --diff-removed: #f851491a;
+    --diff-hunk: #388bfd1a;
+    --diff-attention: #bb800926;
     --ds-shadow-raised: 0px 0px 0px 1px #00000000, 0px 1px 1px #01040480, 0px 0px 1px #01040480;
     --ds-shadow-overlay:
       0px 0px 0px 1px #bdbdbd1f, 0px 8px 12px #0104045c, 0px 0px 1px 1px #01040480;

@@ -5,6 +5,7 @@
  */
 
 import type { OverviewResponse, Runtime } from "../../api/types";
+import { ticketLabel } from "../../ticketKey";
 
 export type JumpKind = "ticket" | "project" | "runtime";
 
@@ -14,11 +15,6 @@ export type Jump = { kind: JumpKind; label: string; detail: string; to: string }
 export const JUMP_LIMIT = 8;
 
 const KIND_ORDER: Record<JumpKind, number> = { ticket: 0, project: 1, runtime: 2 };
-
-function issueNumber(key: string): string {
-  const hash = key.lastIndexOf("#");
-  return hash === -1 ? key : key.slice(hash + 1);
-}
 
 /**
  * Every answer whose words hold every word of the query, ranked: whatever starts with the query
@@ -37,13 +33,13 @@ export function jumpMatches(
 
   const candidates: (Jump & { text: string })[] = [
     ...(overview?.tickets ?? []).map((ticket) => {
-      const number = issueNumber(ticket.external_key);
+      const name = ticketLabel(ticket.external_key);
       return {
         kind: "ticket" as const,
-        label: `#${number}${ticket.title ? ` ${ticket.title}` : ""}`,
+        label: `${name}${ticket.title ? ` ${ticket.title}` : ""}`,
         detail: projects.get(ticket.project_id) ?? ticket.external_key,
         to: `/tickets/${ticket.ticket_id}`,
-        text: `${number} ${ticket.title ?? ""} ${ticket.external_key}`.toLowerCase(),
+        text: `${name.replace(/^#/, "")} ${ticket.title ?? ""} ${ticket.external_key}`.toLowerCase(),
       };
     }),
     ...(overview?.projects ?? []).map((project) => ({

@@ -53,7 +53,7 @@ name: __NAME__ # must equal the name in this file's name: process-__NAME__.yaml
 #       all:
 #         - branch_exists("work/{ticket}-*")
 #         - pr_open("work/{ticket}-*", "main")
-#         # To have the run also wait for a person to press Approve in the dashboard, at the
+#         # To have the run also wait for a person to press Approve Output in the dashboard, at the
 #         # commit the branch ends on, add this line:
 #         # - request_approval()
 #     onSuccess:

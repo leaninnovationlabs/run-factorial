@@ -429,7 +429,7 @@ async def _press(world: World, run: StepRun, head_sha: str) -> RequestResult:
     """The dashboard's Approve, through the service, against the fake forge's branches now."""
 
     async def observe() -> StateSource | None:
-        return world.github.snapshot(world.github.repo, world.issue_number)
+        return world.github.snapshot(world.github.repo, str(world.issue_number))
 
     async with world.sessions() as session:
         fresh = await session.get(StepRun, run.id)
@@ -471,7 +471,7 @@ async def test_a_park_names_approve_only_when_the_run_has_pushed(
 
     assert adapter.interrupt_reasons == [ParkReason.IDLE]
     (comment,) = _comments(world)
-    assert ("press Approve on the ticket's page in the dashboard" in comment) is pushed
+    assert ("press Approve Output on the ticket's page in the dashboard" in comment) is pushed
     assert ("To ask for changes, answer here" in comment) is pushed
     assert ("To resume it, answer here" in comment) is not pushed
 

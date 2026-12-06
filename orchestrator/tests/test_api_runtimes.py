@@ -56,7 +56,7 @@ from orchestrator.factorial import RepoConfigSource
 from orchestrator.factorial.sandbox_team import sandbox_team
 from orchestrator.github import MergeProvenance
 from orchestrator.secrets import store
-from orchestrator.settings import ManagedSandbox, RuntimeSettings
+from orchestrator.settings import ManagedSandbox, RuntimeSettings, Settings
 from runtime.adapters.codex_cli.login import start_device_login
 from runtime.adapters.e2b.client import TemplateBuild
 from tests.api_harness import build_app, client_for, make_settings, seed_project, seed_ticket
@@ -1078,13 +1078,36 @@ async def test_sync_refuses_a_runtime_slug_nobody_created(
     assert "'ghost-rt'" in detail
     assert "Runtimes page" in detail
     assert response.json()["code"] == "runtime_missing"
-    assert response.json()["missing_runtimes"] == ["ghost-rt"]
+    assert response.json()["missing_runtimes"] == {"ghost-rt": ["mini"]}
     versions = (
         await async_session.execute(
             select(ProcessVersion).where(ProcessVersion.project_id == project.id)
         )
     ).all()
     assert versions == []
+
+
+async def test_sync_refusal_maps_each_missing_slug_to_the_processes_naming_it(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    project = await seed_project(async_session)
+    files = _files("ghost-rt", manifest_kind="codex")
+    files[".factorial/processes/process-other.yaml"] = _process_yaml("ghost-rt").replace(
+        "name: mini", "name: other"
+    )
+    files[".factorial/processes/process-third.yaml"] = _process_yaml("spook-rt").replace(
+        "name: mini", "name: third"
+    )
+    async with client_for(_sync_app(async_session, files)) as client:
+        response = await client.post(
+            f"/api/projects/{project.id}/process-versions/sync", headers=auth, json={}
+        )
+    assert response.status_code == 422
+    assert response.json()["missing_runtimes"] == {
+        "ghost-rt": ["mini", "other"],
+        "spook-rt": ["third"],
+    }
+    assert "Pick another runtime" in response.json()["detail"]
 
 
 async def test_sync_at_a_head_this_install_did_not_write_answers_unknown_head(
@@ -1290,7 +1313,7 @@ async def test_readiness_blocks_on_an_e2b_runtime_the_project_does_not_permit(
 
 MANAGED_KEY = "e2b_managed_pool_never_echoed"
 MANAGED = ManagedSandbox(api_key=SecretStr(MANAGED_KEY), templates={"claude": E2B_TEMPLATE})
-MANAGED_TEMPLATE = "The template is provided with the Factorial-managed key."
+MANAGED_TEMPLATE = "The template is provided with the Factorial Managed Key."
 
 
 async def _managed_row(session: AsyncSession, slug: str | None = None) -> Runtime:
@@ -1315,13 +1338,13 @@ async def _managed_row(session: AsyncSession, slug: str | None = None) -> Runtim
         (
             ManagedSandbox(api_key=SecretStr(MANAGED_KEY)),
             "blocked",
-            "The Factorial-managed key no longer covers runtime",
+            "The Factorial Managed Key no longer covers runtime",
         ),
-        (ManagedSandbox(), "blocked", "The Factorial-managed key is not available on this"),
+        (ManagedSandbox(), "blocked", "The Factorial Managed Key is not available on this"),
         (
             MANAGED.model_copy(update={"org_limits": {"default": 0}}),
             "blocked",
-            "The Factorial-managed key is not available to this organization.",
+            "The Factorial Managed Key is not available to this organization.",
         ),
     ],
     ids=["covered", "no-template", "no-key", "limit-zero"],
@@ -1373,6 +1396,76 @@ async def test_permit_changes_apply_to_the_settings_as_they_stand(
 
         refused = await client.patch(url, headers=auth, json={"egress_allowlist": {"add": ["*"]}})
         assert refused.status_code == 422
+
+
+async def test_egress_notes_follow_their_host(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A note is display text kept beside the allowlist: it moves with a rename in one request,
+    goes when its host goes, and is refused for a host the project does not list or when too
+    long."""
+    project = await _seed_with_runtime(async_session, _slug())
+    async with client_for(probe_app(async_session, files=mini_config_files([]))) as client:
+        url = f"/api/projects/{project.id}/permits"
+        added = await client.patch(
+            url,
+            headers=auth,
+            json={
+                "egress_allowlist": {"add": ["a.example.com"]},
+                "egress_notes": {"set": {"a.example.com": "  Build cache  "}},
+            },
+        )
+        assert added.status_code == 200, added.text
+        assert added.json()["settings"]["egress_notes"] == {"a.example.com": "Build cache"}
+
+        renamed = await client.patch(
+            url,
+            headers=auth,
+            json={
+                "egress_allowlist": {"add": ["b.example.com"], "remove": ["a.example.com"]},
+                "egress_notes": {"set": {"b.example.com": "Build cache"}},
+            },
+        )
+        assert renamed.json()["settings"]["egress_allowlist"] == ["b.example.com"]
+        assert renamed.json()["settings"]["egress_notes"] == {"b.example.com": "Build cache"}
+        detail = (await client.get(f"/api/projects/{project.id}", headers=auth)).json()
+        assert detail["egress_notes"] == {"b.example.com": "Build cache"}
+
+        for bad in (
+            {"egress_notes": {"set": {"c.example.com": "x"}}},
+            {"egress_notes": {"set": {"b.example.com": "x" * 81}}},
+            {"egress_notes": {"set": {"b.example.com": "a\u0007b"}}},
+        ):
+            refused = await client.patch(url, headers=auth, json=bad)
+            assert refused.status_code == 422, bad
+
+        dropped = await client.patch(
+            url, headers=auth, json={"egress_allowlist": {"remove": ["b.example.com"]}}
+        )
+        assert dropped.json()["settings"]["egress_allowlist"] == []
+        assert dropped.json()["settings"].get("egress_notes", {}) == {}
+
+
+async def test_a_settings_write_drops_a_stale_note_instead_of_refusing(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    """A whole-settings write that shortens the egress list and carries the old notes back is
+    saved: the note of a host it dropped goes, rather than refusing the write."""
+    project = await _seed_with_runtime(async_session, _slug())
+    async with client_for(probe_app(async_session, files=mini_config_files([]))) as client:
+        written = await client.patch(
+            f"/api/projects/{project.id}",
+            headers=auth,
+            json={
+                "settings": {
+                    "egress_allowlist": ["b.example.com"],
+                    "egress_notes": {"a.example.com": "Gone", "b.example.com": "Kept"},
+                }
+            },
+        )
+        assert written.status_code == 200, written.text
+        detail = (await client.get(f"/api/projects/{project.id}", headers=auth)).json()
+        assert detail["settings"]["egress_notes"] == {"b.example.com": "Kept"}
 
 
 async def test_readiness_reports_the_vendor_key_as_provided_by_the_runtime(
@@ -1663,8 +1756,8 @@ async def test_deleting_a_runtime_waits_for_a_tick_that_is_spawning_on_it(
 
 # ------------------------------------------------------------------------------- bindings
 #
-# Which projects a runtime is connected to, read three ways — the projects list's column, the
-# runtimes list's count, and a runtime's own page — all from `api.bindings`, so they agree.
+# Which projects a runtime is connected to, read two ways — the runtimes list's count and a
+# runtime's own page — both from `api.bindings`, so they agree.
 
 
 async def _add_version(session: AsyncSession, project: Project, seq: int, slug: str) -> None:
@@ -1683,19 +1776,18 @@ async def _add_version(session: AsyncSession, project: Project, seq: int, slug: 
     await session.flush()
 
 
-async def test_the_projects_list_names_the_runtime_the_latest_version_binds(
+async def test_the_projects_list_names_no_runtime(
     auth: dict[str, str], async_session: AsyncSession
 ) -> None:
+    # A project binds one runtime per process, so a list row that named one of them said less
+    # than it seemed to. The runtimes list's count and a runtime's own page carry the bindings.
     slug = _slug()
     bound = await _seed_with_runtime(async_session, slug)
-    vanished = await _seed_with_runtime(async_session, "vanished")
     async with client_for(build_app(make_settings(), async_session)) as client:
         await _create(client, auth, type="codex_api", slug=slug)
         projects = (await client.get("/api/orgs/default/projects", headers=auth)).json()
         by_id = {p["id"]: p for p in projects}
-    assert by_id[bound.id]["runtime"] == {"slug": slug, "name": f"Runtime {slug}"}
-    # The slug is what the process says, so it shows; no row carries it, so nothing is named.
-    assert by_id[vanished.id]["runtime"] == {"slug": "vanished", "name": None}
+    assert "runtime" not in by_id[bound.id]
 
 
 async def test_the_runtimes_list_counts_projects_by_their_latest_version_only(
@@ -1965,7 +2057,7 @@ async def test_test_credential_probes_the_managed_key_and_never_returns_it(
     async with client_for(app) as client:
         tested = await client.post(f"/api/runtimes/{row.id}/test-credential", headers=auth)
 
-    assert tested.json()["e2b"] == {"ok": True, "detail": "E2B accepted the Factorial-managed key."}
+    assert tested.json()["e2b"] == {"ok": True, "detail": "E2B accepted the Factorial Managed Key."}
     assert keys == [MANAGED_KEY]
     assert MANAGED_KEY not in tested.text
 
@@ -2079,10 +2171,10 @@ async def test_a_managed_create_stores_no_sandbox_key(
 @pytest.mark.parametrize(
     ("case", "says"),
     [
-        ("uncovered_offer", "The Factorial-managed key does not cover codex_api"),
-        ("no_managed_key", "provides no Factorial-managed key"),
-        ("limit_zero", "The Factorial-managed key is not available to organization 'default'"),
-        ("e2b_key_in_body", "A runtime on the Factorial-managed key needs no E2B_API_KEY"),
+        ("uncovered_offer", "The Factorial Managed Key does not cover codex_api"),
+        ("no_managed_key", "provides no Factorial Managed Key"),
+        ("limit_zero", "The Factorial Managed Key is not available to organization 'default'"),
+        ("e2b_key_in_body", "A runtime on the Factorial Managed Key needs no E2B_API_KEY"),
         ("template_in_body", MANAGED_TEMPLATE),
     ],
 )
@@ -2210,8 +2302,8 @@ async def test_moving_to_the_managed_key_drops_the_stored_key_and_template(
 @pytest.mark.parametrize(
     ("case", "says"),
     [
-        ("uncovered_offer", "The Factorial-managed key does not cover codex_api"),
-        ("limit_zero", "The Factorial-managed key is not available to organization 'default'"),
+        ("uncovered_offer", "The Factorial Managed Key does not cover codex_api"),
+        ("limit_zero", "The Factorial Managed Key is not available to organization 'default'"),
         ("template_in_body", MANAGED_TEMPLATE),
     ],
 )
@@ -2309,9 +2401,9 @@ async def test_a_patch_to_an_own_key_on_a_managed_row_is_refused(
     [
         (
             ManagedSandbox(api_key=SecretStr(MANAGED_KEY)),
-            "The Factorial-managed key no longer covers runtime",
+            "The Factorial Managed Key no longer covers runtime",
         ),
-        (ManagedSandbox(), "The Factorial-managed key is not available on this deployment"),
+        (ManagedSandbox(), "The Factorial Managed Key is not available on this deployment"),
     ],
     ids=["no-template", "no-key"],
 )
@@ -2509,3 +2601,85 @@ async def test_a_refused_credential_is_never_echoed(
         assert put.status_code == 422
         assert sentinel not in put.text
     assert sentinel not in caplog.text
+
+
+async def test_a_claude_api_runtime_is_created_on_the_factorial_claude_key_with_no_key(
+    auth: dict[str, str], async_session: AsyncSession
+) -> None:
+    from orchestrator.settings import ManagedModel, ModelSettings
+
+    lent = ManagedModel(anthropic_api_key=SecretStr("sk-ant-lent"))
+    settings = make_settings().model_copy(update={"model": ModelSettings(managed=lent)})
+    body = {
+        "slug": _slug(),
+        "name": "Lent",
+        "type": "claude_api",
+        "details": {"isolation": "local_cli", "model_key": "managed"},
+    }
+    async with client_for(build_app(settings, async_session)) as client:
+        created = await client.post(ORG_RUNTIMES, headers=auth, json=body)
+    async with client_for(build_app(make_settings(), async_session)) as client:
+        refused = await client.post(ORG_RUNTIMES, headers=auth, json={**body, "slug": _slug()})
+
+    assert created.status_code in (200, 201), created.text
+    assert created.json()["details"]["model_key"] == "managed"
+    assert refused.status_code == 422, refused.text
+
+
+def _lent_settings() -> Settings:
+    from orchestrator.settings import ManagedModel, ModelSettings
+
+    lent = ManagedModel(anthropic_api_key=SecretStr("sk-ant-lent"))
+    return make_settings().model_copy(update={"model": ModelSettings(managed=lent)})
+
+
+async def test_a_claude_key_move_waits_for_live_runs(
+    auth: dict[str, str], async_session: AsyncSession, master_key: None
+) -> None:
+    """A resumed run would spend on the new key while its row counts the old one."""
+    body = {
+        "slug": _slug(),
+        "name": "Lent",
+        "type": "claude_api",
+        "details": {"isolation": "local_cli", "model_key": "managed"},
+    }
+    async with client_for(build_app(_lent_settings(), async_session)) as client:
+        row = (await client.post(ORG_RUNTIMES, headers=auth, json=body)).json()
+        url = f"/api/runtimes/{row['id']}"
+        await client.put(
+            f"{url}/credentials/ANTHROPIC_API_KEY", headers=auth, json={"value": "sk-ant-own"}
+        )
+        await _run_on(async_session, row["id"], status=StepRunStatus.INTERRUPTED)
+        moved = await client.patch(
+            url, headers=auth, json={"details": {"isolation": "local_cli", "model_key": "own"}}
+        )
+        after = (await client.get(url, headers=auth)).json()
+
+    assert moved.status_code == 409, moved.text
+    assert "live step run" in moved.json()["detail"]
+    assert after["details"]["model_key"] == "managed"
+
+
+async def test_a_move_off_the_claude_key_needs_the_runtimes_own_key(
+    auth: dict[str, str], async_session: AsyncSession, master_key: None
+) -> None:
+    body = {
+        "slug": _slug(),
+        "name": "Lent",
+        "type": "claude_api",
+        "details": {"isolation": "local_cli", "model_key": "managed"},
+    }
+    own_details = {"details": {"isolation": "local_cli", "model_key": "own"}}
+    async with client_for(build_app(_lent_settings(), async_session)) as client:
+        row = (await client.post(ORG_RUNTIMES, headers=auth, json=body)).json()
+        url = f"/api/runtimes/{row['id']}"
+        refused = await client.patch(url, headers=auth, json=own_details)
+        await client.put(
+            f"{url}/credentials/ANTHROPIC_API_KEY", headers=auth, json={"value": "sk-ant-own"}
+        )
+        moved = await client.patch(url, headers=auth, json=own_details)
+
+    assert refused.status_code == 422, refused.text
+    assert "Model Provider key" in refused.json()["detail"]
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["details"].get("model_key", "own") == "own"

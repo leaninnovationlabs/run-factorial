@@ -33,8 +33,8 @@ here is explained in `../factorial-simple/`; this README covers only what is dif
 
 ## The steps
 
-Every step works on one branch, `sp/<N>-<slug>`, cut from `main`. The brainstorm step creates it
-and chooses the slug, and each later step continues it. The design and the plan are committed on
+Every step works on one branch, the one the process file names (`sp/{ticket}-{slug}`), cut from
+`main`. The brainstorm step creates it and chooses the slug, and each later step continues it. The design and the plan are committed on
 that branch and merge with the code.
 
 | Step | Agent | Skills | Done when |
@@ -69,7 +69,7 @@ shows `factorial:waiting`. Its comment on the issue says where to go.
 1. Open the ticket's page in the dashboard. A banner leads to the step that waits.
 2. Read the design or the plan in the step's **Files** tab. It shows the files as of the
    session's latest stop at its prompt.
-3. To accept it, press **Approve**, in the footer under the files. Approve is for the commit
+3. To accept it, press **Approve Output**, in the footer under the files. Approve Output is for the commit
    the review shows. If the agent pushed after you looked, the press is refused, so read again
    and approve the new commit.
 4. To ask for changes, answer the agent. While the session is live, type in the run's
@@ -90,7 +90,7 @@ that, the step is redone in a fresh session.
 The prompts describe the work and nothing else: the orchestrator owns labels, assignment,
 promotion, the approval check and the merge. Each prompt keeps the bare prohibition (never
 merge, approve, add labels, or push to `main`), because one shared permission profile makes it
-the only control there is. The brainstorm and plan prompts end their step by asking for review
+the only control there is. The brainstorm, plan and review prompts end their step by asking for review
 and stopping at the prompt, in place of the "do not stop and wait" line the other agents carry.
 Each agent's system prompt keeps the section for a person who types into a run, worded for
 what its step delivers (`docs/bootstrap.md`, "Harden agent prompts against terminal input").

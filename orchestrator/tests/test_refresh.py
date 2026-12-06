@@ -339,32 +339,55 @@ async def test_anything_else_is_a_fleet_wake(payload: str) -> None:
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        (json.dumps({"admit": 3, "issue": "246"}), (3, 246)),
+        (json.dumps({"admit": 3, "issue": "246"}), (3, "246")),
         (json.dumps({"admit": True, "issue": "246"}), None),
         (json.dumps({"admit": 3, "issue": 246}), None),
-        (json.dumps({"admit": 3, "issue": "24a"}), None),
-        (json.dumps({"admit": 3, "issue": "²"}), None),
-        (json.dumps({"admit": 3, "issue": "1" * 13}), None),
+        (json.dumps({"admit": 3, "issue": "24a"}), (3, "24a")),
+        (json.dumps({"admit": 3, "issue": "²"}), (3, "²")),
+        (json.dumps({"admit": 3, "issue": "1" * 13}), (3, "1" * 13)),
         (json.dumps({"admit": 3}), None),
         (json.dumps({"project_id": 1, "repo": "acme/app"}), None),
         ("not json", None),
     ],
 )
 async def test_an_admission_request_names_a_project_and_an_issue(
-    payload: str, expected: tuple[int, int] | None
+    payload: str, expected: tuple[int, str] | None
 ) -> None:
-    """Anything malformed is not an admission request, and so falls through to a fleet wake."""
+    """A payload that is not an admission request falls through to a fleet wake. A key the
+    project's tracker cannot read is still a request: admission refuses it before any read
+    (`test_admission_reads_nothing_for_a_key_its_grammar_refuses`), and no fleet pass runs."""
     assert _requested_admission(payload) == expected
+
+
+@pytest.mark.parametrize(
+    ("issue", "expected"),
+    [
+        ("123", (7, "123")),
+        ("REF-12", (7, "REF-12")),
+        ("x" * 64, (7, "x" * 64)),
+        ("", None),
+        ("a b", None),
+        ("12\n", None),
+        ("\u200b12", None),  # a zero-width space
+        ("x" * 65, None),
+    ],
+)
+async def test_an_admission_wake_takes_a_text_key_and_refuses_junk(
+    issue: str, expected: tuple[int, str] | None
+) -> None:
+    assert _requested_admission(json.dumps({"admit": 7, "issue": issue})) == expected
 
 
 async def test_requests_for_an_issue_merge_and_a_flooded_project_is_capped() -> None:
     """A request past the cap says so: the listener then wakes the fleet, as every such
     delivery did before, rather than leave the issue to the poll interval."""
     admissions = _Admissions()
-    assert admissions.add(3, 246)
-    assert admissions.add(3, 246)
-    queued = [admissions.add(4, n) for n in range(1000, 1000 + 2 * ADMISSION_QUEUE_PER_PROJECT)]
-    assert list(admissions.pending[3]) == [246]
+    assert admissions.add(3, "246")
+    assert admissions.add(3, "246")
+    queued = [
+        admissions.add(4, str(n)) for n in range(1000, 1000 + 2 * ADMISSION_QUEUE_PER_PROJECT)
+    ]
+    assert list(admissions.pending[3]) == ["246"]
     assert len(admissions.pending[4]) == ADMISSION_QUEUE_PER_PROJECT
     assert queued == [True] * ADMISSION_QUEUE_PER_PROJECT + [False] * ADMISSION_QUEUE_PER_PROJECT
     assert admissions.arrived.is_set()
@@ -377,12 +400,12 @@ async def test_a_request_that_lands_mid_check_runs_again_after_it(
     label landed declines it, and if the `labeled` request were folded into that check the issue
     would wait for the fleet pass: the very delay #476 removes."""
     admissions = _Admissions()
-    calls: list[tuple[int, int]] = []
+    calls: list[tuple[int, str]] = []
     first_running = asyncio.Event()
     release_first = asyncio.Event()
 
-    async def check(project_id: int, number: int, *_: Any, **__: Any) -> None:
-        calls.append((project_id, number))
+    async def check(project_id: int, key: str, *_: Any, **__: Any) -> None:
+        calls.append((project_id, key))
         if len(calls) == 1:
             first_running.set()
             await release_first.wait()
@@ -395,9 +418,9 @@ async def test_a_request_that_lands_mid_check_runs_again_after_it(
         )
     )
     try:
-        admissions.add(3, 246)
+        admissions.add(3, "246")
         await asyncio.wait_for(first_running.wait(), timeout=5)
-        admissions.add(3, 246)
+        admissions.add(3, "246")
         release_first.set()
 
         async def checked_twice() -> bool:
@@ -407,7 +430,7 @@ async def test_a_request_that_lands_mid_check_runs_again_after_it(
     finally:
         stopping.set()
         await asyncio.wait_for(serving, timeout=5)
-    assert calls == [(3, 246), (3, 246)]
+    assert calls == [(3, "246"), (3, "246")]
 
 
 async def test_repeat_requests_for_a_ticket_keep_the_newest_time() -> None:
@@ -617,9 +640,9 @@ async def _listener_up(maker: async_sessionmaker[AsyncSession]) -> bool:
 
 
 async def test_a_refresh_reconciles_its_ticket_without_a_fleet_tick(
-    world: World,
-    maker: async_sessionmaker[AsyncSession],
-    migrated_database: str,
+    isolated_world: World,
+    isolated_maker: async_sessionmaker[AsyncSession],
+    isolated_database: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The headline: the run finishes on the fake substrate, a refresh names the ticket, and the
@@ -636,9 +659,9 @@ async def test_a_refresh_reconciles_its_ticket_without_a_fleet_tick(
     stop = asyncio.Event()
     task = asyncio.create_task(
         run_forever(
-            world.deps,
-            sessions=world.sessions,
-            settings=_settings("runner-refresh-e2e", database_url=migrated_database),
+            isolated_world.deps,
+            sessions=isolated_world.sessions,
+            settings=_settings("runner-refresh-e2e", database_url=isolated_database),
             stop=stop,
             install_signal_handlers=False,
         )
@@ -646,18 +669,19 @@ async def test_a_refresh_reconciles_its_ticket_without_a_fleet_tick(
     try:
 
         async def plan_spawned() -> bool:
-            return [run.step_name for run in await step_runs(world)] == ["plan"]
+            return [run.step_name for run in await step_runs(isolated_world)] == ["plan"]
 
         await _until(plan_spawned)  # the startup tick
-        await _until(lambda: _listener_up(maker))
+        await _until(lambda: _listener_up(isolated_maker))
 
-        world.github.deliver_spec(world.issue_number)
-        world.adapter.complete(RunStatus.SUCCEEDED)
-        async with world.sessions() as session:
-            await wake_ticket(session, world.ticket_id)
+        isolated_world.github.deliver_spec(isolated_world.issue_number)
+        isolated_world.adapter.complete(RunStatus.SUCCEEDED)
+        async with isolated_world.sessions() as session:
+            await wake_ticket(session, isolated_world.ticket_id)
 
         async def plan_accepted() -> bool:
-            return [run.status for run in await step_runs(world)] == [StepRunStatus.SUCCEEDED]
+            runs = await step_runs(isolated_world)
+            return [run.status for run in runs] == [StepRunStatus.SUCCEEDED]
 
         await _until(plan_accepted)
         assert ticks == 1
@@ -665,21 +689,21 @@ async def test_a_refresh_reconciles_its_ticket_without_a_fleet_tick(
         stop.set()
         await asyncio.wait_for(task, timeout=10)
 
-    assert (await ticket_row(world)).lease_owner is None
+    assert (await ticket_row(isolated_world)).lease_owner is None
 
 
 async def test_a_webhook_for_a_new_issue_admits_and_starts_it_inside_the_fleet_gap(
-    maker: async_sessionmaker[AsyncSession],
-    migrated_database: str,
+    isolated_maker: async_sessionmaker[AsyncSession],
+    isolated_database: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """#476. Production spaces fleet passes 30 s apart and polls every 30 s, so a fleet wake for
     a new issue saved only a pass's length. The issue's own wake must admit it and spawn its
     first step within seconds, with no second fleet tick."""
-    world = await _build_world(maker, admit=False)
-    async with world.sessions() as session:
+    isolated_world = await _build_world(isolated_maker, admit=False)
+    async with isolated_world.sessions() as session:
         await session.execute(
-            update(Project).where(Project.id == world.project_id).values(active=True)
+            update(Project).where(Project.id == isolated_world.project_id).values(active=True)
         )
     ticks = 0
     real_tick = loop.tick
@@ -691,7 +715,7 @@ async def test_a_webhook_for_a_new_issue_admits_and_starts_it_inside_the_fleet_g
 
     monkeypatch.setattr(loop, "tick", counting_tick)
     settings = Settings(
-        database_url=migrated_database,
+        database_url=isolated_database,
         worker=WorkerSettings(
             poll_interval_seconds=60, min_pass_gap_seconds=30, name="runner-admit", batch_size=50
         ),
@@ -700,28 +724,30 @@ async def test_a_webhook_for_a_new_issue_admits_and_starts_it_inside_the_fleet_g
     # No candidate source: the startup tick lists nothing, so only the wake can admit.
     task = asyncio.create_task(
         run_forever(
-            world.deps,
-            sessions=world.sessions,
+            isolated_world.deps,
+            sessions=isolated_world.sessions,
             settings=settings,
             stop=stop,
             install_signal_handlers=False,
         )
     )
     try:
-        await _until(lambda: _listener_up(maker))
+        await _until(lambda: _listener_up(isolated_maker))
         await _until(lambda: _ticked(ticks))
-        async with world.sessions() as session:
+        async with isolated_world.sessions() as session:
             await wake_admission(
-                session, project_id=world.project_id, issue=str(world.issue_number)
+                session,
+                project_id=isolated_world.project_id,
+                issue=str(isolated_world.issue_number),
             )
 
         async def plan_spawned() -> bool:
-            async with world.sessions() as session:
+            async with isolated_world.sessions() as session:
                 steps = (
                     await session.execute(
                         select(StepRun.step_name)
                         .join(Ticket, Ticket.id == StepRun.ticket_id)
-                        .where(Ticket.project_id == world.project_id)
+                        .where(Ticket.project_id == isolated_world.project_id)
                     )
                 ).scalars()
                 return list(steps) == ["plan"]
@@ -738,9 +764,9 @@ async def _ticked(ticks: int) -> bool:
 
 
 async def test_an_exit_from_the_dashboard_answers_once_the_worker_has_exited_the_ticket(
-    world: World,
-    maker: async_sessionmaker[AsyncSession],
-    migrated_database: str,
+    isolated_world: World,
+    isolated_maker: async_sessionmaker[AsyncSession],
+    isolated_database: str,
     monkeypatch: pytest.MonkeyPatch,
     auth: dict[str, str],
 ) -> None:
@@ -751,9 +777,9 @@ async def test_an_exit_from_the_dashboard_answers_once_the_worker_has_exited_the
     stop = asyncio.Event()
     task = asyncio.create_task(
         run_forever(
-            world.deps,
-            sessions=world.sessions,
-            settings=_settings("runner-exit-e2e", database_url=migrated_database),
+            isolated_world.deps,
+            sessions=isolated_world.sessions,
+            settings=_settings("runner-exit-e2e", database_url=isolated_database),
             stop=stop,
             install_signal_handlers=False,
         )
@@ -761,22 +787,25 @@ async def test_an_exit_from_the_dashboard_answers_once_the_worker_has_exited_the
     try:
 
         async def plan_running() -> bool:
-            return [run.status for run in await step_runs(world)] == [StepRunStatus.RUNNING]
+            runs = await step_runs(isolated_world)
+            return [run.status for run in runs] == [StepRunStatus.RUNNING]
 
         await _until(plan_running)  # the startup tick
-        await _until(lambda: _listener_up(maker))
+        await _until(lambda: _listener_up(isolated_maker))
 
         async with (
-            maker() as session,
+            isolated_maker() as session,
             client_for(build_app(make_settings(), session)) as client,
         ):
-            response = await client.post(f"/api/tickets/{world.ticket_id}/exit", headers=auth)
+            response = await client.post(
+                f"/api/tickets/{isolated_world.ticket_id}/exit", headers=auth
+            )
 
         assert response.status_code == 202
         assert response.json() == {"status": "requested", "landed": True}
-        assert (await ticket_row(world)).status == TicketStatus.EXITED
-        assert [run.status for run in await step_runs(world)] == [StepRunStatus.CANCELLED]
-        assert world.adapter.cancelled
+        assert (await ticket_row(isolated_world)).status == TicketStatus.EXITED
+        assert [run.status for run in await step_runs(isolated_world)] == [StepRunStatus.CANCELLED]
+        assert isolated_world.adapter.cancelled
     finally:
         stop.set()
         await asyncio.wait_for(task, timeout=10)
@@ -798,9 +827,9 @@ async def _listener_pids(maker: async_sessionmaker[AsyncSession]) -> set[int]:
 
 
 async def test_a_killed_listener_reconnects_catches_up_and_serves_refreshes(
-    world: World,
-    maker: async_sessionmaker[AsyncSession],
-    migrated_database: str,
+    isolated_world: World,
+    isolated_maker: async_sessionmaker[AsyncSession],
+    isolated_database: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Postgres restart, or anything else that drops the connection, used to end wakes until
@@ -819,9 +848,9 @@ async def test_a_killed_listener_reconnects_catches_up_and_serves_refreshes(
     stop = asyncio.Event()
     task = asyncio.create_task(
         run_forever(
-            world.deps,
-            sessions=world.sessions,
-            settings=_settings("runner-reconnect", database_url=migrated_database),
+            isolated_world.deps,
+            sessions=isolated_world.sessions,
+            settings=_settings("runner-reconnect", database_url=isolated_database),
             stop=stop,
             install_signal_handlers=False,
         )
@@ -829,16 +858,16 @@ async def test_a_killed_listener_reconnects_catches_up_and_serves_refreshes(
     try:
 
         async def plan_spawned() -> bool:
-            return [run.step_name for run in await step_runs(world)] == ["plan"]
+            return [run.step_name for run in await step_runs(isolated_world)] == ["plan"]
 
         await _until(plan_spawned)
-        await _until(lambda: _listener_up(maker))
-        (killed,) = await _listener_pids(maker)
-        async with maker() as session:
+        await _until(lambda: _listener_up(isolated_maker))
+        (killed,) = await _listener_pids(isolated_maker)
+        async with isolated_maker() as session:
             await session.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": killed})
 
         async def replaced() -> bool:
-            pids = await _listener_pids(maker)
+            pids = await _listener_pids(isolated_maker)
             return bool(pids) and killed not in pids
 
         await _until(replaced)
@@ -848,13 +877,14 @@ async def test_a_killed_listener_reconnects_catches_up_and_serves_refreshes(
 
         await _until(caught_up)
 
-        world.github.deliver_spec(world.issue_number)
-        world.adapter.complete(RunStatus.SUCCEEDED)
-        async with world.sessions() as session:
-            await wake_ticket(session, world.ticket_id)
+        isolated_world.github.deliver_spec(isolated_world.issue_number)
+        isolated_world.adapter.complete(RunStatus.SUCCEEDED)
+        async with isolated_world.sessions() as session:
+            await wake_ticket(session, isolated_world.ticket_id)
 
         async def plan_accepted() -> bool:
-            return [run.status for run in await step_runs(world)] == [StepRunStatus.SUCCEEDED]
+            runs = await step_runs(isolated_world)
+            return [run.status for run in runs] == [StepRunStatus.SUCCEEDED]
 
         await _until(plan_accepted)
         assert ticks == 2
@@ -912,9 +942,9 @@ async def test_a_listener_whose_connection_keeps_dropping_backs_off(
 
 
 async def test_a_burst_of_fleet_wakes_runs_at_most_one_pass_per_gap(
-    world: World,
-    maker: async_sessionmaker[AsyncSession],
-    migrated_database: str,
+    isolated_world: World,
+    isolated_maker: async_sessionmaker[AsyncSession],
+    isolated_database: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every webhook delivery wakes the whole fleet, and each pass reads every ticket from GitHub:
@@ -931,7 +961,7 @@ async def test_a_burst_of_fleet_wakes_runs_at_most_one_pass_per_gap(
 
     monkeypatch.setattr(loop, "tick", timed_tick)
     settings = Settings(
-        database_url=migrated_database,
+        database_url=isolated_database,
         worker=WorkerSettings(
             poll_interval_seconds=60, min_pass_gap_seconds=gap, name="runner-burst", batch_size=50
         ),
@@ -939,18 +969,18 @@ async def test_a_burst_of_fleet_wakes_runs_at_most_one_pass_per_gap(
     stop = asyncio.Event()
     task = asyncio.create_task(
         run_forever(
-            world.deps,
-            sessions=world.sessions,
+            isolated_world.deps,
+            sessions=isolated_world.sessions,
             settings=settings,
             stop=stop,
             install_signal_handlers=False,
         )
     )
     try:
-        await _until(lambda: _listener_up(maker))
+        await _until(lambda: _listener_up(isolated_maker))
         for _ in range(10):
-            async with world.sessions() as session:
-                await wake_fleet(session, repo=world.repo)
+            async with isolated_world.sessions() as session:
+                await wake_fleet(session, repo=isolated_world.repo)
             await asyncio.sleep(0.02)
         await asyncio.sleep(3 * gap)
     finally:

@@ -1,16 +1,20 @@
 """A step's declared files in the loop (tech-stack decision 71): the spawn records where the step's
-branches stood, and when the run ends the worker records every file the step changed there."""
+branches stood, the worker records every file the step changed there each time a working run's
+branch moves, and again when the run ends."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from orchestrator.config import ProcessConfig
+from orchestrator.adapters.display import GITHUB_DISPLAY, GITLAB_DISPLAY, HostDisplay
+from orchestrator.config import AgentStep, ProcessConfig
 from orchestrator.db.models import StepRunStatus
 from orchestrator.events import EventType, append
 from orchestrator.events.outputs import heads_by_name
@@ -18,7 +22,14 @@ from orchestrator.github import BranchState, TreeEntry
 from orchestrator.github.contents import COMPARE_FILES_MAX, ContentsNotFound
 from orchestrator.worker.outputs import FOOTPRINT_MAX, _capped
 from runtime.contract import Artifact, ArtifactKind, RunStatus, ShownFile
-from tests.reconcile_world import _build_world, _process, event_rows, run_tick, step_runs
+from tests.reconcile_world import (
+    _build_world,
+    _process,
+    event_rows,
+    name_forge,
+    run_tick,
+    step_runs,
+)
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
 
@@ -174,6 +185,14 @@ async def _outputs(world: Any) -> list[tuple[int | None, dict[str, Any]]]:
         (event.step_run_id, event.details)
         for event in await event_rows(world)
         if event.type == EventType.RUN_OUTPUTS_OBSERVED
+    ]
+
+
+async def _progress(world: Any) -> list[dict[str, Any]]:
+    return [
+        event.details
+        for event in await event_rows(world)
+        if event.type == EventType.RUN_OUTPUTS_PROGRESS
     ]
 
 
@@ -400,11 +419,13 @@ async def test_a_github_error_is_retried_on_a_later_tick(
     assert details["status"] == "observed"
 
 
+@pytest.mark.parametrize("display", [GITHUB_DISPLAY, GITLAB_DISPLAY], ids=["github", "gitlab"])
 async def test_a_look_up_still_failing_when_the_next_attempt_exists_is_given_up(
-    maker: async_sessionmaker[AsyncSession],
+    maker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, display: HostDisplay
 ) -> None:
     """By then the branch may hold the newer attempt's push: a late look-up could credit the older
     run with the newer one's files."""
+    name_forge(monkeypatch, display)
     world = await _filed_world(maker)
     await run_tick(world)
     world.github.push_commit("spec/12-widget", "s1", {SPEC: "b1"}, parent="m0")
@@ -419,7 +440,7 @@ async def test_a_look_up_still_failing_when_the_next_attempt_exists_is_given_up(
         "step": "plan",
         "attempt": 1,
         "status": "lookup_failed",
-        "reason": "GitHub could not be read before the step's next attempt started",
+        "reason": f"{display.name} could not be read before the step's next attempt started",
     }
 
 
@@ -530,3 +551,101 @@ def test_a_full_record_keeps_a_patterns_matches_before_undeclared_files() -> Non
 def test_a_record_under_the_limit_keeps_every_path() -> None:
     paths = ["a.txt", "reports/12/a.html"]
     assert _capped(paths, set(), ["reports/12/*.html"]) == paths
+
+
+# ------------------------------------------------------------------- while the run works
+
+
+async def test_a_running_run_of_a_step_that_declares_files_is_recorded_again_when_its_branch_moves(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _filed_world(maker)
+    await run_tick(world)
+    world.github.push_commit("spec/12-widget", "s1", {PLAN: "b1"}, parent="m0")
+    await run_tick(world)
+    # The fake compares a commit with its parent only: s2 is read against main.
+    world.github.push_commit("spec/12-widget", "s2", {PLAN: "b2"}, parent="m0")
+    await run_tick(world)
+
+    (run,) = await step_runs(world)
+    assert run.status == StepRunStatus.RUNNING
+    assert await _outputs(world) == []
+    records = await _progress(world)
+    assert [details["commit"] for details in records] == ["s1", "s2"]
+    assert records[-1]["files"] == [_file(PLAN, "b2", True)]
+
+
+async def test_a_running_run_whose_branch_did_not_move_records_nothing_new(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _filed_world(maker)
+    await run_tick(world)
+    world.github.push_commit("spec/12-widget", "s1", {PLAN: "b1"}, parent="m0")
+    await run_tick(world)
+    await run_tick(world)
+
+    assert [details["commit"] for details in await _progress(world)] == ["s1"]
+
+
+async def test_a_running_run_is_not_recorded_until_its_branch_leaves_its_spawn_head(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Before the run pushes, a record would show every declared file as missing."""
+    world = await _filed_world(maker)
+    world.github.push_commit("spec/12-widget", "s1", {SPEC: "b1"}, parent="m0")
+    await run_tick(world)  # spawns with the branch at s1
+    await run_tick(world)
+    assert await _progress(world) == []
+
+    world.github.push_commit("spec/12-widget", "s2", {PLAN: "b2"}, parent="s1")
+    await run_tick(world)
+
+    assert [details["commit"] for details in await _progress(world)] == ["s2"]
+
+
+async def test_an_end_whose_look_up_failed_after_a_mid_run_record_is_asked_again(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _filed_world(maker)
+    await run_tick(world)
+    world.github.push_commit("spec/12-widget", "s1", {PLAN: "b1"}, parent="m0")
+    await run_tick(world)
+    world.github.push_commit("spec/12-widget", "s2", {SPEC: "b2"}, parent="s1")
+    world.github.compare_error = RuntimeError("GitHub is down")
+
+    await _end(world)
+    assert await _outputs(world) == []
+
+    world.github.compare_error = None
+    await run_tick(world)
+    await run_tick(world)  # the end is recorded once
+
+    assert [details["commit"] for _, details in await _outputs(world)] == ["s2"]
+    assert [details["commit"] for details in await _progress(world)] == ["s1"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/samples/factorial-superpowers/processes/process-superpowers.yaml",
+        "orchestrator/src/orchestrator/config/scaffold/templates/process-templates/superpowers/"
+        "processes/process-superpowers.yaml",
+    ],
+)
+async def test_the_sample_and_the_scaffold_superpowers_configs_show_the_plan_on_build_and_review(
+    path: str,
+) -> None:
+    config = ProcessConfig.model_validate(
+        yaml.safe_load((Path(__file__).parents[2] / path).read_text())
+    )
+    plan = {"path": "docs/superpowers/plans/{ticket}-{slug}-plan.md", "label": "Plan"}
+    steps = {step.name: step for step in config.steps}
+    build, review = steps["build"], steps["review"]
+    assert isinstance(build, AgentStep) and build.preview is not None
+    assert [item.model_dump(include={"path", "label"}) for item in build.preview.files] == [plan]
+    assert isinstance(review, AgentStep) and review.preview is not None
+    changed = {"path": "**/*", "label": "Changed"}
+    assert [item.model_dump(include={"path", "label"}) for item in review.preview.files] == [
+        plan,
+        changed,
+    ]

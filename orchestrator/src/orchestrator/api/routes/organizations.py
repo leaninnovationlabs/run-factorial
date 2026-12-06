@@ -12,6 +12,7 @@ record who made them.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import ColumnElement, func, select
@@ -40,6 +41,8 @@ from orchestrator.api.schemas import (
 )
 from orchestrator.api.services import membership
 from orchestrator.db.models import Organization, PermissionRecord, Project, Runtime
+from orchestrator.factorial.managed_runtime import REMOVED_KEY
+from orchestrator.plans import load_plans
 from orchestrator.settings import APP_PREFIX, Settings
 
 __all__ = ["router"]
@@ -47,6 +50,7 @@ __all__ = ["router"]
 router = APIRouter(tags=["organizations"])
 
 _IN_ORG = [Depends(organization_path)]
+_SERVER_OWNED: Final = {REMOVED_KEY}
 
 
 def _require_multi_org(settings: Settings) -> None:
@@ -73,6 +77,8 @@ async def _out(
     roles: dict[int, str | None] | None = None,
 ) -> list[OrganizationOut]:
     managed = settings.runtime.e2b.managed
+    plans = load_plans(settings)
+    now = datetime.now(UTC)
     rows = await session.execute(
         select(Organization, _count(Project), _count(Runtime))
         .where(*where)
@@ -91,8 +97,17 @@ async def _out(
             updated_at=organization.updated_at,
             role=(roles or {}).get(organization.id),
             managed_sandbox_limit=(
-                None if managed.api_key is None else managed.limit_for(organization.slug)
+                None
+                if managed.api_key is None
+                else plans.starts(organization, managed, now=now)
             ),
+            managed_weekly_hours=(
+                None
+                if managed.api_key is None
+                else plans.hours(organization, managed, now=now)
+            ),
+            free_compute=organization.free_compute,
+            **plans.organization_fields(organization, now=now),
         )
         for organization, projects, runtimes in rows.all()
     ]
@@ -140,6 +155,8 @@ async def create_organization(
         name=body.name,
         slug=body.slug,
         setup_token=bool(settings.auth.bootstrap_token.get_secret_value()),
+        plans=load_plans(settings),
+        settings=settings,
     )
     out = await _one(session, settings, organization, caller)
     await session.commit()
@@ -189,7 +206,8 @@ async def update_organization_settings(
     organization: OrganizationDep,
     principal: PrincipalDep,
 ) -> OrganizationSettings:
-    organization.settings = {**organization.settings, **body.model_dump(exclude_unset=True)}
+    written = body.model_dump(exclude_unset=True, exclude=_SERVER_OWNED)
+    organization.settings = {**organization.settings, **written}
     organization.updated_by = principal
     await session.commit()
     return OrganizationSettings.model_validate(organization.settings)

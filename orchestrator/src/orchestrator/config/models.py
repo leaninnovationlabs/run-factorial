@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from fnmatch import fnmatchcase
 from typing import Annotated, Any, Final, Literal, Self, get_args
@@ -40,7 +40,7 @@ from orchestrator.config.conditions import (
     Not,
     awaits_review,
 )
-from orchestrator.config.templates import globbed, placeholders
+from orchestrator.config.templates import KNOWN_PLACEHOLDERS, expand, globbed, placeholders
 from runtime.contract import CONTROL_PLANE_PORT
 
 # --------------------------------------------------------------------------- spec version
@@ -554,7 +554,9 @@ class GateConflict(Outcome):
 class Gate(_CamelBase):
     """Every gate control lives here: what is gated, and what happens (design.md §4)."""
 
-    type: Literal["pr_approval"]
+    #: `merge` advances on any merge of the pick and ignores approvals, for a token project
+    #: whose one person cannot approve their own PR (tech-stack decision 98).
+    type: Literal["pr_approval", "merge"]
     pr: PrRef
     approvers: tuple[str, ...] = ()
     #: Unset in every snapshot pinned before the key existed, which keeps their meaning. Once set,
@@ -602,6 +604,10 @@ class CheckStep(_CamelBase):
 
 
 Step = Annotated[AgentStep | GateStep | ActionStep | CheckStep, Field(discriminator="kind")]
+STEP_KINDS: Final[tuple[str, ...]] = tuple(
+    get_args(m.model_fields["kind"].annotation)[0]
+    for m in (AgentStep, GateStep, ActionStep, CheckStep)
+)
 
 
 # --------------------------------------------------------------------------- process
@@ -627,6 +633,23 @@ class Terminal(_CamelBase):
     actions: TerminalActions = TerminalActions()
 
 
+#: A path into a config file's YAML: keys, and list indexes, in order.
+ConfigLoc = tuple[str | int, ...]
+
+
+class GraphProblems(ValueError):
+    """`ProcessConfig._check_graph`'s problems, each with the path to what it is about.
+
+    Pydantic keeps a validator's exception in the error's `ctx`, which is how the loader gives
+    each problem its own place in the file. The text is the one run of sentences the check has
+    always raised.
+    """
+
+    def __init__(self, problems: Sequence[tuple[ConfigLoc, str]]) -> None:
+        self.problems = tuple(problems)
+        super().__init__(" ".join(message for _, message in self.problems))
+
+
 class ProcessConfig(_CamelBase):
     """A parsed process file. A ticket pins one snapshot at admission and keeps it until done;
     the snapshot is identified by the commit it was read from, never by a number in the file."""
@@ -650,9 +673,54 @@ class ProcessConfig(_CamelBase):
     #: this file selects, the registry row in Postgres defines). Absent means the deployment
     #: default, so every snapshot pinned before the field existed keeps its meaning.
     runtime: str | None = None
+    #: Inlined into every string under entry, steps and terminal at parse time, so nothing
+    #: downstream (slug resolution, lint, predicates) ever sees a `{var}`. Built-ins stay literal.
+    #: Never in a snapshot: an older build refuses the key, and rollback quarantines (decision 31).
+    vars: dict[str, str] = Field(default_factory=dict, exclude=True)
     entry: Entry
     steps: tuple[Step, ...] = Field(min_length=1)
     terminal: Terminal
+
+    @model_validator(mode="before")
+    @classmethod
+    def _inline_vars(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or not data.get("vars"):
+            return data
+        declared = data["vars"]
+        if not isinstance(declared, dict):
+            return data
+        for name, value in declared.items():
+            if not isinstance(name, str) or not name.isidentifier():
+                raise ValueError(f"vars: {name!r} is not a name. Use letters, digits and _.")
+            if name in KNOWN_PLACEHOLDERS or name == "roles":
+                raise ValueError(
+                    f"vars: {name!r} is a placeholder Factorial supplies. Choose another name."
+                )
+            if not isinstance(value, str):
+                continue
+            nested = [p for p in placeholders(value) if p in declared]
+            if nested:
+                raise ValueError(
+                    f"vars.{name} uses {{{nested[0]}}}. A var cannot reference another var; "
+                    "write its value in full."
+                )
+        values = {k: v for k, v in declared.items() if isinstance(v, str)}
+
+        def inline(node: Any) -> Any:
+            if isinstance(node, str):
+                return expand(node, values)
+            if isinstance(node, dict):
+                return {k: inline(v) for k, v in node.items()}
+            if isinstance(node, list | tuple):
+                return [inline(v) for v in node]
+            return node
+
+        return {
+            **data,
+            **{key: inline(data[key]) for key in ("entry", "steps", "terminal") if key in data},
+            # Inlined, they are spent; only a value the field refuses stays, to be refused.
+            "vars": {k: v for k, v in declared.items() if k not in values},
+        }
 
     @property
     def step_names(self) -> tuple[str, ...]:
@@ -711,125 +779,195 @@ class ProcessConfig(_CamelBase):
     @model_validator(mode="after")
     def _check_graph(self) -> Self:
         """Every pointer resolves, names are unique, and the terminal step is reachable."""
-        problems: list[str] = []
+        problems: list[tuple[ConfigLoc, str]] = []
 
         by_name: dict[str, AgentStep | GateStep | ActionStep | CheckStep] = {}
-        for step in self.steps:
+        for index, step in enumerate(self.steps):
             if step.name in by_name:
-                problems.append(f"Duplicate step name {step.name!r}.")
+                problems.append((("steps", index, "name"), f"Duplicate step name {step.name!r}."))
             by_name[step.name] = step
 
         if self.terminal.step in by_name:
             problems.append(
-                f"Terminal step {self.terminal.step!r} also appears in steps[]. The terminal "
-                "step is virtual and must have its own name."
+                (
+                    ("terminal", "step"),
+                    f"Terminal step {self.terminal.step!r} also appears in steps[]. The terminal "
+                    "step is virtual and must have its own name.",
+                )
             )
         targets = set(by_name) | {self.terminal.step}
 
         if self.entry.step not in by_name:
-            problems.append(f"entry.step {self.entry.step!r} is not a step.")
+            problems.append((("entry", "step"), f"entry.step {self.entry.step!r} is not a step."))
 
         problems.extend(_review_placement_problems(self.entry.when, self.steps))
 
-        for step in self.steps:
+        for index, step in enumerate(self.steps):
+            at: ConfigLoc = ("steps", index)
             if step.next not in targets:
-                problems.append(f"Step {step.name!r}: next {step.next!r} is not a step.")
+                problems.append(
+                    ((*at, "next"), f"Step {step.name!r}: next {step.next!r} is not a step.")
+                )
             if isinstance(step, GateStep) and step.gate.on_reject is not None:
                 rerun = step.gate.on_reject.rerun_step
                 if rerun not in by_name:
                     problems.append(
-                        f"Step {step.name!r}: gate.onReject.rerunStep {rerun!r} is not a step."
+                        (
+                            (*at, "gate", "onReject", "rerunStep"),
+                            f"Step {step.name!r}: gate.onReject.rerunStep {rerun!r} is not a step.",
+                        )
                     )
-            if isinstance(step, GateStep) and step.gate.on_conflict is not None:
+            if isinstance(step, GateStep) and step.gate.type == "merge":
+                if step.gate.on_approve.merge:
+                    problems.append(
+                        (
+                            (*at, "gate", "onApprove", "merge"),
+                            f"Step {step.name!r}: a gate of type: merge cannot set "
+                            "gate.onApprove.merge: true. A person merges the pull request.",
+                        )
+                    )
+                if step.gate.on_conflict is not None:
+                    problems.append(
+                        (
+                            (*at, "gate", "onConflict"),
+                            f"Step {step.name!r}: a gate of type: merge cannot set "
+                            "gate.onConflict. The gate makes no merge to conflict.",
+                        )
+                    )
+            elif isinstance(step, GateStep) and step.gate.on_conflict is not None:
                 conflict = step.gate.on_conflict.rerun_step
                 if not step.gate.on_approve.merge:
                     problems.append(
-                        f"Step {step.name!r}: gate.onConflict needs gate.onApprove.merge: true. "
-                        "A gate that does not merge has no merge to conflict."
+                        (
+                            (*at, "gate", "onConflict"),
+                            f"Step {step.name!r}: gate.onConflict needs gate.onApprove.merge: "
+                            "true. A gate that does not merge has no merge to conflict.",
+                        )
                     )
                 if not isinstance(by_name.get(conflict), AgentStep):
                     problems.append(
-                        f"Step {step.name!r}: gate.onConflict.rerunStep {conflict!r} is not an "
-                        "agent step."
+                        (
+                            (*at, "gate", "onConflict", "rerunStep"),
+                            f"Step {step.name!r}: gate.onConflict.rerunStep {conflict!r} is not "
+                            "an agent step.",
+                        )
                     )
             preview = None if isinstance(step, GateStep) else step.preview
             if preview is not None and preview.review_gate is not None:
-                problems.extend(_review_gate_problems(step.name, preview.review_gate, by_name))
+                problems.extend(
+                    ((*at, "preview", "reviewGate"), problem)
+                    for problem in _review_gate_problems(step.name, preview.review_gate, by_name)
+                )
             if preview is not None and preview.services and not isinstance(step, AgentStep):
                 problems.append(
-                    f"Step {step.name!r}: preview.services needs an agent step. An action or "
-                    "check step has no sandbox to serve from."
+                    (
+                        (*at, "preview", "services"),
+                        f"Step {step.name!r}: preview.services needs an agent step. An action or "
+                        "check step has no sandbox to serve from.",
+                    )
                 )
             if preview is not None and preview.page is not None:
                 if not isinstance(step, AgentStep):
                     problems.append(
-                        f"Step {step.name!r}: preview.page needs an agent step, because only an "
-                        "agent pushes a page."
+                        (
+                            (*at, "preview", "page"),
+                            f"Step {step.name!r}: preview.page needs an agent step, because only "
+                            "an agent pushes a page.",
+                        )
                     )
                 elif preview.page.branch == step.workspace.base:
                     problems.append(
-                        f"Step {step.name!r}: preview.page.branch must not be workspace.base "
-                        f"{step.workspace.base!r}. A page never goes to the branch that work "
-                        "merges into."
+                        (
+                            (*at, "preview", "page", "branch"),
+                            f"Step {step.name!r}: preview.page.branch must not be workspace.base "
+                            f"{step.workspace.base!r}. A page never goes to the branch that work "
+                            "merges into.",
+                        )
                     )
                 elif preview.page.branch == step.workspace.branch:
                     problems.append(
-                        f"Step {step.name!r}: preview.page.branch {preview.page.branch!r} is the "
-                        "step's own workspace.branch. A page lives on a branch of its own and "
-                        "never merges."
+                        (
+                            (*at, "preview", "page", "branch"),
+                            f"Step {step.name!r}: preview.page.branch {preview.page.branch!r} is "
+                            "the step's own workspace.branch. A page lives on a branch of its own "
+                            "and never merges.",
+                        )
                     )
                 else:
-                    problems.extend(_page_branch_overlaps(step, preview.page.branch, by_name))
+                    problems.extend(
+                        ((*at, "preview", "page", "branch"), problem)
+                        for problem in _page_branch_overlaps(step, preview.page.branch, by_name)
+                    )
             if preview is not None and preview.files:
                 if not isinstance(step, AgentStep):
                     problems.append(
-                        f"Step {step.name!r}: preview.files needs an agent step, because only "
-                        "an agent run's branch is read."
+                        (
+                            (*at, "preview", "files"),
+                            f"Step {step.name!r}: preview.files needs an agent step, because only "
+                            "an agent run's branch is read.",
+                        )
                     )
                 elif "{ticket}" not in step.workspace.branch:
                     problems.append(
-                        f"Step {step.name!r}: preview.files needs {{ticket}} in "
-                        "workspace.branch. Without it, the branch could be another ticket's."
+                        (
+                            (*at, "workspace", "branch"),
+                            f"Step {step.name!r}: preview.files needs {{ticket}} in "
+                            "workspace.branch. Without it, the branch could be another ticket's.",
+                        )
                     )
 
         if not problems:
             reached = _reachable(by_name, self.entry.step)
             if self.terminal.step not in reached:
                 problems.append(
-                    f"Terminal step {self.terminal.step!r} is unreachable from entry step "
-                    f"{self.entry.step!r}."
+                    (
+                        ("terminal", "step"),
+                        f"Terminal step {self.terminal.step!r} is unreachable from entry step "
+                        f"{self.entry.step!r}.",
+                    )
                 )
             orphans = sorted(set(by_name) - reached)
             if orphans:
+                first = next(i for i, step in enumerate(self.steps) if step.name == orphans[0])
                 problems.append(
-                    f"Step(s) {', '.join(repr(n) for n in orphans)} are unreachable from entry "
-                    f"step {self.entry.step!r}."
+                    (
+                        ("steps", first),
+                        f"Step(s) {', '.join(repr(n) for n in orphans)} are unreachable from "
+                        f"entry step {self.entry.step!r}.",
+                    )
                 )
 
         if problems:
-            raise ValueError(" ".join(problems))
+            raise GraphProblems(problems)
         return self
 
 
 def _review_placement_problems(
     entry_when: Condition, steps: tuple[AgentStep | GateStep | ActionStep | CheckStep, ...]
-) -> list[str]:
+) -> list[tuple[ConfigLoc, str]]:
     """`request_approval()` is fed its approval only when an agent step's run is accepted, so
     anywhere else it reads false for ever, and under `not` an approval would fail the run."""
-    places = ["entry.when"] if awaits_review(entry_when) else []
-    for step in steps:
+    places: list[tuple[ConfigLoc, str]] = []
+    if awaits_review(entry_when):
+        places.append((("entry", "when"), "entry.when"))
+    for index, step in enumerate(steps):
+        field: str | None = None
         if isinstance(step, AgentStep):
-            misplaced = awaits_review(step.preconditions) or _negates_review(step.postconditions)
-        elif isinstance(step, CheckStep):
-            misplaced = awaits_review(step.conditions)
-        else:
-            misplaced = False
-        if misplaced:
-            places.append(f"Step {step.name!r}")
+            if awaits_review(step.preconditions):
+                field = "preconditions"
+            elif _negates_review(step.postconditions):
+                field = "postconditions"
+        elif isinstance(step, CheckStep) and awaits_review(step.conditions):
+            field = "conditions"
+        if field is not None:
+            places.append((("steps", index, field), f"Step {step.name!r}"))
     return [
-        f"{where}: {REVIEW_PREDICATE}() may appear only in an agent step's postconditions, "
-        "and never under not."
-        for where in places
+        (
+            loc,
+            f"{where}: {REVIEW_PREDICATE}() may appear only in an agent step's postconditions, "
+            "and never under not.",
+        )
+        for loc, where in places
     ]
 
 
@@ -1069,11 +1207,11 @@ class McpTools(_Base):
 
 
 class McpServerManifest(_Base):
-    """A parsed `.factorial/mcp/<name>.yaml` (or an agent-local `mcp/<name>.yaml`).
+    """One MCP server: an entry of `.factorial/.mcp.json`, mapped by `loader.parse_mcp_json`,
+    or a legacy `mcp/<name>.yaml` that a pinned snapshot still reads.
 
     Runtime-neutral like `agent.yaml`: what the server is, never how a substrate wires it up.
-    The file stem must equal `name` (checked by both `loader` and `factorial.source`) — that name is
-    what an agent references and what the tool prefix is built from.
+    `name` is what an agent references and what the tool prefix is built from.
     """
 
     spec_version: SpecVersion = Field(alias="specVersion")
@@ -1137,11 +1275,81 @@ class McpServerManifest(_Base):
         return tuple(seen)
 
 
+class McpJsonExtras(_Base):
+    """The `"factorial"` key of one `.mcp.json` server entry: what the standard shape has no
+    place for. Other tools that read the file ignore the key."""
+
+    description: str | None = None
+    secrets: tuple[SecretDecl, ...] = ()
+    #: `fnmatch` patterns, as `McpTools.allow`.
+    tools: tuple[str, ...] = ()
+    required: bool = True
+
+
+class McpJsonServer(_Base):
+    """One entry under `mcpServers`, in the shape Claude Code and other clients read: stdio is
+    `{command, args, env}` with no `type` or `type: "stdio"`, http is `{type, url, headers}`."""
+
+    type: Literal["stdio", "http", "sse"] | None = None
+    command: str | None = None
+    args: tuple[str, ...] | None = None
+    env: dict[str, str] | None = None
+    url: str | None = None
+    headers: dict[str, str] | None = None
+    factorial: McpJsonExtras = McpJsonExtras()
+
+    def manifest_data(self, name: str) -> dict[str, Any]:
+        """This entry as `McpServerManifest` input, so one validator judges both layouts."""
+        transport = self.type or "stdio"
+        extras = self.factorial
+        data: dict[str, Any] = {
+            "specVersion": "factorial/v1",
+            "kind": "McpServer",
+            "name": name,
+            "description": extras.description,
+            "transport": transport,
+            "secrets": [decl.model_dump(exclude_none=True) for decl in extras.secrets],
+            "tools": {"allow": list(extras.tools)},
+            "required": extras.required,
+        }
+        stdio = {
+            key: value
+            for key, value in (("command", self.command), ("args", self.args), ("env", self.env))
+            if value is not None
+        }
+        http = {
+            key: value for key, value in (("url", self.url), ("headers", self.headers))
+            if value is not None
+        }
+        if transport == "stdio":
+            if http:
+                raise ValueError(
+                    f"{', '.join(sorted(http))} apply to an http server; set `type` to \"http\"."
+                )
+            data["stdio"] = stdio
+        else:
+            if stdio:
+                raise ValueError(
+                    f"{', '.join(sorted(stdio))} apply to a stdio server, and `type` is "
+                    f"{transport!r}."
+                )
+            data["http"] = http
+        return data
+
+
+class McpJsonFile(_Base):
+    """`.factorial/.mcp.json`: every MCP server the repo defines. An agent picks from it by name
+    in its `mcp:` list."""
+
+    mcp_servers: dict[str, McpJsonServer] = Field(alias="mcpServers")
+
+
 class McpRefs(_Base):
-    """Which servers an agent gets, by name — the same local/shared split as `skills:`.
+    """The legacy `mcp: {local, shared}` selection, read only from a pinned snapshot that
+    predates `.mcp.json` (tech-stack decision 116). New config refuses it (`loader`).
 
     Names only: narrowing tools per agent would put one policy in two files that can disagree,
-    so a server needing a different tool set is a different server file.
+    so a server needing a different tool set is a different server.
     """
 
     local: tuple[str, ...] = ()  # from this agent's mcp/ directory
@@ -1162,8 +1370,9 @@ class AgentManifest(_Base):
     description: str | None = None
     prompts: Prompts
     skills: Skills = Skills()
-    #: MCP servers this agent may call, by name (design.md §7.5). Absent means none.
-    mcp: McpRefs = McpRefs()
+    #: MCP servers this agent may call, by name from `.factorial/.mcp.json` (design.md §7.5).
+    #: Absent means none. The mapping form is the legacy layout, kept for pinned snapshots.
+    mcp: tuple[str, ...] | McpRefs = ()
     model: str = Field(min_length=1)
     limits: Limits
     secrets: tuple[SecretDecl, ...] = ()
@@ -1174,6 +1383,21 @@ class AgentManifest(_Base):
     #: Ignored: the process's Runtime says which CLI runs the agent. Accepted so a manifest that
     #: still has the block parses.
     runtime: Any = Field(default=None, exclude=True)
+
+    @property
+    def mcp_names(self) -> tuple[str, ...]:
+        """Every server this agent selects, whichever form `mcp:` takes."""
+        if isinstance(self.mcp, McpRefs):
+            return (*self.mcp.local, *self.mcp.shared)
+        return self.mcp
+
+    @model_validator(mode="after")
+    def _check_mcp_unique(self) -> Self:
+        if not isinstance(self.mcp, McpRefs):
+            repeated = sorted({name for name in self.mcp if self.mcp.count(name) > 1})
+            if repeated:
+                raise ValueError(f"mcp lists {', '.join(repeated)} more than once.")
+        return self
 
     @model_validator(mode="after")
     def _check_model_id(self) -> Self:

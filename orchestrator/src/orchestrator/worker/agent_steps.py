@@ -12,14 +12,18 @@ from typing import Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.labels import LABEL_BLOCKED
+from orchestrator.adapters.registry import tracker_kind_for
 from orchestrator.config import (
     AgentStep,
     expand,
+    expand_prompt,
 )
 from orchestrator.config.conditions import awaits_review
 from orchestrator.db.models import (
     Event,
     Organization,
+    Project,
     Runtime,
     StepKind,
     StepRun,
@@ -42,12 +46,14 @@ from orchestrator.factorial.runtimes import (
     bedrock_model_of,
     declared_kind_for,
     isolation_of,
+    model_key_of,
     requires_stored_credential,
     row_registry_kind,
     sandbox_key_of,
 )
 from orchestrator.factorial.sandbox_team import SandboxTeam, managed_gap
-from orchestrator.github import LABEL_BLOCKED
+from orchestrator.forge.host import GITHUB_ORIGIN, ForgeHost, forge_host
+from orchestrator.github.client import ConnectionRefused
 from orchestrator.github.state import CommentState, Mergeability
 from orchestrator.predicates import Unmet, evaluate
 from orchestrator.worker.acceptance import (
@@ -73,7 +79,6 @@ from orchestrator.worker.inputs import (
     ResolvedInputs,
     RetryBriefing,
     _resolve_inputs,
-    release_run_credential,
     run_secrets,
     sandbox_delivery,
 )
@@ -96,8 +101,15 @@ from orchestrator.worker.rework import (
     conflict_fix_instructions,
     conflict_window,
 )
+from orchestrator.worker.run_credentials import release_run_credentials
 from orchestrator.worker.runtime_adapters import RuntimeRefused, workspace_key
-from orchestrator.worker.sandbox_limit import LimitReached, note_sandbox_limit_waiting
+from orchestrator.worker.sandbox_limit import (
+    BILLING_HOLD,
+    LimitReached,
+    credit_exhausted,
+    credit_hold,
+    note_sandbox_limit_waiting,
+)
 from orchestrator.worker.sessions import _active_since, _poll_session, _spoken, _terminal
 from orchestrator.worker.templates import _expected_artifacts
 from orchestrator.worker.tick_context import (
@@ -118,10 +130,12 @@ from orchestrator.worker.tick_context import (
     _timeout,
     note_next_step_waiting,
 )
+from orchestrator.worker.ticket_access import run_prompt_values
 from runtime.contract import (
     AgentPrompts,
     AgentRuntimeError,
     AgentSkill,
+    ForgeTarget,
     McpServerSpec,
     McpTransport,
     NoBranchHeld,
@@ -266,8 +280,8 @@ async def _start_attempt(
             extra_inputs=(briefing.failure,) if briefing is not None else (),
             fix=fix,
         )
-    except (LeaseLost, AgentRuntimeError):
-        await release_run_credential(tick, run.id)
+    except (LeaseLost, AgentRuntimeError, ConnectionRefused):
+        await release_run_credentials(tick, run.id)
         # A structural guard, not a note. Both are `RuntimeError` subclasses, so without this the
         # bare `RuntimeError` in `_PERMANENT_CONFIG_ERRORS` is protected only by call-site
         # ordering — a future reorder (a lease renewal inside `_build_run_spec`, a helper that
@@ -287,7 +301,7 @@ async def _start_attempt(
         await _fail_permanently(tick, step, run, exc)
         return run
     except Exception:
-        await release_run_credential(tick, run.id)
+        await release_run_credentials(tick, run.id)
         raise
     # The one write site that knows `runtime_kind`: the resolved agent's manifest, already folded
     # into `RunSpec.runtime_options`. A gate, action or check row leaves it NULL.
@@ -298,6 +312,10 @@ async def _start_attempt(
     runtime = placement.runtime
     # Stamped before the spawn so every later verb's `adapter_for_run` keys off the same column.
     run.runtime_id = runtime.id
+    if placement.isolation == "e2b":
+        run.sandbox_key = sandbox_key_of(runtime.details)
+    if runtime.type == "claude_api":
+        run.model_key = model_key_of(runtime.details)
 
     # Decision 41: an ownership assertion immediately before the blocking call, NOT a horizon
     # restart for the spawn about to happen — `leases._expires_in` computes Postgres `now()`, the
@@ -375,7 +393,7 @@ async def _start_attempt(
             spec = fresh
             handle = await adapter.spawn(spec)
     except SpawnError as exc:
-        await release_run_credential(tick, run.id)
+        await release_run_credentials(tick, run.id)
         if not _permanent_spawn(exc):
             raise
         # `run` is flushed inside the SAVEPOINT above, so failing it here keeps it: the row, both
@@ -384,7 +402,7 @@ async def _start_attempt(
         await _fail_permanently(tick, step, run, exc)
         return run
     except Exception:
-        await release_run_credential(tick, run.id)
+        await release_run_credentials(tick, run.id)
         raise
     # First, before anything that can still raise: from here a rollback erases the only record
     # of a live run, and the pass's settle cancels it (decision 87).
@@ -682,9 +700,12 @@ async def _build_run_spec(
         raise placement.refused
     adapter = placement.adapter
     assert adapter is not None
+    # Asked again where the spawn is decided: `_spawn_refusal` passes a placement it never saw.
+    if placement.isolation == "local_cli" and tick.deps.host_refusal is not None:
+        raise RuntimeRefused(tick.deps.host_refusal)
     if mcp_servers and not adapter.supports_mcp:
         # Reachable on any adapter whose `supports_mcp` is False, so a manifest declaring
-        # `mcp.shared`/`mcp.local` that runs there hits this.
+        # `mcp:` servers that runs there hits this.
         # Without the check the manifest clears the operator allowlist and then dies inside
         # `adapter.spawn()` as a bare `SpawnError`, classified INFRASTRUCTURE — an invisible
         # attempt-1-forever spin the ticket never surfaces, since it never reaches BLOCKED.
@@ -729,7 +750,14 @@ async def _build_run_spec(
         )
 
     # Before the mint, as every refusal above: a fix's instructions refuse an unsafe branch name.
-    instructions = resolved.instructions if fix is None else conflict_fix_instructions(fix)
+    # A fix's are the orchestrator's own and name the ticket by no placeholder.
+    instructions = (
+        expand_prompt(
+            resolved.instructions, run_prompt_values(tick.host(), tick.ticket.external_key)
+        )
+        if fix is None
+        else conflict_fix_instructions(fix)
+    )
     run_secret_set = await run_secrets(
         tick,
         resolved,
@@ -765,10 +793,16 @@ async def _build_run_spec(
             instructions=instructions,
         ),
         skills=tuple(
-            AgentSkill(name=skill.name, content=skill.content, scope=SkillScope(skill.scope))
+            AgentSkill(
+                name=skill.name,
+                content=skill.content,
+                scope=SkillScope(skill.scope),
+                references=dict(skill.references),
+            )
             for skill in resolved.skills
         ),
         mcp=mcp_servers,
+        forge=await _run_forge(tick.session, tick.project),
         # A fix delivers to an existing pull request, not what the step's postconditions name.
         expected_artifacts=_expected_artifacts(step, tick.values) if fix is None else (),
         inputs=(*resolved_inputs.inputs, *extra_inputs),
@@ -792,6 +826,18 @@ async def _build_run_spec(
     )
 
 
+async def _run_forge(session: AsyncSession, project: Project) -> ForgeTarget:
+    return forge_target(forge_host(project, await tracker_kind_for(session, project)))
+
+
+def forge_target(host: ForgeHost) -> ForgeTarget:
+    if host.web_origin == GITHUB_ORIGIN:
+        return ForgeTarget(ca_pem=host.ca_pem or "")
+    return ForgeTarget(
+        kind=host.kind, git_host=host.git_host, api_url=host.api_url, ca_pem=host.ca_pem or ""
+    )
+
+
 def _shown_files(step: AgentStep, values: Mapping[str, str]) -> tuple[ShownFile, ...]:
     """`preview.files` as the run is told them, expanded exactly as `workspace.branch` is:
     `{slug}` stays for the agent to choose until it resolves."""
@@ -807,13 +853,34 @@ def _shown_files(step: AgentStep, values: Mapping[str, str]) -> tuple[ShownFile,
 async def _held_by_limit(tick: _Tick, placement: _Placement) -> LimitReached | None:
     """The managed key's limit a start on `placement` would pass; a start under it is
     reserved until the ticket's transaction ends. A placement that will not spawn is not held:
-    its attempt fails after the insert, saying why."""
-    if placement.adapter is None or sandbox_key_of(placement.runtime.details) != "managed":
+    its attempt fails after the insert, saying why. Billing holds every placement, own key and
+    host included, and reserves nothing."""
+    if placement.adapter is None:
         return None
-    organization = await tick.session.get(Organization, tick.project.organization_id)
+    organization_id = tick.project.organization_id
+    if await tick.deps.plans.without_access(tick.session, organization_id, now=tick.now):
+        return BILLING_HOLD
+    credit = await credit_exhausted(
+        tick.session,
+        placement.runtime,
+        organization_id,
+        tick.deps.managed_model,
+        now=tick.now,
+        plans=tick.deps.plans,
+    )
+    if credit is not None:
+        return credit_hold(credit)
+    if sandbox_key_of(placement.runtime.details) != "managed":
+        return None
+    organization = await tick.session.get(Organization, organization_id)
     assert organization is not None  # `project.organization_id` is a foreign key
     return await tick.deps.sandbox_starts.reserve(
-        tick.session, tick.ticket.id, organization, tick.deps.managed_sandbox
+        tick.session,
+        tick.ticket.id,
+        organization,
+        tick.deps.managed_sandbox,
+        now=tick.now,
+        plans=tick.deps.plans,
     )
 
 
@@ -823,7 +890,10 @@ async def _spawn_refusal(tick: _Tick, placement: _Placement | None) -> str | Non
     path after the insert names it. An `AgentRuntimeError` (the substrate cannot say)
     propagates, and the tick retries."""
     adapter = placement.adapter if placement is not None else None
-    refusal = await adapter.spawn_refusal() if adapter is not None else None
+    refusal = None
+    if placement is not None and adapter is not None:
+        on_host = placement.isolation == "local_cli"
+        refusal = (tick.deps.host_refusal if on_host else None) or await adapter.spawn_refusal()
     if refusal is None:
         tick.deps.spawn_rechecks.pop(tick.ticket.id, None)
     else:
@@ -1005,7 +1075,7 @@ async def _poll_run(tick: _Tick, step: AgentStep, run: StepRun) -> None:
         return
 
     run.status = StepRunStatus.SUCCEEDED
-    await release_run_credential(tick, run.id)
+    await release_run_credentials(tick, run.id)
     await _emit_completed(tick, step, run, result)
     await _accept(tick, step, run)
 

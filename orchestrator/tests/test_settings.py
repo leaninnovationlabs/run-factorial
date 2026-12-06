@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
-from orchestrator.settings import Settings, WorkerSettings, normalized_origin
+from orchestrator.settings import ManagedSandbox, Settings, WorkerSettings, normalized_origin
 from orchestrator.worker.context import SessionPolicy, adapter_options
 
 DATABASE_URL = "postgresql+asyncpg://u:p@localhost:1/db"
@@ -268,8 +269,28 @@ def test_a_stale_dotenv_file_is_refused_too(
     stale = tmp_path / ".env"
     stale.write_text("SF_DATABASE_URL=postgresql+asyncpg://old:old@localhost:1/old\n")
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(Settings.model_config, "env_file", ".env")
     with pytest.raises(ValueError, match="SF_ was retired"):
         Settings()
+
+
+def test_allowed_egress_reads_a_json_list_and_reaches_every_sandbox_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert build().runtime.allowed_egress == []
+    monkeypatch.setenv("FACTORIAL_RUNTIME__ALLOWED_EGRESS", '["Registry.NPMjs.org","pypi.org"]')
+    settings = build()
+    assert settings.runtime.allowed_egress == ["registry.npmjs.org", "pypi.org"]
+    for kind in ("claude_e2b", "codex_e2b"):
+        assert adapter_options(settings, kind)["egress"] == ("registry.npmjs.org", "pypi.org")
+
+
+def test_allowed_egress_refuses_an_entry_that_is_not_a_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FACTORIAL_RUNTIME__ALLOWED_EGRESS", '["https://pypi.org/"]')
+    with pytest.raises(ValueError, match="FACTORIAL_RUNTIME__ALLOWED_EGRESS"):
+        build()
 
 
 def test_mcp_endpoints_cover_the_mcp_url_and_the_dashboard_origin() -> None:
@@ -432,6 +453,41 @@ def test_a_blank_managed_setting_reads_as_unset(monkeypatch: pytest.MonkeyPatch)
     assert block.org_limits == {}
 
 
+@pytest.mark.parametrize(
+    ("fields", "eligible", "hours", "starts"),
+    [
+        ({}, True, None, 2),
+        ({}, False, None, 2),
+        ({"weekly_hours": 10}, True, 10, 2),
+        ({"weekly_hours": 10}, False, 0, 0),
+        ({"weekly_hours": 10, "org_weekly_hours": {"acme": 25}}, False, 25, 2),
+        ({"weekly_hours": 10, "org_weekly_hours": {"acme": None}}, False, None, 2),
+        ({"org_weekly_hours": {"acme": 5}}, False, 5, 2),
+        ({"org_weekly_hours": {"acme": 0}}, True, 0, 0),
+    ],
+)
+def test_weekly_hours_and_starts_for_an_organization(
+    fields: dict[str, Any], eligible: bool, hours: int | None, starts: int
+) -> None:
+    block = ManagedSandbox(**fields)
+    assert block.hours_for("acme", eligible=eligible) == hours
+    assert block.starts_for("acme", eligible=eligible) == starts
+
+
+@pytest.mark.parametrize("fields", [{"weekly_hours": 10}, {"org_weekly_hours": {"acme": 0}}])
+def test_hours_without_the_managed_key_meter_nothing(fields: dict[str, Any]) -> None:
+    assert not ManagedSandbox(**fields).metered
+    assert ManagedSandbox(**fields, api_key=SecretStr("k")).metered
+
+
+def test_a_blank_weekly_hours_setting_reads_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("WEEKLY_HOURS", "ORG_WEEKLY_HOURS"):
+        monkeypatch.setenv(f"FACTORIAL_RUNTIME__E2B__MANAGED__{name}", "")
+    block = build().runtime.e2b.managed
+    assert block.weekly_hours is None
+    assert block.org_weekly_hours == {}
+
+
 def test_a_managed_template_must_be_a_build_pin() -> None:
     with pytest.raises(ValidationError, match="factorial-claude"):
         build(runtime=managed(templates={"claude": "factorial-claude"}))
@@ -459,3 +515,97 @@ def test_limit_for_uses_the_named_number_then_the_default() -> None:
     assert block.limit_for("acme") == 0
     assert block.limit_for("big") == 5
     assert block.limit_for("other") == 2
+
+
+APP_PEM = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----"
+GITHUB_APP = {
+    "APP_ID": "12",
+    "SLUG": "run-factorial",
+    "PRIVATE_KEY": APP_PEM,
+    "WEBHOOK_SECRET": "whsec-shared",
+    "CLIENT_ID": "Iv1.abc",
+    "CLIENT_SECRET": "client-shared",
+}
+
+
+def _github_app_env(monkeypatch: pytest.MonkeyPatch, **changed: str) -> None:
+    for name, value in {**GITHUB_APP, **changed}.items():
+        monkeypatch.setenv(f"FACTORIAL_GITHUB_APP__{name}", value)
+    monkeypatch.setenv("FACTORIAL_RUNTIME__OFFERED", "claude_api@e2b")
+
+
+def test_the_github_app_is_off_unset_or_blank(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert build().github_app.configured is False
+    _github_app_env(monkeypatch, **dict.fromkeys(GITHUB_APP, " "))
+    monkeypatch.delenv("FACTORIAL_RUNTIME__OFFERED")
+    app = build().github_app
+    assert app.configured is False and app.bot_login == ""
+
+
+def test_the_github_app_parses_and_takes_its_key_in_base64(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The image's init refuses a value with a line break, and every PEM has them."""
+    for key in (APP_PEM, base64.b64encode(APP_PEM.encode()).decode()):
+        _github_app_env(monkeypatch, PRIVATE_KEY=key)
+        app = build().github_app
+        assert app.configured
+        assert app.private_key.get_secret_value() == APP_PEM
+        assert app.bot_login == "run-factorial[bot]"
+    _github_app_env(monkeypatch, SLUG="Run-Factorial")
+    assert build().github_app.bot_login == "run-factorial[bot]"
+    assert "whsec-shared" not in repr(app) and "c2VjcmV0" not in repr(app)
+
+
+@pytest.mark.parametrize("missing", sorted(GITHUB_APP))
+def test_a_partial_github_app_refuses_startup_and_names_no_secret(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    _github_app_env(monkeypatch, **{missing: ""})
+    with pytest.raises(ValidationError, match=f"GITHUB_APP__{missing}") as raised:
+        build()
+    for secret in ("c2VjcmV0", "BEGIN", "whsec-shared", "client-shared"):
+        assert secret not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("PRIVATE_KEY", "leaky-key"),
+        ("PRIVATE_KEY", "bGVha3k="),
+        ("APP_ID", "run-factorial"),
+        ("SLUG", "run-factorial[bot]"),
+    ],
+)
+def test_a_malformed_github_app_setting_is_refused(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    _github_app_env(monkeypatch, **{name: value})
+    with pytest.raises(ValidationError, match=f"GITHUB_APP__{name}") as raised:
+        build()
+    assert "leaky" not in str(raised.value)
+
+
+@pytest.mark.parametrize("offered", ["claude_api@local_cli,claude_api@e2b", None])
+def test_settings_refuse_the_github_app_beside_a_host_offer(
+    monkeypatch: pytest.MonkeyPatch, offered: str | None
+) -> None:
+    """None is the default single-organization offers, which include the host."""
+    _github_app_env(monkeypatch)
+    if offered is None:
+        monkeypatch.delenv("FACTORIAL_RUNTIME__OFFERED")
+    else:
+        monkeypatch.setenv("FACTORIAL_RUNTIME__OFFERED", offered)
+    with pytest.raises(
+        ValidationError, match=r"GITHUB_APP__PRIVATE_KEY[\s\S]*RUNTIME__OFFERED"
+    ) as raised:
+        build()
+    assert "whsec-shared" not in str(raised.value) and "c2VjcmV0" not in str(raised.value)
+
+
+
+
+def test_a_leftover_gateway_variable_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployment that still sets the retired run gateway's hostname (decision 112) starts."""
+    monkeypatch.setenv("FACTORIAL_GATEWAY__EXTERNAL_URL", "https://gw.example.com")
+    assert not hasattr(build(), "gateway")

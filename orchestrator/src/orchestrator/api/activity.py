@@ -16,6 +16,9 @@ credential sitting in an unread field is not scrubbed by a filter that might be 
 never looked at. `event.details` gets that guarantee structurally (`events.writer.
 _reject_credentials`, design.md §7.1); a run's log cannot, because the run holds a minted
 `GH_TOKEN` and an `ANTHROPIC_API_KEY` and anything echoed lands in the stream verbatim.
+A read key's value is still shown, clipped: 160 characters for a path, pattern, url, query,
+name or skill, and up to 2,000 for a shell command, so a command that spells out a secret
+shows it.
 
 One tool has a closed extractor of its own: `AskUserQuestion` shows each question's `question`
 and, from the user line that answers it, `tool_use_result.answers` for those questions — no
@@ -94,6 +97,12 @@ _CODEX_TYPES: Final = frozenset(
 #: Longest tool target kept. A tool input can be a whole file; the point is WHICH file.
 _TARGET_LIMIT: Final = 160
 
+#: Longest shell command kept: the transcript shows a command whole.
+_COMMAND_LIMIT: Final = 2000
+
+#: Longest error message kept as a milestone.
+_ERROR_LIMIT: Final = 160
+
 #: Longest model prose kept per block. Enough to read, short enough that a dashboard row is not
 #: a document — and short enough that an accidental paste of something large is bounded.
 _PROSE_LIMIT: Final = 2000
@@ -103,7 +112,7 @@ _RESULT_LIMIT: Final = 400
 
 #: Input keys worth showing, most specific first. Anything not named here yields no target rather
 #: than a guess — an unrecognised tool renders as its name alone, which is honest.
-_TARGET_KEYS: Final = ("command", "file_path", "path", "pattern", "url", "query", "name")
+_TARGET_KEYS: Final = ("command", "file_path", "path", "pattern", "url", "query", "name", "skill")
 
 #: `system` subtypes worth surfacing as milestones. `thinking_tokens` is excluded on purpose: it
 #: is a per-delta counter and was 206 of ~330 events in a single real run.
@@ -162,7 +171,7 @@ def _target(payload: Any) -> str | None:
     for key in _TARGET_KEYS:
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
-            return _clip(value, _TARGET_LIMIT)
+            return _clip(value, _COMMAND_LIMIT if key == "command" else _TARGET_LIMIT)
     return None
 
 
@@ -275,7 +284,7 @@ class _CodexTurns:
             case CommandExecution() as command:
                 self._command(command)
             case ErrorEvent(message=message, terminal=terminal):
-                self._milestone(f"error: {_clip(message, _TARGET_LIMIT)}")
+                self._milestone(f"error: {_clip(message, _ERROR_LIMIT)}")
                 if terminal:
                     self._activity.outcome = "error"
             case TurnCompleted():
@@ -301,7 +310,7 @@ class _CodexTurns:
         turn = self._current()
         target = None
         if command.command.strip():
-            target = _clip(command.command, _TARGET_LIMIT)
+            target = _clip(command.command, _COMMAND_LIMIT)
             if self._workspace is not None:
                 target = self._workspace.sub("", target)
         if not command.completed:

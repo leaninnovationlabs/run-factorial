@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StepRun, TimelineEntry } from "../../api/types";
-import { forgeHost } from "../../forge";
+import { forgeHost, trackerHost } from "../../forge";
+
+const GH = forgeHost(null, {});
+
 import { run as fixtureRun } from "../../pages/TicketPage.fixture";
 import { ENTRY_NODE_ID } from "../flow/processGraph";
 import {
@@ -22,6 +25,8 @@ import {
   workingSince,
 } from "./activity";
 import { cancelledRetries } from "./retry";
+
+const RESETS_AT = "2026-11-30T00:00:00+00:00";
 
 describe("gatePullNumber", () => {
   const entry = (id: number, type: string, details: Record<string, unknown>): TimelineEntry => ({
@@ -337,9 +342,55 @@ describe("factsFor", () => {
     );
   });
 
+  it("words a start held for hours, and what a retry held for hours waits for", () => {
+    const compute = { scope: "compute", limit: 20, resets_at: RESETS_AT };
+    const wait = factsFor(ev(1, "sandbox_limit_waiting", { step: "plan", ...compute }));
+    expect(wait.label).toBe("Waiting for compute time");
+    expect(wait.primary).toBe(
+      "this organization used its 20 hours for the week; work starts again on Monday, 2026-11-30 00:00 UTC",
+    );
+    expect(
+      factsFor(ev(2, "sandbox_limit_waiting", { ...compute, limit: 1, resets_at: "soon" })).primary,
+    ).toBe("this organization used its 1 hour for the week");
+    expect(
+      factsFor(ev(3, "step_retry_refused", { reason: "sandbox_limit", ...compute })).primary,
+    ).toBe(
+      "this organization used its 20 hours of compute time for the week; try again after Monday, 2026-11-30 00:00 UTC",
+    );
+  });
+
+  it("words a resume and a session view refused for hours, and one whose key is not available", () => {
+    const said = (type: string, details: Record<string, unknown>) =>
+      factsFor(ev(1, type, { reason: "no_hours", ...details })).primary;
+    expect(said("session_resume_refused", { via: "label", resets_at: RESETS_AT })).toBe(
+      "this organization used its compute time for the week; try again after Monday, 2026-11-30 00:00 UTC",
+    );
+    expect(said("inspect_parked", { failed: true, resets_at: RESETS_AT })).toBe(
+      "this organization used its compute time for the week; try again after Monday, 2026-11-30 00:00 UTC",
+    );
+    for (const type of ["session_resume_refused", "inspect_parked"]) {
+      expect(said(type, {})).toBe(
+        "the Factorial Managed Key is not available to this organization",
+      );
+    }
+  });
+
+  it("words a start, a retry and a resume held without a trial or subscription", () => {
+    const billing = { scope: "billing", limit: 0, running: 0 };
+    const wait = factsFor(ev(1, "sandbox_limit_waiting", { step: "plan", ...billing }));
+    expect(wait.label).toBe("Waiting for a subscription");
+    expect(wait.primary).toBe("this organization has no active trial or subscription");
+    expect(
+      factsFor(ev(2, "step_retry_refused", { reason: "sandbox_limit", ...billing })).primary,
+    ).toBe("this organization has no active trial or subscription");
+    expect(
+      factsFor(ev(3, "session_resume_refused", { reason: "no_plan", via: "label" })).primary,
+    ).toBe("this organization has no active trial or subscription");
+  });
+
   it("words a retry refused for the sandbox limit", () => {
     expect(factsFor(ev(1, "step_retry_refused", { reason: "sandbox_limit" })).primary).toBe(
-      "No sandbox is free on the Factorial-managed key. Try again when one frees.",
+      "No sandbox is free on the Factorial Managed Key. Try again when one frees.",
     );
   });
 
@@ -364,6 +415,39 @@ describe("factsFor", () => {
     expect(facts.primary).toBe("#52");
   });
 
+  it("names an issue opened under a key that is not a number", () => {
+    expect(factsFor(ev(1, "issue_created", { external_key: "REF-12" })).primary).toBe("REF-12");
+    expect(factsFor(ev(1, "issue_created", { external_key: "52", number: 52 })).primary).toBe(
+      "#52",
+    );
+  });
+
+  it("links a Jira key to its issue", () => {
+    const tracker = trackerHost({
+      tracker: {
+        kind: "jira",
+        name: "Jira",
+        ticket_noun: "issue",
+        ticket_url: "https://jira.acme.example/browse/{key}",
+        new_ticket_url: null,
+      },
+      ticket_source: { kind: "jira", external_ref: "ABC" },
+    });
+    expect(
+      linkFor(ev(1, "ticket_admitted", { external_key: "ABC-12" }), REPO, GH, tracker),
+    ).toEqual({
+      label: "ABC-12",
+      href: "https://jira.acme.example/browse/ABC-12",
+    });
+  });
+
+  it("links a ticket whose key is not a number by its key, with nowhere to go", () => {
+    expect(linkFor(ev(2, "issue_created", { external_key: "REF-12" }), REPO, GH)).toEqual({
+      label: "REF-12",
+      href: null,
+    });
+  });
+
   it("says why GitHub refused a gate's merge, as something still waiting", () => {
     const reason = 'Required status check "verify" is expected.';
     const facts = factsFor(
@@ -379,7 +463,9 @@ describe("factsFor", () => {
     expect(facts.long?.body).toBe(reason);
     expect(facts.tone).toBe("attention");
     expect(facts.significant).toBe(true);
-    expect(linkFor(ev(2, "gate_merge_refused", { pr_number: 248 }), REPO)?.label).toBe("PR #248");
+    expect(linkFor(ev(2, "gate_merge_refused", { pr_number: 248 }), REPO, GH)?.label).toBe(
+      "PR #248",
+    );
   });
 
   it("says a closed pull request held the gate, as something still waiting", () => {
@@ -387,7 +473,7 @@ describe("factsFor", () => {
     expect(facts.label).toBe("Pull request closed");
     expect(facts.primary).toBe("closed without merging; the gate holds");
     expect(facts.tone).toBe("attention");
-    expect(linkFor(ev(2, "gate_pr_closed", { pr_number: 248 }), REPO)?.label).toBe("PR #248");
+    expect(linkFor(ev(2, "gate_pr_closed", { pr_number: 248 }), REPO, GH)?.label).toBe("PR #248");
   });
 
   it("counts an un-block's granted attempt down to the backoff it still owes", () => {
@@ -463,6 +549,22 @@ describe("factsFor", () => {
     expect(facts.primary).toBe("from the dashboard, after 5 failed checks");
     expect(facts.tone).toBe("neutral");
     expect(facts.significant).toBe(true);
+  });
+
+  it("names a run's call to Factorial in words, not by its event type", () => {
+    const facts = factsFor(
+      ev(1, "gateway_called", {
+        capability: "tickets",
+        operation: "comment",
+        target: "12",
+        outcome: "ok",
+        status: 200,
+        reason: null,
+        bytes_in: 40,
+        bytes_out: 2,
+      }),
+    );
+    expect(facts.label).toBe("Agent called Factorial");
   });
 
   it("renders an event type this build has never heard of", () => {
@@ -739,7 +841,7 @@ describe("workingSince", () => {
 
 describe("linkFor", () => {
   it("links the PR a gate decided on", () => {
-    expect(linkFor(ev(1, "gate_approved", { pr_number: 248 }), REPO)).toEqual({
+    expect(linkFor(ev(1, "gate_approved", { pr_number: 248 }), REPO, GH)).toEqual({
       label: "PR #248",
       href: `https://github.com/${REPO}/pull/248`,
     });
@@ -751,20 +853,25 @@ describe("linkFor", () => {
       label: "MR #248",
       href: `https://gitlab.com/${REPO}/-/merge_requests/248`,
     });
-    expect(linkFor(ev(1, "ticket_admitted", { external_key: "204" }), REPO, gitlab)?.href).toBe(
-      `https://gitlab.com/${REPO}/-/issues/204`,
-    );
+    const tracker = trackerHost({ ticket_source: { kind: "gitlab" }, github_repo: REPO });
+    expect(
+      linkFor(ev(1, "ticket_admitted", { external_key: "204" }), REPO, gitlab, tracker)?.href,
+    ).toBe(`https://gitlab.com/${REPO}/-/issues/204`);
   });
 
   it("links the issue admission recorded", () => {
-    expect(linkFor(ev(1, "ticket_admitted", { external_key: "204" }), REPO)).toEqual({
+    const tracker = trackerHost({ github_repo: REPO });
+    expect(linkFor(ev(1, "ticket_admitted", { external_key: "204" }), REPO, GH, tracker)).toEqual({
       label: "issue #204",
       href: `https://github.com/${REPO}/issues/204`,
     });
+    expect(
+      linkFor(ev(1, "ticket_admitted", { external_key: "204" }), REPO, GH, null)?.href,
+    ).toBeNull();
   });
 
   it("keeps the slashes in a branch name, which are path separators in the tree URL", () => {
-    const link = linkFor(ev(1, "agent_spawned", { branch: "spec/204-remit-to" }), REPO);
+    const link = linkFor(ev(1, "agent_spawned", { branch: "spec/204-remit-to" }), REPO, GH);
     expect(link).toEqual({
       label: "spec/204-remit-to",
       href: `https://github.com/${REPO}/tree/spec/204-remit-to`,
@@ -775,7 +882,7 @@ describe("linkFor", () => {
     // The answer to the spawn row's template: `worker/acceptance.py::_delivered_branch` reads it
     // off the artifacts the run reported, so the block carries one link that resolves.
     expect(
-      linkFor(ev(1, "agent_completed", { branch: "spec/4-motion-core-scaffold" }), REPO),
+      linkFor(ev(1, "agent_completed", { branch: "spec/4-motion-core-scaffold" }), REPO, GH),
     ).toEqual({
       label: "spec/4-motion-core-scaffold",
       href: `https://github.com/${REPO}/tree/spec/4-motion-core-scaffold`,
@@ -783,13 +890,13 @@ describe("linkFor", () => {
   });
 
   it("says nothing when a completed run named no single branch", () => {
-    expect(linkFor(ev(1, "agent_completed", { branch: null }), REPO)).toBeNull();
+    expect(linkFor(ev(1, "agent_completed", { branch: null }), REPO, GH)).toBeNull();
   });
 
   it("names an unresolved branch template without linking it", () => {
     // `{slug}` is the agent's to choose, so the branch the spawn RECORDS is a directive, not an
     // observation (`worker/agent_steps.py`). A tree URL built from it points at no ref.
-    expect(linkFor(ev(1, "agent_spawned", { branch: "impl/4-{slug}" }), REPO)).toEqual({
+    expect(linkFor(ev(1, "agent_spawned", { branch: "impl/4-{slug}" }), REPO, GH)).toEqual({
       label: "impl/4-{slug}",
       href: null,
     });
@@ -797,7 +904,7 @@ describe("linkFor", () => {
 
   it("escapes the rest of an agent-chosen branch name", () => {
     // `{slug}` is whatever the agent pushed; it reaches the URL as data, never as syntax.
-    expect(linkFor(ev(1, "agent_spawned", { branch: "spec/204 a?b" }), REPO)?.href).toBe(
+    expect(linkFor(ev(1, "agent_spawned", { branch: "spec/204 a?b" }), REPO, GH)?.href).toBe(
       `https://github.com/${REPO}/tree/spec/204%20a%3Fb`,
     );
   });
@@ -806,19 +913,20 @@ describe("linkFor", () => {
     const link = linkFor(
       ev(1, "gate_approved", { pr_number: 248, merged_sha: "0123456789ab" }),
       REPO,
+      GH,
     );
     expect(link?.label).toBe("PR #248");
   });
 
   it("links a merge commit in its short form", () => {
-    expect(linkFor(ev(1, "gate_approved", { merged_sha: "0123456789abcdef" }), REPO)).toEqual({
+    expect(linkFor(ev(1, "gate_approved", { merged_sha: "0123456789abcdef" }), REPO, GH)).toEqual({
       label: "0123456",
       href: `https://github.com/${REPO}/commit/0123456789abcdef`,
     });
   });
 
   it("ignores a sha-shaped key that is not a sha", () => {
-    expect(linkFor(ev(1, "action_executed", { contract_sha: "pending" }), REPO)).toBeNull();
+    expect(linkFor(ev(1, "action_executed", { contract_sha: "pending" }), REPO, GH)).toBeNull();
   });
 
   it("reads the generic keys only on the dry-run event that defines them", () => {
@@ -828,16 +936,16 @@ describe("linkFor", () => {
       verb: "close_pull_request",
       number: 7,
     });
-    expect(linkFor(suppressed, REPO)?.label).toBe("PR #7");
-    expect(linkFor(ev(2, "budget_exceeded", { number: 7 }), REPO)).toBeNull();
+    expect(linkFor(suppressed, REPO, GH)?.label).toBe("PR #7");
+    expect(linkFor(ev(2, "budget_exceeded", { number: 7 }), REPO, GH)).toBeNull();
   });
 
   it("has nothing to link when the event names no GitHub thing", () => {
-    expect(linkFor(ev(1, "step_completed", { step: "plan", attempt: 1 }), REPO)).toBeNull();
+    expect(linkFor(ev(1, "step_completed", { step: "plan", attempt: 1 }), REPO, GH)).toBeNull();
   });
 
   it("links nothing before the project query has said which repo this is", () => {
-    expect(linkFor(ev(1, "gate_approved", { pr_number: 248 }), undefined)).toBeNull();
+    expect(linkFor(ev(1, "gate_approved", { pr_number: 248 }), undefined, GH)).toBeNull();
   });
 });
 
@@ -991,7 +1099,7 @@ describe("factsFor on a human interrupt", () => {
     const exited = ev(1, "agent_parked", { reason: "exited" });
     const now = factsFor(exited, currentRows([exited])(exited));
     expect(now.primary).toBe(
-      "Ended from its terminal. To resume, press Resume or remove the factorial:interrupted label from the issue",
+      "Ended from its terminal. To resume, press Open session or remove the factorial:interrupted label from the issue",
     );
     expect(now.tone).toBe("attention");
     expect(now.significant).toBe(true);
@@ -1025,7 +1133,7 @@ describe("factsFor on a human interrupt", () => {
       ev(1, "agent_parked", { reason: "rollover" }),
     ];
     expect(factsFor(parked, currentRows(newestFirst)(parked)).primary).toBe(
-      "Paused at the session time limit (4h 0m). Press Resume to continue",
+      "Paused at the session time limit (4h 0m). Press Open session to continue",
     );
     const history = factsFor(parked);
     expect(history.primary).toBe("Paused at the session time limit (4h 0m)");
@@ -1135,6 +1243,14 @@ describe("exit and re-entry rows (decision 29)", () => {
 describe("factsFor on a gate", () => {
   const waiting = ev(1, "gate_waiting", { step: "spec_gate", attempt: 2, pr_number: 248 });
 
+  it("names who merged, or who forced, rather than an approver", () => {
+    const merged = ev(2, "gate_approved", { decided_by: "octocat", qualified_as: "merged" });
+    expect(factsFor(merged).primary).toBe("merged by octocat");
+    const forced = ev(3, "gate_approved", { decided_by: "op@example.com", qualified_as: "forced" });
+    expect(factsFor(forced).primary).toBe("forced by op@example.com");
+    expect(factsFor(forced).tone).toBe("attention");
+  });
+
   it("says what the reader has to do while the ticket is still waiting on them", () => {
     expect(factsFor(waiting, true).primary).toBe(
       "Review the pull request, then approve it or request changes",
@@ -1149,6 +1265,39 @@ describe("factsFor on a gate", () => {
 
   it("never repeats the PR the row's own link already names", () => {
     expect(factsFor(waiting, true).primary).not.toContain("248");
+  });
+});
+
+describe("a GitLab ticket's rows", () => {
+  const GITLAB = { kind: "gitlab", origin: "https://gitlab.example" };
+  const on = (type: string, details: Record<string, unknown> = {}, current = false) =>
+    factsFor(ev(1, type, details), current, GITLAB);
+
+  it("call the request a gate waits on a merge request", () => {
+    expect(on("gate_waiting", { step: "spec_gate" }, true).primary).toBe(
+      "Review the merge request, then approve it or request changes",
+    );
+    expect(on("gate_pr_closed").label).toBe("Merge request closed");
+    expect(on("gate_mergeability", { state: "behind", base_ref: "main" }).label).toBe(
+      "Merge request is behind main",
+    );
+    expect(on("conflict_fix_refused", { reason: "already_merged" }).primary).toBe(
+      "the merge request was already merged",
+    );
+    expect(on("step_changes_refused", { reason: "no_pull_request" }).primary).toBe(
+      "no merge request was found for this review",
+    );
+    expect(on("ticket_restarted", { closed_prs: [5], to_sha: "b".repeat(40) }).long?.body).toBe(
+      "Closed merge requests #5",
+    );
+  });
+
+  it("leave what an agent or a person wrote as they wrote it", () => {
+    const said = "Opened the pull request.";
+    expect(on("agent_completed", { summary: said }).primary).toBe(said);
+    expect(on("gate_mergeability", { state: "behind", base_ref: "pull request" }).label).toBe(
+      "Merge request is behind pull request",
+    );
   });
 });
 
@@ -1355,7 +1504,9 @@ describe("an ignored review", () => {
     expect(facts.primary).toBe("approval by teammate-2 (read access, needs write)");
     expect(facts.tone).toBe("attention");
     expect(facts.significant).toBe(true);
-    expect(linkFor(ev(2, "gate_review_ignored", { pr_number: 248 }), REPO)?.label).toBe("PR #248");
+    expect(linkFor(ev(2, "gate_review_ignored", { pr_number: 248 }), REPO, GH)?.label).toBe(
+      "PR #248",
+    );
   });
 
   it("names each reason in words", () => {
@@ -1405,14 +1556,14 @@ describe("session and terminal facts", () => {
   it("names both ways to release an idle park, label removal and Resume, as the comment does", () => {
     const idle = ev(1, "agent_parked", { reason: "idle" });
     expect(factsFor(idle, true).primary).toBe(
-      "To resume, press Resume or remove the factorial:waiting label from the issue",
+      "To resume, press Open session or remove the factorial:waiting label from the issue",
     );
   });
 
   it("offers Resume beside the label for a rollover whose resume was refused", () => {
     const parked = ev(1, "agent_parked", { reason: "rollover" });
     expect(factsFor(parked, true).primary).toBe(
-      "To resume, press Resume or remove the factorial:interrupted label from the issue",
+      "To resume, press Open session or remove the factorial:interrupted label from the issue",
     );
   });
 
@@ -1723,6 +1874,7 @@ describe("a conflicting pull request's rows", () => {
   it.each([
     ["mergeable", "the pull request can already merge"],
     ["already_merged", "the pull request was already merged"],
+    ["forced", "a person forced the gate complete, so the pull request stays unmerged"],
     ["no_pull_request", "the gate has no open pull request"],
     ["no_fix_step", "this lane has no step that can fix it"],
     ["newer_attempt", "the gate had already moved on"],
@@ -1736,5 +1888,91 @@ describe("a conflicting pull request's rows", () => {
     expect(
       factsFor(ev(1, "step_entered", { reason: "conflict_fix", from_step: "spec_gate" })).primary,
     ).toBe("conflict fix, sent back from spec_gate");
+  });
+});
+
+describe("a webhook row", () => {
+  const row = (details: Record<string, unknown>) => {
+    const facts = factsFor(ev(1, "webhook_received", details));
+    return `${facts.label}: ${facts.primary}`;
+  };
+
+  it("says what GitHub's delivery was about", () => {
+    expect(
+      row({
+        github_event: "pull_request",
+        action: "closed",
+        merged: true,
+        number: 42,
+        sender: "operator",
+      }),
+    ).toBe("GitHub update: Pull request closed, merged · #42 · by operator");
+  });
+
+  it.each([
+    [
+      { gitlab_event: "Merge Request Hook", action: "merge", number: 5, sender: "jane.doe" },
+      "Merge request merged · !5 · by jane.doe",
+    ],
+    [
+      {
+        gitlab_event: "Issue Hook",
+        action: "update",
+        number: 7,
+        sender: "jane.doe",
+        labels_added: ["factorial:new"],
+        labels_removed: ["factorial:blocked", "bug"],
+      },
+      "Issue updated, labeled factorial:new, unlabeled factorial:blocked, bug · #7 · by jane.doe",
+    ],
+    [
+      { gitlab_event: "Note Hook", action: "create", number: 5, on_pull_request: true },
+      "Comment created on merge request · !5",
+    ],
+    [
+      { gitlab_event: "Note Hook", action: "create", number: 7, sender: "jane.doe" },
+      "Comment created on issue · #7 · by jane.doe",
+    ],
+    [
+      { gitlab_event: "Push Hook", branch: "spec/7-widget", sender: "jane.doe" },
+      "Push · spec/7-widget · by jane.doe",
+    ],
+    [
+      { gitlab_event: "Pipeline Hook", conclusion: "waiting_for_resource", branch: "spec/7-w" },
+      "Pipeline waiting for resource · spec/7-w",
+    ],
+    [{ gitlab_event: "Merge Request Hook", action: "approval" }, "Merge request approval added"],
+    [
+      { gitlab_event: "Merge Request Hook", action: "unapproval" },
+      "Merge request approval removed",
+    ],
+    [{ gitlab_event: "Merge Request Hook", action: "approved" }, "Merge request approved"],
+    // A row from before the receiver kept anything but the event.
+    [{ gitlab_event: "Note Hook" }, "Comment"],
+    [{ gitlab_event: "Job Hook" }, "Job"],
+  ])("says what GitLab's delivery was about, in GitLab's terms: %j", (details, words) => {
+    expect(row(details)).toBe(`GitLab update: ${words}`);
+  });
+
+  it("labels a tracker's own delivery by the tracker, and keeps GitHub's label without one", () => {
+    const label = (details: Record<string, unknown>) =>
+      factsFor(ev(1, "webhook_received", details)).label;
+    expect(label({ tracker: "chime" })).toBe("Chime update");
+    expect(label({ tracker: "a b; <script>" })).toBe("Tracker update");
+    expect(label({ github_event: "issues" })).toBe("GitHub update");
+  });
+});
+
+describe("a gate approval row", () => {
+  it("says merged when the gate merged the pull request", () => {
+    const facts = factsFor(
+      ev(1, "gate_approved", { decided_by: "lead", merged_sha: "0123456789ab" }),
+    );
+    expect(facts.primary).toBe("by lead · merged");
+  });
+
+  it("does not say merged when the gate merged nothing", () => {
+    const facts = factsFor(ev(1, "gate_approved", { decided_by: "lead", merged_sha: null }));
+    expect(facts.primary).toBe("by lead");
   });
 });

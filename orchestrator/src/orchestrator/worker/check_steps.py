@@ -133,8 +133,8 @@ async def _evaluate_check(tick: _Tick, step: CheckStep, run: StepRun) -> None:
             f"conditions unreadable after {_timeout(tick.config, step)}: {exc.__cause__}",
             reason="timeout",
             event_type=EventType.CHECK_FAILED,
-            summary=f"Couldn't read GitHub for {spoken(_timeout(tick.config, step))} to check "
-            "this step.",
+            summary=f"Couldn't read {tick.host().forge.display.name} for "
+            f"{spoken(_timeout(tick.config, step))} to check this step.",
         )
         return
     if result.value:

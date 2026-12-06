@@ -65,7 +65,8 @@ export function RuntimePage() {
     );
   }
 
-  const connected = credentialState(runtime.type, runtime.credential_names) === "connected";
+  const connected =
+    credentialState(runtime.type, runtime.credential_names, runtime.details) === "connected";
   return (
     <div className="space-y-6">
       <PageHeader

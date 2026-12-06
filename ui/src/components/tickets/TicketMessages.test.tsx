@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TicketDetail } from "../../api/types";
-import { click, type Mounted, mount, settle } from "../../testDom";
+import { click, GITHUB_FORGE, GITHUB_TRACKER, type Mounted, mount, settle } from "../../testDom";
 import { TicketMessages } from "./TicketMessages";
 
 let view: Mounted | null = null;
@@ -26,6 +26,8 @@ async function show(review: Props["review"], extra: Partial<Props> = {}) {
     <QueryClientProvider client={qc}>
       <MemoryRouter>
         <TicketMessages
+          forge={GITHUB_FORGE}
+          tracker={GITHUB_TRACKER}
           ticket={TICKET}
           condition="waiting_gate"
           failing={false}
@@ -70,24 +72,62 @@ describe("a ticket waiting for a sandbox", () => {
   it("says the organization's limit and links the runtime", async () => {
     await waiting({});
     expect(message()?.textContent).toContain(
-      "Waiting for a sandbox. The Factorial-managed key runs 2 at a time.",
+      "Waiting for a sandbox. The Factorial Managed Key runs 2 at a time.",
     );
     expect(message()?.getAttribute("data-appearance")).toBe("information");
     expect(link()?.textContent).toBe("Open the runtime");
     expect(link()?.getAttribute("href")).toBe("/runtimes/codex-e2b");
   });
 
+  it("says the week's hours are used, when work starts again, and where to read more", async () => {
+    await waiting({ scope: "compute", limit: 20, resets_at: "2026-11-30T00:00:00+00:00" });
+    expect(message()?.textContent).toContain(
+      "Waiting for compute time. This organization used its 20 hours for the week. Work starts again on Monday, 00:00 UTC.",
+    );
+    expect(link()?.textContent).toBe("See usage");
+    expect(link()?.getAttribute("href")).toBe("/usage");
+    await view?.unmount();
+    await waiting({ scope: "compute", limit: 1, resets_at: "2026-11-30T00:00:00+00:00" });
+    expect(message()?.textContent).toContain("used its 1 hour for the week.");
+    await view?.unmount();
+    await waiting({ scope: "compute", limit: 20 });
+    expect(message()?.textContent).toContain("used its 20 hours for the week.");
+    expect(message()?.textContent).not.toContain("Work starts again");
+  });
+
+  it("says the month's Claude credit is used, or that the key is not offered", async () => {
+    await waiting({ scope: "credit", limit: 20, resets_at: "2026-12-01T00:00:00+00:00" });
+    expect(message()?.textContent).toContain(
+      "Waiting for model credit: this month's $20 model credit on the Factorial Managed Key is used. It starts by itself on Tuesday, 2026-12-01 00:00 UTC.",
+    );
+    expect(message()?.textContent).not.toContain("sandbox");
+    await view?.unmount();
+    await waiting({ scope: "credit", limit: 0, running: 0 });
+    expect(message()?.textContent).toContain(
+      "The Factorial Managed Key isn't available on this deployment. Use your own Model Provider key on the runtime.",
+    );
+  });
+
   it("says the pool is full", async () => {
     await waiting({ scope: "pool", limit: 40 });
     expect(message()?.textContent).toContain(
-      "Waiting for a sandbox. The Factorial-managed key is at its limit for all organizations.",
+      "Waiting for a sandbox. The Factorial Managed Key is at its limit for all organizations.",
     );
+  });
+
+  it("says work waits for a trial or subscription, whatever the key", async () => {
+    await waiting({ scope: "billing", limit: 0, running: 0 });
+    expect(message()?.textContent).toContain(
+      "Waiting for a subscription. This organization has no active trial or subscription. An owner can subscribe to start new work.",
+    );
+    expect(message()?.getAttribute("data-appearance")).toBe("warning");
+    expect(link()?.textContent).toBe("See usage");
   });
 
   it("warns that a limit of zero needs the organization's own key", async () => {
     await waiting({ limit: 0 });
     expect(message()?.textContent).toContain(
-      "The Factorial-managed key is not available to this organization. Store your own sandbox key on the runtime.",
+      "The Factorial Managed Key is not available to this organization. Store your own Sandbox Provider key on the runtime.",
     );
     expect(message()?.getAttribute("data-appearance")).toBe("warning");
   });

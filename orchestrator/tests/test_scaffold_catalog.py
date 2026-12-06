@@ -11,7 +11,7 @@ from tests.scaffold_lanes import STACKED, UNSTACKED
 
 def test_agent_entry_carries_its_variants():
     entry = catalog.entries()[("agent", "plan-agent")]
-    assert entry.version == 10
+    assert entry.version == 11
     assert "stacked" in entry.variants
 
 
@@ -24,7 +24,7 @@ def test_variant_files_are_keyed_by_relative_path():
 def test_markers_are_scanned_not_declared():
     """A template that starts using a new fact must be gated without touching CATALOG.yaml."""
     markers = catalog.entries()[("agent", "plan-agent")].variants["stacked"].markers
-    assert "__BRANCH_PREFIX__" in markers
+    assert "__BASE_BRANCH__" in markers
     assert markers <= set(catalog.MARKERS)
 
 
@@ -42,17 +42,13 @@ def test_stacked_variant_fits_a_stacked_lane():
     assert (offered, default_on, reason) == (True, True, None)
 
 
-def test_stacked_variant_is_withheld_on_an_unstacked_lane():
-    """The withheld reason must name the lane, not list markers: 'does not supply spec_prefix'
-    reads as nonsense against a config whose branches are literally spec/ and impl/."""
+def test_stacked_variant_is_unticked_on_an_unstacked_lane():
     config = parse_process(UNSTACKED, origin="t")
     entry = catalog.entries()[("agent", "build-agent")]
-    offered, _, reason = catalog.variant_fit(
+    offered, default_on, _ = catalog.variant_fit(
         entry, "stacked", derive_agent_facts(config, "build-agent"), config
     )
-    assert offered is False
-    assert reason is not None
-    assert "targets the base branch" in reason
+    assert (offered, default_on) == (True, False)
 
 
 def test_base_target_variant_fits_the_unstacked_sample_lane():
@@ -75,10 +71,16 @@ def test_base_target_variant_is_offered_but_unticked_on_a_stacked_lane():
     assert (offered, default_on) == (True, False)
 
 
-def test_base_target_prompts_never_name_a_stacked_only_fact():
-    for name in ("plan-agent", "build-agent", "test-agent"):
-        markers = catalog.entries()[("agent", name)].variants["base-target"].markers
-        assert not markers & {"__SPEC_PREFIX__", "__IMPL_PREFIX__"}, name
+def test_no_agent_template_names_a_branch():
+    """The process file is the one place branches are named; the runtime's workspace header
+    hands them to the agent, and the prompts say only "your branch" and "the base branch"."""
+    banned = re.compile(r"(?<![\w/.-])(sp|spec|impl)/|__(BRANCH|SPEC|IMPL)_PREFIX__")
+    for (kind, name), entry in catalog.entries().items():
+        if kind != "agent":
+            continue
+        for variant, meta in entry.variants.items():
+            for path, body in meta.files.items():
+                assert not banned.search(body), (name, variant, path, banned.search(body))
 
 
 def test_every_variant_names_its_lane_and_forge():
@@ -113,7 +115,7 @@ def test_mcp_component_is_in_the_catalog():
 def test_the_mcp_server_ships_as_an_inert_example_no_agent_declares():
     """A live server needs an endpoint, a secret and an allowlist entry a first commit lacks."""
     entry = catalog.entries()[("mcp", "product-docs")]
-    assert set(entry.variants[""].files) == {"product-docs.yaml.example"}
+    assert set(entry.variants[""].files) == {".mcp.json.example"}
     assert not any(
         meta.declares_mcp
         for (kind, _), agent in catalog.entries().items()

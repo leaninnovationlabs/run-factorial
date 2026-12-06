@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /**
- * The ticket source's GitHub connection: App or access token, which fields each mode shows, what
+ * The Git source's GitHub connection: App or access token, which fields each mode shows, what
  * a save sends, and what a reader without `projects:manage` is left with.
  */
 
@@ -12,7 +12,7 @@ import { keys } from "../../api/keys";
 import { holding, MEMBER_PERMISSIONS } from "../../api/organization.fixture";
 import type { GitHubConnection, ProjectDetail } from "../../api/types";
 import { choose, click, type Mounted, mount, settle, type } from "../../testDom";
-import { TicketSourceBody } from "./ProjectConfig";
+import { RepositorySetupBody } from "./ProjectConfig";
 
 let view: Mounted | null = null;
 
@@ -43,6 +43,7 @@ const detail = {
   blockers: [],
   warnings: [],
   readiness: [],
+  processes: [],
 } as unknown as ProjectDetail;
 
 const APP: GitHubConnection = {
@@ -56,6 +57,11 @@ const APP: GitHubConnection = {
   webhook_url: "https://factorial.example.com/factorial/webhooks/github/apps/123",
 };
 
+const PERMISSIONS = [
+  { scope: "contents", access: "write" },
+  { scope: "checks", access: "read" },
+];
+
 async function mounted(
   connection: GitHubConnection = APP,
   permissions?: string[],
@@ -64,11 +70,15 @@ async function mounted(
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   holding(qc, permissions);
   qc.setQueryData(keys.githubConnection(detail.id), connection);
+  qc.setQueryData(keys.githubPermissions, PERMISSIONS);
   vi.spyOn(api, "getGitHubConnection").mockResolvedValue(connection);
+  vi.spyOn(api, "getGitHubApp").mockRejectedValue(new Error("not here"));
+  // An empty list leaves the typed field, which these tests are about.
+  vi.spyOn(api, "searchRepositories").mockResolvedValue({ repositories: [], truncated: false });
   view = await mount(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
-        <TicketSourceBody project={project} rows={[]} />
+        <RepositorySetupBody project={project} rows={[]} />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -98,11 +108,12 @@ describe("the GitHub connection", () => {
     const root = await mounted(APP, undefined, stale);
     expect(root.querySelector<HTMLSelectElement>("select")?.value).toBe("github");
     expect(field(root, "GitLab URL")).toBeNull();
-    expect(field(root, "Issues repository")).not.toBeNull();
+    expect(field(root, "Repository URL")).not.toBeNull();
   });
 
   it("shows App fields by default and Token fields when chosen", async () => {
     const root = await mounted({ ...APP, mode: null, app_id: "", webhook_url: "" });
+    await settle();
     expect(root.textContent).toContain("Connect with");
     expect(field(root, "App ID")).not.toBeNull();
     expect(field(root, "Private key")).not.toBeNull();
@@ -118,18 +129,26 @@ describe("the GitHub connection", () => {
   it("shows the token consequences next to Access token", async () => {
     const root = await mounted({ ...APP, mode: "token", token_set: true });
     expect(root.textContent).toContain(
-      "Every agent run of this project gets this token, and it does not expire on its own. It may reach more than this repository. Factorial cannot check that it lacks the workflows permission. Whether its account can approve its own pull requests depends on that account's rights.",
+      "Every agent run of this project gets this token, and Factorial does not rotate it. Do not give it Workflows: an agent could then change the CI that runs with your repository's secrets, and Factorial cannot check this. Use an account that cannot approve pull requests here, so an agent cannot approve its own work. A GitHub App is safer: each run gets a one-hour token for this repository only.",
     );
-    expect(root.textContent).toContain(
-      "A fine-grained token for these repositories with: Contents, Issues and Pull requests read and write; Checks and Metadata read.",
+    const items = [...root.querySelectorAll("[data-permissions] li")].map((li) => li.textContent);
+    expect(items).toEqual([
+      "Contents: write. Push branches and read files.",
+      "Checks: read. Read CI results.",
+    ]);
+    const create = [...root.querySelectorAll("a")].find(
+      (a) => a.textContent === "Create one on GitHub",
     );
+    expect(create?.getAttribute("href")).toBe(
+      "https://github.com/settings/personal-access-tokens/new?name=Factorial&contents=write&issues=write&pull_requests=write&checks=read",
+    );
+    expect(create?.getAttribute("target")).toBe("_blank");
     expect(root.textContent).toContain("Leave blank to keep the stored token.");
   });
 
   it("sends only the fields typed, never empty secrets", async () => {
     const root = await mounted();
     const put = vi.spyOn(api, "putGitHubConnection").mockResolvedValue(APP);
-    vi.spyOn(api, "putTicketSource").mockResolvedValue({} as never);
     const update = vi.spyOn(api, "updateProject").mockResolvedValue({} as never);
     await type(field(root, "Private key"), "-----BEGIN KEY-----");
     await click(root.querySelector("button[type='submit']"));
@@ -142,29 +161,46 @@ describe("the GitHub connection", () => {
     expect(update).not.toHaveBeenCalled();
   });
 
-  it("sends the connection only once the ticket source is saved", async () => {
+  it("refreshes a renamed App's login without sending the form's edits", async () => {
+    const root = await mounted();
+    const put = vi
+      .spyOn(api, "putGitHubConnection")
+      .mockResolvedValue({ ...APP, bot_login: "renamed[bot]" });
+    await type(field(root, "Private key"), "-----BEGIN KEY-----");
+    const refresh = [...root.querySelectorAll("button")].find(
+      (each) => each.textContent === "Refresh from GitHub",
+    );
+    await click(refresh ?? null);
+    await settle();
+    expect(put).toHaveBeenCalledExactlyOnceWith(9042, { mode: "app" });
+    expect(root.textContent).toContain("GitHub says renamed[bot].");
+  });
+
+  it("sends the connection only once the repository is saved", async () => {
     const root = await mounted();
     const put = vi.spyOn(api, "putGitHubConnection").mockResolvedValue(APP);
     let saved: (value: never) => void = () => {};
-    vi.spyOn(api, "putTicketSource").mockReturnValue(
+    vi.spyOn(api, "updateProject").mockReturnValue(
       new Promise((resolve) => {
         saved = resolve;
       }),
     );
+    await type(field(root, "Repository URL"), "northwind/gadgets");
     await type(field(root, "Private key"), "-----BEGIN KEY-----");
     await click(root.querySelector("button[type='submit']"));
     await settle();
-    expect(api.putTicketSource).toHaveBeenCalled();
+    expect(api.updateProject).toHaveBeenCalledWith(9042, { github_repo: "northwind/gadgets" });
     expect(put).not.toHaveBeenCalled();
     saved({} as never);
     await settle();
     expect(put).toHaveBeenCalledTimes(1);
   });
 
-  it("sends no connection when the ticket source is refused", async () => {
+  it("sends no connection when the repository is refused", async () => {
     const root = await mounted();
     const put = vi.spyOn(api, "putGitHubConnection").mockResolvedValue(APP);
-    vi.spyOn(api, "putTicketSource").mockRejectedValue(new Error("refused"));
+    vi.spyOn(api, "updateProject").mockRejectedValue(new Error("refused"));
+    await type(field(root, "Repository URL"), "northwind/gadgets");
     await type(field(root, "Private key"), "-----BEGIN KEY-----");
     await click(root.querySelector("button[type='submit']"));
     await settle();
@@ -174,7 +210,6 @@ describe("the GitHub connection", () => {
   it("sends no bot username after switching from App to token", async () => {
     const root = await mounted();
     const put = vi.spyOn(api, "putGitHubConnection").mockResolvedValue(APP);
-    vi.spyOn(api, "putTicketSource").mockResolvedValue({} as never);
     await choose(field(root, "Connect with"), "token");
     await type(field(root, "Access token"), "ghp_new");
     await click(root.querySelector("button[type='submit']"));
@@ -185,11 +220,16 @@ describe("the GitHub connection", () => {
   it("sends a token project's bot username only when it was edited", async () => {
     const root = await mounted({ ...APP, mode: "token", token_set: true });
     const put = vi.spyOn(api, "putGitHubConnection").mockResolvedValue(APP);
-    vi.spyOn(api, "putTicketSource").mockResolvedValue({} as never);
     await type(field(root, "Bot username"), " ci-bot ");
     await click(root.querySelector("button[type='submit']"));
     await settle();
     expect(put).toHaveBeenCalledWith(9042, { mode: "token", bot_login: "ci-bot" });
+  });
+
+  it("lists the App's permissions from the API", async () => {
+    const root = await mounted();
+    expect(root.textContent).toContain("The App needs these permissions");
+    expect(root.querySelectorAll("[data-permissions] li")).toHaveLength(2);
   });
 
   it("shows the webhook URL from the connection", async () => {
@@ -230,5 +270,80 @@ describe("the GitHub connection", () => {
     const input = field(root, "Access token");
     expect(input?.parentElement?.parentElement?.textContent).toContain("Access token: Stored");
     expect(root.textContent).not.toContain("Installed on");
+  });
+});
+
+describe("the GitHub server", () => {
+  const sectionOpen = (root: HTMLElement) =>
+    root.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded") === "true";
+
+  it("folds Additional configuration away while nothing in it is set", async () => {
+    const root = await mounted();
+    expect(sectionOpen(root)).toBe(false);
+  });
+
+  it("opens on a stored server, and builds the token and App links from it", async () => {
+    const root = await mounted({
+      ...APP,
+      mode: "token",
+      token_set: true,
+      base_url: "https://ghe.example.com",
+      ca_bundle_set: true,
+    });
+    expect(sectionOpen(root)).toBe(true);
+    expect(field(root, "Server URL")?.value).toBe("https://ghe.example.com");
+    expect(root.textContent).toContain("CA certificate: Stored");
+    const create = [...root.querySelectorAll("a")].find((a) =>
+      a.textContent?.startsWith("Create one"),
+    );
+    expect(create?.getAttribute("href")).toMatch(
+      /^https:\/\/ghe\.example\.com\/settings\/personal-access-tokens\/new\?/,
+    );
+  });
+
+  it("saves the server URL and the CA typed", async () => {
+    const root = await mounted();
+    const put = vi.spyOn(api, "putGitHubConnection").mockResolvedValue(APP);
+    await click(root.querySelector("button[aria-expanded]"));
+    await type(field(root, "Server URL"), "https://ghe.example.com/");
+    await type(field(root, "CA certificate"), "-----BEGIN CERTIFICATE-----");
+    await click(root.querySelector("button[type='submit']"));
+    await settle();
+    expect(put).toHaveBeenCalledWith(9042, {
+      mode: "app",
+      app_id: "123",
+      base_url: "https://ghe.example.com",
+      ca_bundle: "-----BEGIN CERTIFICATE-----",
+    });
+  });
+
+  it("removes a stored CA certificate on save", async () => {
+    const root = await mounted({ ...APP, ca_bundle_set: true });
+    const put = vi.spyOn(api, "putGitHubConnection").mockResolvedValue(APP);
+    const remove = [...root.querySelectorAll("button")].find(
+      (each) => each.textContent?.trim() === "Remove certificate",
+    );
+    await click(remove ?? null);
+    expect(root.textContent).toContain("CA certificate: Removed on save");
+    await click(root.querySelector("button[type='submit']"));
+    await settle();
+    expect(put).toHaveBeenCalledWith(9042, { mode: "app", app_id: "123", ca_bundle: "" });
+  });
+
+  it("says a server URL with a port cannot be used", async () => {
+    const root = await mounted();
+    await click(root.querySelector("button[aria-expanded]"));
+    await type(field(root, "Server URL"), "https://ghe.example.com:8443");
+    expect(root.textContent).toContain("Leave out the port");
+  });
+
+  it("keeps drawing while a server URL is typed, and says it is not a URL yet", async () => {
+    const root = await mounted();
+    await click(root.querySelector("button[aria-expanded]"));
+    for (const partial of ["g", "ghe.corp", "https://"]) {
+      await type(field(root, "Server URL"), partial);
+      expect(root.textContent).toContain("Enter the server's URL, including https://.");
+    }
+    expect(field(root, "Server URL")).not.toBeNull();
   });
 });

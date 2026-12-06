@@ -26,6 +26,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from functools import cache
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Final, Literal
@@ -34,6 +35,8 @@ from urllib.parse import urlsplit
 import httpx
 from githubkit import Response
 
+from orchestrator.forge.host import GITHUB_ORIGIN
+from orchestrator.forge.hosts import HostLookupFailed, HostRefused, check_fetch_url
 from orchestrator.github.client import GitHubClient, split_repo
 from orchestrator.github.observer import PER_PAGE, raw_pages
 
@@ -68,14 +71,22 @@ RefKind = Literal["asset", "file", "external"]
 
 _UUID: Final = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _UUID_RE: Final = re.compile(_UUID, re.IGNORECASE)
-#: Today's `user-attachments/assets/<uuid>`, and the 2023-24 `<owner>/<repo>/assets/<uid>/<uuid>`.
-_GITHUB_ASSET: Final = re.compile(
-    rf"https://github\.com/(?:user-attachments/assets|[\w.-]+/[\w.-]+/assets/\d+)/{_UUID}",
-    re.IGNORECASE,
-)
-_GITHUB_FILE: Final = re.compile(
-    r"https://github\.com/user-attachments/files/\d+/[^\s)\"'<>\]]+", re.IGNORECASE
-)
+
+
+@cache
+def _upload_patterns(origin: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Uploads on the server at `origin`: today's `user-attachments/assets/<uuid>` and the
+    2023-24 `<owner>/<repo>/assets/<uid>/<uuid>`, then a non-image file."""
+    site = re.escape(origin)
+    return (
+        re.compile(
+            rf"{site}/(?:user-attachments/assets|[\w.-]+/[\w.-]+/assets/\d+)/{_UUID}",
+            re.IGNORECASE,
+        ),
+        re.compile(rf"{site}/user-attachments/files/\d+/[^\s)\"'<>\]]+", re.IGNORECASE),
+    )
+
+
 #: Pre-2023 uploads, public by URL, and signed links pasted as they are.
 _USER_IMAGES: Final = re.compile(
     r"https://(?:private-)?user-images\.githubusercontent\.com/[^\s)\"'<>\]]+", re.IGNORECASE
@@ -102,9 +113,12 @@ def _asset_key(url: str) -> str:
     return uuids[-1].lower() if uuids else url
 
 
-def _is_github(url: str) -> bool:
+def _is_github(url: str, origin: str) -> bool:
     host = urlsplit(url).hostname or ""
-    return host == "github.com" or host.endswith(".githubusercontent.com")
+    return (
+        host in ("github.com", urlsplit(origin).hostname)
+        or host.endswith(".githubusercontent.com")
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,11 +133,13 @@ class MediaRef:
 @dataclass(frozen=True, slots=True)
 class ItemRef:
     """One observed item: the issue itself (`id` None), or a comment, review or inline comment on
-    issue or PR `number`."""
+    issue or PR `key`. `on_ticket` says which side holds it: the tracker, or the code host (a
+    pull request's text), which decides where its images are fetched."""
 
     kind: ItemKind
-    number: int
+    key: str
     id: int | None = None
+    on_ticket: bool = True
 
 
 class SignedUrl:
@@ -159,15 +175,17 @@ class Embedded:
     url: SignedUrl | None
 
 
-def media_refs(text: str) -> tuple[MediaRef, ...]:
+def media_refs(text: str, origin: str = GITHUB_ORIGIN) -> tuple[MediaRef, ...]:
     """Every media link in `text`, in order, once each — the cheap gate that decides whether a
     run pays for any `body_html` call at all. A match is only a candidate: a link inside a code
-    span matches here and is embedded nowhere, and `body_html` decides."""
+    span matches here and is embedded nowhere, and `body_html` decides. `origin` is the
+    project's GitHub server."""
     found: list[tuple[int, MediaRef]] = []
-    for match in _GITHUB_ASSET.finditer(text):
+    asset, upload = _upload_patterns(origin)
+    for match in asset.finditer(text):
         url = match.group(0)
         found.append((match.start(), MediaRef("asset", bare(url), _asset_key(url))))
-    for match in _GITHUB_FILE.finditer(text):
+    for match in upload.finditer(text):
         url = bare(match.group(0))
         found.append((match.start(), MediaRef("file", url, url)))
     for match in _USER_IMAGES.finditer(text):
@@ -177,7 +195,7 @@ def media_refs(text: str) -> tuple[MediaRef, ...]:
         for match in pattern.finditer(text):
             url = unescape(match.group(1))
             try:
-                github = _is_github(url)
+                github = _is_github(url, origin)
             except ValueError:  # `urlsplit` refuses a malformed host, and an author can type one
                 continue
             if not github:
@@ -203,8 +221,10 @@ class _Tags(HTMLParser):
             self.found.append((tag, src, values.get("data-canonical-src")))
 
 
-def embedded_media(body_html: str) -> dict[str, Embedded]:
-    """The images and videos GitHub rendered into one item, by asset key."""
+def embedded_media(body_html: str, origin: str = GITHUB_ORIGIN) -> dict[str, Embedded]:
+    """The images and videos GitHub rendered into one item, by asset key. An Enterprise Server
+    at `origin` serves its uploads from its own host, unsigned: those download as rendered."""
+    own = urlsplit(origin).hostname if origin != GITHUB_ORIGIN else None
     parser = _Tags()
     parser.feed(body_html)
     parser.close()
@@ -223,7 +243,7 @@ def embedded_media(body_html: str) -> dict[str, Embedded]:
         elif host == SIGNED_HOST:
             key = _asset_key(src)
             url = SignedUrl(src) if "jwt=" in parts.query else None
-        elif host == LEGACY_HOST:
+        elif host in (LEGACY_HOST, own):
             key, url = _asset_key(src), SignedUrl(src)
         elif host == "github.com":
             key, url = _asset_key(src), None
@@ -268,7 +288,7 @@ class _RedactSignedUrls(logging.Filter):
                 host = urlsplit(str(arg)).hostname
             except ValueError:
                 return arg
-            if host in _DOWNLOAD_HOSTS:
+            if host in _DOWNLOAD_HOSTS or "jwt=" in str(arg) or "token=" in str(arg):
                 return bare(str(arg))
         return arg
 
@@ -326,18 +346,21 @@ class MediaLimits:
 
 
 class _Bodies:
-    """`body_html` per (kind, number), fetched once per round; `fresh` re-fetches, which is what
+    """`body_html` per (kind, key), fetched once per round; `fresh` re-fetches, which is what
     renews every signature in it."""
 
-    def __init__(self, fetch: Callable[[ItemKind, int], Awaitable[dict[int | None, str]]]) -> None:
+    def __init__(
+        self, fetch: Callable[[ItemKind, int], Awaitable[dict[int | None, str]]], origin: str
+    ) -> None:
         self._fetch = fetch
-        self._cache: dict[tuple[ItemKind, int], dict[int | None, str]] = {}
+        self._origin = origin
+        self._cache: dict[tuple[ItemKind, str], dict[int | None, str]] = {}
 
     async def embedded(self, item: ItemRef, *, fresh: bool) -> dict[str, Embedded]:
-        key = (item.kind, item.number)
+        key = (item.kind, item.key)
         if fresh or key not in self._cache:
-            self._cache[key] = await self._fetch(item.kind, item.number)
-        return embedded_media(self._cache[key].get(item.id, ""))
+            self._cache[key] = await self._fetch(item.kind, int(item.key))
+        return embedded_media(self._cache[key].get(item.id, ""), self._origin)
 
 
 class GitHubMedia:
@@ -353,6 +376,7 @@ class GitHubMedia:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._client = client
+        self._origin = client.web_origin
         self._repo = repo
         self._owner, self._name = split_repo(repo)
         self._transport = transport
@@ -373,6 +397,7 @@ class GitHubMedia:
                 asyncio.timeout(self._limits.budget_seconds),
                 httpx.AsyncClient(
                     transport=self._transport,
+                    verify=self._client.verify,
                     follow_redirects=False,
                     timeout=httpx.Timeout(15.0, connect=5.0),
                 ) as http,
@@ -386,7 +411,7 @@ class GitHubMedia:
     async def _resolve(
         self, http: httpx.AsyncClient, wanted: Sequence[tuple[ItemRef, MediaRef]]
     ) -> tuple[Fetched | Unavailable | None, ...]:
-        bodies = _Bodies(self._fetch_bodies)
+        bodies = _Bodies(self._fetch_bodies, self._origin)
         out: list[Fetched | Unavailable | None] = []
         count = total = 0
         for item, ref in wanted:
@@ -442,8 +467,18 @@ class GitHubMedia:
     ) -> Fetched | Unavailable:
         target = url.reveal()
         parts = urlsplit(target)
-        if parts.scheme != "https" or parts.hostname not in _DOWNLOAD_HOSTS:
+        own = urlsplit(self._origin).hostname if self._origin != GITHUB_ORIGIN else None
+        if parts.scheme != "https" or (
+            parts.hostname not in _DOWNLOAD_HOSTS and parts.hostname != own
+        ):
             return Unavailable(ref, NOT_ACCESSIBLE)
+        if parts.hostname == own:
+            try:
+                await check_fetch_url(target, operator_base="")
+            except HostRefused:
+                return Unavailable(ref, NOT_ACCESSIBLE)
+            except HostLookupFailed as exc:
+                raise MediaTransient(f"looking up {bare(target)} failed: {exc}") from None
         too_large = Unavailable(ref, f"larger than {self._limits.image_bytes // _MB} MB")
         chunks: list[bytes] = []
         try:

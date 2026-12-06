@@ -1,13 +1,13 @@
 # Factorial — High-Level Design
 
 **Status:** v0.17 · 2026-11-03
-**Scope of this phase:** GitHub (Issues + PRs + Actions) and GitLab (issues, pull/merge requests and CI). App Runtime is out of scope.
+**Scope of this phase:** GitHub (Issues + PRs + Actions) and GitLab (issues, pull/merge requests and CI), plus any tracker that implements the tracker contract (§9). App Runtime is out of scope.
 
 ## 1. Overview
 
 The Software Factory automates the **Agent Development Life Cycle (ADLC)** — an SDLC where AI
-agents do the work of each phase (refine, develop, …) and humans approve at defined gates. Forge
-issues are the unit of work. Each ticket flows through a configuration-driven workflow;
+agents do the work of each phase (refine, develop, …) and humans approve at defined gates. Tickets
+(forge issues, or another tracker's, through the tracker contract) are the unit of work. Each ticket flows through a configuration-driven workflow;
 each step either runs an agent or waits on a human gate. All artifacts (source, specs, config)
 live in the project's GitHub or GitLab repository on ticket-specific branches.
 
@@ -198,9 +198,11 @@ Concurrency safety: one lease per ticket; agent spawns are idempotent on
 
 **Ticket-status projection:** issue labels `factorial:<step>` plus `factorial:blocked`,
 `factorial:interrupted`, `factorial:waiting`, `factorial:exit`, `factorial:done` (tech-stack.md
-decisions 26, 29 and 56). GitHub remains the default ticket source; an explicit GitLab source
-routes every forge operation through that project's GitLab client and never falls back to the
-GitHub App (tech-stack decision 60).
+decisions 26, 29 and 56). GitHub remains the default host. A project whose Git source is GitLab
+(`settings.forge`) routes every forge operation through that project's GitLab client, takes its
+tickets from GitLab Issues, and never falls back to the GitHub App (tech-stack decision 64). Each
+project also names its own server address and CA, for GitHub as for GitLab, and one set of host
+rules applies to both forges (decision 99).
 
 ### 3.2 Agent Runtime (wrapper)
 
@@ -344,12 +346,11 @@ YAML, one file per process, stored under `.factorial/processes/` on each target 
     process-standard.yaml     # the layout from here on
     process-hotfix.yaml
   agents/<name>/agent.yaml
-  mcp/<name>.yaml
+  .mcp.json
 ```
 
 The stem **minus its `process-` prefix** is the process name, enforced against the file's own
-`name:` — the rule `agents/<name>/agent.yaml` already follows, and the shape `mcp/<name>.yaml`
-already uses. So `processes/process-hotfix.yaml` declares `name: hotfix` and answers to
+`name:` — the rule `agents/<name>/agent.yaml` already follows. So `processes/process-hotfix.yaml` declares `name: hotfix` and answers to
 `factorial:process:hotfix`. The prefix is redundant with the folder and is there anyway: these
 files are read far more often in an editor tab than in a directory listing, and
 `process-hotfix.yaml` says what it is where `hotfix.yaml` does not.
@@ -363,14 +364,10 @@ would fail an old non-slug snapshot into quarantine (tech-stack.md decision 31).
 "unknown keys are fatal" posture as everything else in the folder — a lane an operator believes
 they added, silently skipped over a filename typo, is exactly what the strictness prevents.
 
-The legacy single-process layout, `.factorial/process.yaml`, is **read for ever and never written
-again** (tech-stack.md decision 37). It keeps whatever `name:` it carries: the identity rules
-above guard a NEW lane, and a repo that predates the folder is not asked to rename its process —
-there is nothing to migrate a pinned snapshot to. A repo carrying BOTH layouts is refused at sync,
-naming the file to delete; silently preferring one would leave an operator editing a file nothing
-reads. Because the authoring surface writes only the folder, it refuses ANY edit to a repo still
-on the root file, not just one that adds a second lane — writing beside it would create exactly
-that mixed layout. Migration is one `git mv` an operator makes deliberately.
+The legacy single-process layout, `.factorial/process.yaml`, and the `.adlc/` folder are **no
+longer read from a repo** (tech-stack.md decision 53): a sync reads only `processes/` on the
+`factorial` branch, which starts empty. A pinned snapshot from either layout still runs, because
+it is stored JSONB, not read again.
 
 - `defaults` — timeout, retry, escalation applied to every agent step. An escalation parks the
   ticket under `factorial:blocked` until a person releases it, by removing the label or by an
@@ -547,14 +544,18 @@ service, or their withdrawal, and the latest one per run IS that run's preview �
 preview table, because the event's `step_run_id` is exactly the identity a URL must stay bound
 to. `preview_requested` and `preview_stop_requested` are a reviewer's Start and Stop, recorded
 like `interrupt_requested`; `preview_started`, `preview_failed` and `preview_stopped` are the
-loop's answers. `step_changes_requested` is a dashboard change request, recorded against the
+loop's answers; `preview_failed` carries `code: no_hours` when the organization's hours on the
+managed key refused the start (tech-stack.md decision 102), and no `code` for any other failure.
+`step_changes_requested` is a dashboard change request, recorded against the
 waiting gate's run; the gate's `gate_rejected` answers it by `change_request_id`, or
 `step_changes_refused` does with a reason. `preview_page_observed` is no longer appended: it
 recorded where a run's page landed on a branch of its own, before the summary became a declared
 file, and the log keeps those (tech-stack decision 71). `run_outputs_observed` records, when a
 run of a step that declares `preview.files` ends, every file the step's attempts changed on the
 run's branch; a step that awaits review (§7.20) is also recorded at each idle spell before that,
-and again when its branch moves while it waits.
+and again when its branch moves while it waits. `run_outputs_progress` is the same record
+taken while a run works, each time its branch moves; the API reads it only while the run has no
+`run_outputs_observed`.
 The API selects the declared files from the latest one per run (tech-stack decision 71). `preview_kept` is a person's
 Keep running; it moves only when the
 preview closes for idle. `preview_stopped` carries a `reason` (`idle`, `renewal` or `continued`),
@@ -593,7 +594,10 @@ backoff the ticket waits out; the loop counts that run's retry as due, and the n
 an older event without `via` is a label release — and a rollover's never re-bases the deadline.
 `session_resume_requested{by, has_answer, answer?}` is the dashboard's
 Resume, recorded like `interrupt_requested`; an `agent_resumed{request_id}` or
-`session_resume_refused{request_id, reason}` answers it. `session_resume_skipped{reason,
+`session_resume_refused{request_id, reason}` answers it. A refusal for `no_hours` also carries
+`resets_at`, absent when the managed key is not available to the organization at all; a label
+release refused for it writes one too, with `via: label` and no `request_id`, once per park and
+reset. `session_resume_skipped{reason,
 previous_step_run_id}` says why a rework or a person's Retry started a fresh session instead of
 resuming the previous attempt's: `runtime_changed`, `cli_version_changed`, `past_retention`,
 `no_session`, `not_kept` or `no_branch`; an event from before every run was a session may say
@@ -603,7 +607,7 @@ started_at}` and `inspect_parked{reason, failed?}` are an open session's request
 of the inspect pass, which is deployment-wide because no ticket's pass reaches a done ticket;
 `inspect_close_requested` is a person's Close session, answered by the park; a
 refused request is answered by `inspect_parked{failed: true}`, and no sandbox's own words reach
-either answer. `terminal_attached{via}` and `terminal_detached` record viewers, `via` naming the
+either answer. Its `reason` of `no_hours` carries `resets_at` as above. `terminal_attached{via}` and `terminal_detached` record viewers, `via` naming the
 credential (`cookie` or `ticket`), `terminal_seat_taken{by, from, forced}` a viewer taking the run's
 one writer seat, and `terminal_input{by, bytes}` one burst of typing — who and how much, never the
 content (§7.14); the latest one holds off an IDLE session's finish and idle park, and any one
@@ -658,9 +662,10 @@ next_attempt}` is the dashboard's Retry: the next attempt's `step_started` answe
 `step_retry_refused{request_id, reason}` with `stale`, `gate`, `not_escalated`, `off_the_floor`,
 `preconditions_unmet` (with `unmet`), `spawn_refused` (the runtime refused; the ticket is blocked),
 `spawn_failed` (the substrate failed, with `detail`; the ticket is as it was), `unavailable` (the
-forge could not be read for 2 minutes), `sandbox_limit` (the managed key's limit is reached; the
-ticket is as it was) or `conflict_fixed` (a conflict fix's pull request needs none now; the ticket
-went back to its gate); a redo, a
+forge could not be read for 2 minutes), `sandbox_limit` (the managed key's limit is reached, with
+`scope`, `limit` and `running`, and for `compute`, the weekly hours, `resets_at` and
+`used_seconds`; the ticket is as it was) or `conflict_fixed` (a conflict fix's pull request
+needs none now; the ticket went back to its gate); a redo, a
 restart or an exit answers it too. `completion_requested{step, attempt, allow_unmet,
 seen_failures}` is Force complete: `step_accepted_on_request{request_id, from_status}` answers it
 when the postconditions hold, `step_forced{request_id, failures, from_status}` when a person
@@ -674,8 +679,8 @@ unmet preconditions or finds no pull request.
 `step_approved{step, attempt, head_sha, branch, approved_by, requested_via}` is a person's Approve
 of a run whose step awaits review (§7.20). It is not a request, and nothing answers it:
 `request_approval()` reads the run's latest one whenever the loop judges the run.
-`issue_create_requested` and `issue_created{request_id, repo, number, recovered}` bracket an
-issue opened through MCP. Neither stores the title or the body (§2.9).
+`issue_create_requested` and `issue_created{request_id, repo, external_key, number, recovered}` bracket an
+issue opened through MCP; `number` is present only when the key is numeric. Neither stores the title or the body (§2.9).
 
 Read models derived from it: **dashboard** (tickets by step, in-flight agents, throughput),
 **audit trail** (full per-ticket timeline), **cost per issue** (sum of `costUsd` by ticket/step;
@@ -726,7 +731,11 @@ control, because an injection defeats prompt rules by definition.
    own store holds only that substrate's bootstrap credential — no GitHub tokens, no model keys —
    with one exception: E2B's egress rules hold a run's model credential, its GitHub token and its
    MCP servers' headers while its sandbox runs, so that the agent never can (tech-stack.md
-   decision 25). The E2B key never enters a sandbox.
+   decision 25). The E2B key never enters a sandbox. The orchestrator revokes a
+   run's App token when the run ends or parks, so the proxy's copy dies with the run. The revoke
+   is best effort and held in process memory, so a token a restart forgets lives out its hour
+   (tech-stack.md decision 106). E2B's metadata service (MMDS, 169.254.169.254) answers inside
+   the sandbox, but it holds only E2B's own data and no Factorial secret.
 2. **One GitHub App, one permission profile** (deliberately simplified for now — see the accepted
    cost below): `contents: write`, `pull_requests: write`, `issues: write`, `metadata: read`,
    `checks: read`. The `checks` scope exists for read-only CI observation (`ci_green`); write
@@ -799,15 +808,43 @@ the *default* an agent gets when its manifest asks for nothing, not the only pro
    carve-out here and in `check_granted` as a deliberate, dated amendment — never
    absorbed by relaxing the comparison to "extra grants are fine".
 
-7. **Each project brings its own GitHub connection; the deployment holds none** (tech-stack.md
-   decision 82). The key, the webhook secret and the token are the project's encrypted `secret`
+7. **Each project brings its own GitHub connection; the deployment holds none but its own App,
+   where an operator sets one up** (tech-stack.md decisions 82 and 100). For an App or a token of
+   the project's own, the key, the webhook secret and the token are the project's encrypted `secret`
    rows; the App ID, the bot login and the installations are `project.settings["github"]`. A
    project with no connection is not ready, and the worker holds its tickets without failing
    them. An App connection keeps items 2–6 unchanged. A token connection gives every run of the
    project the stored token as `GH_TOKEN`: it does not expire, its reach is whatever the token
    was made with, item 6's check cannot apply, and "never `workflows: write`" (§7.2) and the
    author-cannot-approve rule (§7.3) hold only if the token was made that way. The person who
-   chooses it accepts that, and the page says so beside the choice.
+   chooses it accepts that, and the page says so beside the choice. A `merge` gate (tech-stack.md decision 98)
+   lets such a person pass a gate by merging, at the cost §7.3 names.
+
+   **The deployment's own App (mode `factorial`, github.com only).** An operator can set up one
+   public App for the deployment (`FACTORIAL_GITHUB_APP__*`). A project on it stores no
+   credential. Its private key reaches every installation of the App, so the project's authority
+   is the repository IDs a person proved by signing in to GitHub as an admin of them, for that
+   organization and in that dashboard session. Items 2, 3, 5 and 6 hold, and three checks keep two
+   customers apart: every mint names the project's repository IDs, GitHub's reply must cover
+   exactly those repositories by ID and by name, and a repository outside them is refused before
+   GitHub is called. A run's token covers the code repository alone. The user's GitHub token is never
+   stored, and is revoked after the read. Any admin of a repository proves it, an outside
+   collaborator too, so two organizations can each connect a project to one repository; the
+   repository's owner decides who is an admin, and the App's installation decides where it goes.
+
+   The private key, the webhook secret and the client secret never appear in a response, an event,
+   a log line, a run's secrets, a sandbox or the assistant's process. The app refuses to start
+   with them beside a host offer, and while they are set the worker starts, resumes and opens no
+   session on the host, because an agent there can read the deployment's settings. A host session
+   that already runs is not stopped, so an operator drains them first.
+
+   **Accepted cost: one key reaches every customer's installation.** A leak of it, or of the
+   deployment's settings, is a leak of every repository the App is installed on, at the App's
+   permissions, until the key is deleted on GitHub. Nothing in the deployment bounds that. The checks
+   above bound what this code asks for, not what the key can do. The App holds no `workflows` (§7.2), and
+   a project or a self-hosted install that does not accept the cost uses an App of its own, whose
+   key reaches its own installations only. A project's own connection that holds this App's key is
+   refused every account but the one that owns the App.
 
 8. **A deployment may provide one sandbox key** (tech-stack.md decision 97). The key is one
    setting, a secret like the master key. A runtime row marks itself `sandbox_key: managed`
@@ -826,6 +863,19 @@ the *default* an agent gets when its manifest asks for nothing, not the only pro
    waiting for a person does not count. It is exact in one worker, soft in the gap of
    tech-stack.md decision 40, and gates new runs only, so the sandboxes alive can exceed it:
    E2B's own limits are the hard stop.
+
+   A deployment may also set weekly hours for each organization on the key (tech-stack.md
+   decision 102); unset, there are none. The worker derives the hours used from the runs stamped
+   `step_run.sandbox_key = managed` and the event log, and stores no balance. At zero it starts
+   no run, resumes no session a person asks for, and opens no preview and no session view. It
+   stops nothing live, so each live session can pass the limit by up to its 4-hour ceiling.
+   Own-key runs are never held or counted. Free hours go to the first organization an account creates, and
+   many accounts still multiply them: this limits spend and is not a security control.
+
+9. **A tracker's credential never enters a run.** A run whose ticket is outside the repository
+   its code-host token covers gets no access to the ticket: the ticket reaches it only as the
+   inputs its step declares, and Factorial alone holds the tracker's credential (tech-stack.md
+   decision 112). The code-host token of item 3 is unchanged and keeps `issues: write`.
 
 ### 7.2 Why `workflows: write` is withheld
 
@@ -846,6 +896,10 @@ cannot modify workflow files without this permission, so withholding it closes t
 
 That pairing, not agent obedience, is why no agent-produced change reaches `main` unreviewed.
 
+A gate of `type: merge` weakens this on purpose (tech-stack.md decision 98). It advances on any
+merge, so an agent that holds a token project's token can merge its own pull request and pass the
+gate, and its merge is recorded as the token owner's decision.
+
 ### 7.4 Declared secrets are a manifest, not a boundary
 
 An agent manifest's `secrets:` block lists what must be minted for that agent. It is **not** an
@@ -860,9 +914,11 @@ sees a placeholder.
 
 ### 7.5 MCP servers: the repo selects, the operator permits
 
-Agents may be given MCP servers. Each one is a runtime-neutral manifest at `.factorial/mcp/<name>.yaml`
-(or `agents/<agent>/mcp/<name>.yaml` for one agent), referenced by name from `agent.yaml`'s `mcp:`
-block — the same local/shared split, and the same resolve-at-the-pinned-sha treatment, as `skills:`.
+Agents may be given MCP servers. Each one is an entry of `.factorial/.mcp.json`, in the
+`{"mcpServers": {...}}` shape other MCP clients read, with Factorial's own fields under a
+`factorial` key; `agent.yaml` names the ones it uses in a `mcp:` list, resolved at the pinned sha
+like `skills:` (tech-stack decision 116). A commit from before that layout keeps its
+`mcp/<name>.yaml` files and `mcp: {local, shared}` block for the tickets pinned to it.
 
 1. **`.factorial/` is not a trust boundary for tools.** It lives in the repo agents open PRs against, so
    an agent can propose granting itself a server. Pinning bounds that (an in-flight ticket keeps its
@@ -960,8 +1016,7 @@ The Complex lane's full historical account is in git history at `6a8fbaf`.
 
 Config lives on a branch named `factorial` in each target repo, not on the default branch
 (tech-stack.md decision 53). `POST /projects/{id}/config-branch` seeds it: an orphan commit whose
-tree holds only the config folder as it is at the default branch head, or only a README for an
-operator starting from a template, recorded as a `config_branch_created` event. An operator protects it with a ruleset — no force-push, no
+tree holds only a README, recorded as a `config_branch_created` event. An operator protects it with a ruleset — no force-push, no
 deletion, no rule that refuses the App's direct commits, and a bypass for the admin role only —
 since the App never holds `administration: write`.
 
@@ -979,7 +1034,8 @@ a commit that deletes files the branch has, and `POST /projects/{id}/config-rest
 commits the folder back to an earlier synced version's (tech-stack decision 93): each is the
 operator's own dashboard action, and each builds only on a head the orchestrator vouches for. A
 deletion is refused on the MCP and chat surfaces, and no MCP or chat tool calls a restore. `POST /projects/{id}/config-checks` runs the commit's
-checks on a draft and writes nothing.
+checks on a draft and writes nothing. Its problems, and those of the live check of the process text,
+carry the lines they are about (tech-stack decision 101).
 `POST /projects/{id}/config-preview` answers what such a request would create, reading the
 `factorial` branch and writing nothing (both answer 409 until the branch exists); the operator
 inspects, selects and may edit any candidate file it returns before it is ever submitted. Six
@@ -1048,14 +1104,14 @@ structural bounds:
    stubbed regardless of what the operator ticks.
 5. **A shared component is offered only because some agent's lane-matching variant declares it —
    but shipping it no longer implies shipping that agent, or the reverse.** `.factorial/skills/<name>/
-   SKILL.md` and `.factorial/mcp/<name>.yaml` are proposed at all only when some agent's matching
-   variant names them in `skills.shared`/`mcp.shared`, read back out of that manifest rather than
+   SKILL.md` and an MCP server are proposed at all only when some agent's matching
+   variant names them in `skills.shared`/`mcp:`, read back out of that manifest rather than
    listed separately — the manifest is what the loader validates and what the runtime resolves at
    the pin, so a name in one and not the other is a 404 an hour into a run. Declaring policy for
    an agent we know nothing about is still the guess bound 3 forbids, so nothing is ever offered
    that no variant declares — except a component the catalog marks `offered_with` an agent,
    offered undeclared wherever the config names that agent: the `product-docs` MCP server as the
-   inert `mcp/product-docs.yaml.example` (a live server needs an endpoint, a secret and an
+   inert `.mcp.json.example` (a live server needs an endpoint, a secret and an
    allowlist entry). What ships, though, is decided by selection alone: the shared
    component and the declaring agent are separate files with independent ticks in the explorer, so
    an operator can select the skill or MCP server while leaving every one of that agent's own
@@ -1417,8 +1473,8 @@ person's `!` command and an open session all run as `factorial`, so each can:
   forged prompt hook or keystroke moves the session's last input, which holds off a finish or an
   idle park; a forged `last_input_at` never engages the session, so its silent stop still ends
   and retries, and the predicates still decide the outcome.
-- **Read every run's keys.** Another run's environment through `/proc` holds its GitHub token and
-  model key; `/app/.env`, which the worker reads as the same user, holds the master key; and
+- **Read every run's keys.** Another run's environment through `/proc` holds its GitHub
+  token and model key; `/app/.env`, which the worker reads as the same user, holds the master key; and
   every run's config dir is readable.
 - **Keep a run from ending.** Holding a run's `supervise.lock`, or putting a link in its place,
   keeps every supervisor from reading the session. Killing a server and starting a look-alike
@@ -1439,7 +1495,9 @@ person's `!` command and an open session all run as `factorial`, so each can:
   §7.13's accepted residual.
 
 None of it reaches past what a host agent already holds as `factorial` (decision 16); tmux only
-makes typing into another run easy. Containing it needs the TUI to run as a user apart from the
+makes typing into another run easy. What that user holds must therefore stay one deployment's own:
+a deployment that holds its own GitHub App, whose key reaches every installation, starts, resumes
+and opens no host session (§7.1 item 7). Containing it needs the TUI to run as a user apart from the
 worker's, the revisit trigger below.
 
 **Accepted cost: the bearer token is operator-equivalent here too.** Sessions and terminal tickets
@@ -1649,8 +1707,8 @@ Nine costs are accepted:
    agent input with no author filter (`worker/inputs.py`).
 5. **A ceiling park stays a person's to lift.** `factorial_ticket_resume` refuses a session
    parked at its wall-clock ceiling. An MCP token is an operator credential, but a model under
-   prompt injection could press Resume at every park, and then the ceiling would no longer bound
-   the session's spend (decision 56). `_live_since` still counts only a dashboard Resume, so an
+   prompt injection could resume the session at every park, and then the ceiling would no longer bound
+   the session's spend (decision 56). `_live_since` still counts only a dashboard resume (the Open session button), so an
    MCP resume that got past the service would park again on the next tick.
 6. **An XSS in the dashboard can mint a persistent credential.** The `Origin` check stops a
    cross-site request, not script running on the dashboard's own origin, so `cors_origins` must
@@ -1697,18 +1755,23 @@ model that has read injected issue text could delete that sentence or widen who 
 shared skill under `skills/` loads into an agent's context the same way a prompt does, so it
 could carry the contrary instruction.
 
-**Guard.** On the MCP and chat surfaces, every surface but the dashboard, the config service
-refuses any file the commit would write or edit under `.factorial/agents/` or
-`.factorial/skills/`, and leaves those paths out of `offered`. It also refuses any approver change, compared parsed against the base version of the
+**Guard.** The MCP and chat surfaces may write files under `.factorial/agents/` and
+`.factorial/skills/` (tech-stack.md decision 107). A commit whose agent file drops the
+prohibition sentence lands with a warning that names the file. On the chat surface a person
+approves the diff card first. On the MCP surface no person reads the diff, so the warning is the
+only check (an accepted cost). On both surfaces the service refuses any approver change, compared parsed against the base version of the
 process file. On a lane that exists on the base, adding, removing or renaming a human gate counts
 as an approver change, as does a change to a gate's `approvers` or `approverPermission`. On a
 brand-new lane, gates may be added only with `approvers` and `approverPermission` both unset.
 Each refusal is an `Invalid` that names the change as dashboard-only. The dashboard's Commit is
-unchanged. This keeps the prompt-level controls, the text that loads beside them, and the
-approvers of an existing lane behind a person. Everything else in the folder stays reachable from
-a model.
+unchanged. This keeps the approvers of an existing lane behind a person. Everything else in the folder
+stays reachable from a model.
 
-Two risks remain, both accepted:
+Three risks remain, all accepted:
+
+- An MCP client can remove the prohibition sentence from an agent's prompt, or write a skill
+  that contradicts it. The commit warns and lands. Gate approval, protected `main` and the App's
+  inability to approve its own pull request still bound what a run can do.
 
 - A new lane committed through MCP may carry gates with the approver fields unset, which means any
   non-App reviewer may approve. Branch protection on `main` still bounds what a merge can do.
@@ -1757,37 +1820,44 @@ tools, which read and propose.
    OS user, `factorial-assistant`, in the image (on a laptop or on AWS), and cannot read
    `/app/.env`. It holds the database URL and the API token, so every stored secret is opaque to
    it. The API hands it each turn's model credential, only for the API bearer and only the one
-   stored for the backend and auth mode the turn runs. A master key that reaches it in the image
-   stops it at start. `make dev` runs it as the developer from the API's `.env`, where it blanks
-   the key for itself; a laptop has no OS-user boundary. Its tools read GitHub and GitLab
-   through entries the API hands it,
-   per organization and per project. For an App project the entry is a
-   read-only token the API mints with that project's App key, for the project's repo and intake
-   repo, with `contents`, `issues`, `pull_requests`, `checks` and `metadata` at `read`, and
-   asserts that GitHub granted exactly that. A token project's entry holds no token: its base URL
-   is the API's GET-only proxy for that project, which adds the stored token server-side. A
-   GitLab project's entry is the same, on the API's GitLab read proxy, and names the project's
-   bot login. That proxy reads only the project's own GitLab repo and intake repo, and under
-   each only the project itself and its `repository/`, `issues/`, `merge_requests/` and
-   `members/` reads, which are what the chat tools read. The stored token is a Maintainer's, so
-   the rest (`variables`, `jobs`, `pipelines`, `hooks` and the project's tokens) could hand out
-   a CI secret. It drops every `*_token` key, such as `runners_token`, from the project's own
-   answer. It reads the repo from the raw path, so an encoded `/` cannot split it. It
-   refuses a dot or empty segment and a `%` left after decoding, drops a query parameter that
-   GitLab reads as a credential, and follows no redirect. It returns the status, the body with
-   the token redacted, the content type and GitLab's paging headers. The
-   process asks with the API token, on loopback, and keeps an entry until it has less than a
-   turn's wall clock plus five minutes to live. A turn reads with its conversation's
-   organization's entries, so its GitHub reads never reach another organization's repos.
-   Nothing in the process can write to GitHub or GitLab: its tools have no writer, and the
-   proxies answer only GET.
+   stored for the backend and auth mode the turn runs. In auth mode `managed` it is the
+   deployment's lent Claude key, shared by every organization, handed per turn and never kept
+   between turns (tech-stack.md decision 117, accepted cost). The process never knows whether
+   the deployment lends that key, so it reads an organization with nothing saved as managed and
+   the API refuses the turn when it lends none. A master key that reaches it in the
+   image stops it at start. `make dev` runs it as the developer from the API's `.env`, where it
+   blanks the key for itself; a laptop has no OS-user boundary. Its tools read GitHub and GitLab
+   through entries the API hands it, per organization and per project. For an App project the
+   entry is a read-only token the API mints with that project's App key, or with the deployment's
+   own App (§7.1 item 7) for the repository IDs the project proved, for the project's repo and
+   intake repo, with `contents`, `issues`, `pull_requests`, `checks` and `metadata` at `read`,
+   and asserts that GitHub granted exactly that. So where issues are in another repository, the
+   assistant's users can read its code too (accepted cost). An entry on the deployment's App also
+   carries its bot login, because the process is given none of that App's settings: in the image
+   it exits if it finds them, and `make dev` blanks them as it does the key. A token project's
+   entry holds no token: its base URL is the API's GET-only proxy for that project, which adds
+   the stored token server-side. A GitLab project's entry is the same, on the API's GitLab read
+   proxy, and names the project's bot login. That proxy reads only the project's own GitLab repo
+   and intake repo, and under each only the project itself and its `repository/`, `issues/`,
+   `merge_requests/` and `members/` reads, which are what the chat tools read. The stored token
+   is a Maintainer's, so the rest (`variables`, `jobs`, `pipelines`, `hooks` and the project's
+   tokens) could hand out a CI secret. It drops every `*_token` key, such as `runners_token`,
+   from the project's own answer. It reads the repo from the raw path, so an encoded `/` cannot
+   split it. It refuses a dot or empty segment and a `%` left after decoding, drops a query
+   parameter that GitLab reads as a credential, and follows no redirect. It returns the status,
+   the body with the token redacted, the content type and GitLab's paging headers. The process
+   asks with the API token, on loopback, and keeps an entry until it has less than a turn's wall
+   clock plus five minutes to live. A turn reads with its conversation's organization's entries,
+   so its GitHub reads never reach another organization's repos. Nothing in the process can write
+   to GitHub or GitLab: its tools have no writer, and the proxies answer only GET.
 5. **A tool call belongs to its turn.** The toolbox carries the turn. A tool that draws in the
    conversation checks that the turn still runs and that it is its owner's. The CLI child holds no
    token of any kind.
 6. **Approval is the owner's.** Only the conversation's owner can approve, from the dashboard's
-   origin. The stored arguments run exactly as stored, once. Approve and decline are dashboard
-   routes behind the API's gate, not tools, so the model cannot reach them, and each needs an
-   `Origin` that names the dashboard. Approve locks the conversation, then the proposal, and
+   origin. The stored arguments, or the owner's edit of them re-checked under the same lock, run
+   exactly as stored, once. Approve, decline and edit are dashboard routes behind the API's gate,
+   not tools, so the model cannot reach them, and each needs an `Origin` that names the
+   dashboard. Approve locks the conversation, then the proposal, and
    commits `approved` before anything runs: a second click answers 409, and a run that crashes
    leaves the proposal approved, never pending again, with the failure on its card. A service
    refusal ends it `refused` with the service's words. Every outcome adds a notice in the
@@ -1796,9 +1866,11 @@ tools, which read and propose.
    says so, and no turn follows. A decline queues nothing, and a proposal still pending after 24 hours expires
    (Approve then answers 410): the next turn's message carries either to the model. At a
    session ceiling a chat resume is refused, as an MCP one is (decision 56).
-7. **Config keeps §7.17's guard.** Chat commits refuse `agents/`, `skills/` and approver changes:
-   the config service guards every surface but the dashboard. The commit twin checks first, so
-   such a draft gets no card. Those go to the editor and a person's Commit and sync.
+7. **Config keeps §7.17's guard.** Chat commits may write `agents/` and `skills/`, new files
+   there included, as MCP commits may, and the card is a person's Approve; one that drops
+   the prohibition sentence carries a warning (tech-stack.md decision 107). Approver changes
+   are refused. The commit twin checks first, so such a draft gets no card; it goes to the
+   editor and a person's Commit and sync.
 8. **Untrusted text stays marked.** Tool outputs keep the MCP server's `Untrusted` marking. The
    system prompt carries rule 8 of the MCP instructions. The model cannot navigate without a
    click.
@@ -2019,14 +2091,15 @@ This design accepts five costs:
    tells.
 4. **Two organizations' projects may use one GitHub App.** Each project stores its own copy of
    the key, and a delivery to the App's URL wakes only the projects whose webhook secret
-   verifies it (§7.1 item 7).
+   verifies it (§7.1 item 7). On the deployment's own App no project stores the key, and a
+   delivery wakes only the projects that proved its repository's ID.
 5. **Membership changes are rows, not events.** An organization is not a project, and
    `event.project_id` is NOT NULL (§2.11), so each row records who made it.
 
 ### 7.20 A dashboard approval: input the loop evaluates, not a gate
 
 An agent step whose postconditions call `request_approval()` waits for a person to read its work
-and press **Approve** on the ticket's page (tech-stack.md decision 94). The run's Files view
+and press **Approve Output** on the ticket's page (tech-stack.md decision 94). The run's Files view
 shows the step's declared files as of the session's latest stop, read again when the branch
 moves while the session waits. The press is
 `POST /api/step-runs/{id}/approve` with the commit the person looked at; `GET
@@ -2088,6 +2161,11 @@ Two costs are accepted:
    route; the named-person check reads the session first, as minting does (§7.16 item 4). The
    bearer already reaches everything, so this adds only the name.
 
+### 7.21 The run gateway (retired)
+
+Removed by tech-stack.md decision 112. A run reaches only the tickets its code-host token covers,
+and a later proxy for all of a run's traffic takes the gateway's place.
+
 ## 8. Repo layout
 
 ```
@@ -2110,9 +2188,13 @@ entrypoints over one `orchestrator` package, deployed as separate processes (tec
 **MVP:** one process (`refine → spec gate → develop → code gate → done`), GitHub or GitLab
 issues/reviews/CI, one agent substrate adapter, event log + minimal dashboard. Snapshot types
 and the Tracker / Forge protocols live in `orchestrator.adapters`; a composite `StateSource`
-can pair one of each. The worker still binds both from the ticket source.
+can pair one of each. The worker binds the tracker from the ticket source and the forge from
+the project's Git source. A tracker that is not the code host is in scope through the tracker
+contract: a tracker adapter that passes the conformance suite gets every function a GitHub
+project has (tech-stack.md decision 108). Jira Data Center is the first such tracker
+(tech-stack.md decision 113); Jira Cloud is not built.
 
-**Non-goals (this phase):** Jira, deploy/monitoring steps, App Runtime, multi-repo tickets,
+**Non-goals (this phase):** deploy/monitoring steps, App Runtime, multi-repo tickets,
 carrying an in-flight ticket's progress onto a new config (a restart starts it fresh instead,
 tech-stack.md decision 67), redo of a step the ticket passed beyond the reviewed one, rolling a
 shared branch back (tech-stack.md decision 76), Projects v2 integration, custom roles, joining an organization by email domain,

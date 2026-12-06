@@ -66,9 +66,10 @@ import {
   useActionFeedback,
   usePageTitle,
 } from "../components/ui";
-import { forgeHost } from "../forge";
+import { forgeHost, trackerHost } from "../forge";
 import { conditionOf, latestRunAt, latestRunStatusAt } from "../status";
 import { usePersistentState } from "../storage";
+import { ticketLabel } from "../ticketKey";
 
 /** The activity's Focused switch, remembered by this browser. On until someone switches it off:
  *  the audit trail is the first thing a reader wants, and the routine rows are one press away. */
@@ -165,7 +166,7 @@ export function TicketPage() {
   // The gate message's Redo arms the header's, as with requeue.
   const redoControl = useRef<ConfirmPopupHandle>(null);
   const closeAndExitControl = useRef<ConfirmPopupHandle>(null);
-  usePageTitle([ticket ? `#${ticket.external_key}` : null, project.data?.name]);
+  usePageTitle([ticket ? ticketLabel(ticket.external_key) : null, project.data?.name]);
 
   // The snapshot is `dict[str, Any]` on the wire, so a partial one draws no graph rather than
   // throwing on a pointer the mapper expects.
@@ -327,6 +328,7 @@ export function TicketPage() {
 
   const repo = project.data?.github_repo;
   const forge = forgeHost(project.data?.ticket_source, project.data?.settings, project.data?.forge);
+  const tracker = project.data ? trackerHost(project.data) : null;
 
   const process = snapshot.data;
   const failing = (ticket.consecutive_failures ?? 0) > 0;
@@ -382,6 +384,7 @@ export function TicketPage() {
     gatePr,
     gatePrHref,
     repo,
+    tracker,
     forge,
     onRequeue: () => requeueControl.current?.arm(),
     onOpenTerminal: parkedRun ? () => openOutput(parkedRun.id, "terminal") : undefined,
@@ -437,18 +440,18 @@ export function TicketPage() {
         // the heading's text.
         title={
           <span className="flex gap-x-1.5">
-            #{ticket.external_key}{" "}
+            {ticketLabel(ticket.external_key)}{" "}
             {ticket.title && (
               <span className="truncate font-normal text-subtle">{ticket.title}</span>
             )}
           </span>
         }
-        fullTitle={[`#${ticket.external_key}`, ticket.title].filter(Boolean).join(" ")}
+        fullTitle={[ticketLabel(ticket.external_key), ticket.title].filter(Boolean).join(" ")}
         actions={
           <TicketActions
             ticket={ticket}
             condition={condition}
-            repo={repo}
+            tracker={tracker}
             forge={forge}
             failing={failing}
             refresh={refresh}
@@ -548,6 +551,7 @@ export function TicketPage() {
             order={order}
             repo={repo}
             forge={forge}
+            tracker={tracker}
             activeKey={activeKey}
             onActiveKeyChange={setActiveKey}
             runtimeFor={runtimeFor}
@@ -569,6 +573,7 @@ export function TicketPage() {
                 ? {
                     ...forcing,
                     next: nextNeeds(pinnedConfig, forcing.run.step_name),
+                    prOpen: gatePullQuery.data?.state === "open",
                     onOpenChange: (open) => setForceHeld(open ? forcing : null),
                   }
                 : undefined
@@ -611,6 +616,7 @@ export function TicketPage() {
           spawn={runtimeFor(outputRun)}
           repo={repo}
           forge={forge}
+          tracker={tracker}
           hasPreview={outputHasPreview}
           declaresFiles={outputDeclaresFiles}
           awaitsReview={stepAwaitsReview(pinnedConfig, outputRun.step_name)}

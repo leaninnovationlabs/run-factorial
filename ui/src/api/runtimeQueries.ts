@@ -25,6 +25,10 @@ export function useRuntimeOptions() {
   });
 }
 
+export function useManagedRuntime({ enabled }: { enabled: boolean }) {
+  return useQuery({ queryKey: keys.runtimeManaged, queryFn: api.managedRuntime, enabled });
+}
+
 /** Bindings change on a sync in the API, not here, so this refreshes only when the runtime
  *  page is opened — the same cadence as the list it sits under. */
 export function useRuntimeProjects(id: number) {
@@ -53,7 +57,10 @@ function useRuntimeMutation<TArgs, TResult>(fn: (args: TArgs) => Promise<TResult
   const client = useQueryClient();
   return useMutation({
     mutationFn: fn,
-    onSuccess: () => client.invalidateQueries({ queryKey: keys.runtimes }),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: keys.runtimeManaged });
+      return client.invalidateQueries({ queryKey: keys.runtimes });
+    },
   });
 }
 

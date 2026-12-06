@@ -86,7 +86,7 @@ async def test_the_owners_comment_image_is_attributed_to_that_comment(
     await run_tick(world)
 
     ((item, _),) = world.media.calls[0]
-    assert (item.kind, item.number) == ("issue_comment", world.issue_number)
+    assert (item.kind, item.key) == ("issue_comment", str(world.issue_number))
     assert item.id == world.github.issue_comments[-1].id
     assert world.adapter.spawns[0].attachments[0].source == "ticket_comments"
 
@@ -194,4 +194,4 @@ async def test_an_approvers_review_image_reaches_the_rework_attempt(
     assert item.source == "pr_review_comments"
     ((wanted_item, _),) = world.media.calls[-1]
     assert (wanted_item.kind, wanted_item.id) == ("review_comment", 5001)
-    assert wanted_item.number == world.github.pulls[0].number
+    assert wanted_item.key == str(world.github.pulls[0].number)

@@ -116,6 +116,7 @@ async def _run(
     preview: dict[str, Any] | None,
     page_seen: dict[str, Any] | None = PAGE_SEEN,
     footprint: dict[str, Any] | None = None,
+    progress: dict[str, Any] | None = None,
 ) -> StepRun:
     project = await seed_project(session)
     await ensure_member(session, "operator@example.com", organization_id=project.organization_id)
@@ -143,6 +144,7 @@ async def _run(
     await session.flush()
     for kind, details in (
         (EventType.PREVIEW_PAGE_OBSERVED, page_seen),
+        (EventType.RUN_OUTPUTS_PROGRESS, progress),
         (EventType.RUN_OUTPUTS_OBSERVED, footprint),
     ):
         if details is not None:
@@ -381,6 +383,48 @@ async def test_a_run_not_yet_observed_lists_its_files_as_pending(
     assert [(e["kind"], e["label"], e["status"], e["url"]) for e in answer["entries"]] == [
         ("file", "Spec", "pending", None),
         ("file", "Plan", "pending", None),
+    ]
+
+
+def _spec_only() -> dict[str, Any]:
+    footprint = _footprint()
+    footprint["files"] = footprint["files"][:2]
+    return footprint
+
+
+async def test_a_working_runs_unwritten_file_is_pending_not_missing(
+    async_session: AsyncSession, auth: dict[str, str]
+) -> None:
+    run = await _run(
+        async_session, preview=_filed(page=False), page_seen=None, progress=_spec_only()
+    )
+
+    async with _reader(_app(async_session)) as client:
+        answer = (await client.get(f"/api/step-runs/{run.id}/outputs", headers=auth)).json()
+
+    assert [(e["label"], e["status"]) for e in answer["entries"]] == [
+        ("Spec", "published"),
+        ("Plan", "pending"),
+    ]
+
+
+async def test_a_superseded_run_keeps_the_files_it_was_last_seen_to_push(
+    async_session: AsyncSession, auth: dict[str, str]
+) -> None:
+    run = await _run(
+        async_session,
+        preview=_filed(page=False),
+        page_seen=None,
+        progress=_spec_only(),
+        footprint={"status": "lookup_failed", "reason": "the next attempt started"},
+    )
+
+    async with _reader(_app(async_session)) as client:
+        answer = (await client.get(f"/api/step-runs/{run.id}/outputs", headers=auth)).json()
+
+    assert [(e["label"], e["status"]) for e in answer["entries"]] == [
+        ("Spec", "published"),
+        ("Plan", "missing"),
     ]
 
 

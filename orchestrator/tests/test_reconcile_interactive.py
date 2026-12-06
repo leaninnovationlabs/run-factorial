@@ -8,6 +8,7 @@ still answering, and a missing waiting label leaves a ticket that looks busy whi
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -23,7 +24,7 @@ from orchestrator.events import EventType, append
 from orchestrator.events.types import RequestedVia
 from orchestrator.github import LABEL_EXIT, LABEL_INTERRUPTED, LABEL_WAITING, step_label
 from orchestrator.github.state import CheckRunState
-from orchestrator.worker.context import SessionPolicy
+from orchestrator.worker.context import HOST_REFUSED, SessionPolicy
 from orchestrator.worker.interrupts import _EXITED_OPENING, _EXITED_TURN
 from orchestrator.worker.sessions import EXIT_GRACE
 from runtime.contract import (
@@ -638,6 +639,47 @@ async def test_a_waiting_park_released_with_no_comments_resumes_at_the_prompt(
     assert sum("is paused" in body for body in _comments(world)) == 2
 
 
+@pytest.mark.parametrize("via", ["label", "dashboard"])
+async def test_no_host_session_resumes_while_the_deployment_holds_its_app_key(
+    maker: async_sessionmaker[AsyncSession], auth: dict[str, str], via: str
+) -> None:
+    """A session parked before the key was set would continue as a host agent."""
+    world, adapter = await interactive_world(maker, bot_login=BOT_LOGIN)
+    await _idle_parked(world, adapter)
+    world.deps = replace(world.deps, host_refusal=HOST_REFUSED)
+    if via == "label":
+        remove_label(world, LABEL_WAITING)
+    else:
+        await _press_resume(world, auth, {})
+    for _ in range(3):
+        await run_tick(world)
+
+    assert adapter.resumed == [] and len(adapter.spawns) == 1
+    assert (await ticket_row(world)).status == TicketStatus.BLOCKED
+    said = [body for body in _comments(world) if "cloud sandboxes only" in body]
+    assert len(said) == 1
+    assert "Start a fresh attempt" in said[0] and "Move the runtime" not in said[0]
+
+
+async def test_a_running_host_session_is_not_stopped_for_a_rollover_it_cannot_resume(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Interrupted, a host session the deployment refuses to resume would be stranded, and no
+    label removal could ever bring it back."""
+    world, adapter = await interactive_world(maker, bot_login=BOT_LOGIN)
+    await run_tick(world)
+    world.deps = replace(world.deps, host_refusal=HOST_REFUSED)
+    world.clock.advance(timedelta(minutes=58))
+    for _ in range(3):
+        await run_tick(world)
+
+    assert adapter.interrupt_reasons == [] and adapter.resumed == []
+    (run,) = await step_runs(world)
+    assert run.status == StepRunStatus.RUNNING
+    assert (await ticket_row(world)).status == TicketStatus.RUNNING
+    assert _comments(world) == []
+
+
 async def test_a_refused_waiting_resume_reparks_under_factorial_waiting(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1031,6 +1073,8 @@ async def test_a_refused_rollover_resume_parks_the_ticket_until_a_human_releases
     assert LABEL_WAITING not in world.github.issue.labels
     (comment,) = _comments(world)
     assert "the session is gone" in comment
+    # A GitLab project's run renews no GitHub token.
+    assert "stopped to renew its credentials and could not be resumed" in comment
     assert comment.endswith(f"Remove the `{LABEL_INTERRUPTED}` label to resume it.")
     assert await _parked_reasons(world) == ["rollover"]
     assert len(adapter.spawns) == 1
@@ -1650,7 +1694,7 @@ async def test_the_idle_park_comment_links_the_terminal_and_names_resume(
     (run,) = await step_runs(world)
     (comment,) = _comments(world)
     assert f"({_DASHBOARD}/orgs/default/tickets/{world.ticket_id}?terminal={run.id})" in comment
-    assert "press Resume" in comment
+    assert "press Open session" in comment
     assert f"remove the `{LABEL_WAITING}` label" in comment
 
 
@@ -1669,7 +1713,7 @@ async def test_an_idle_park_comment_links_nothing_without_an_absolute_dashboard_
     (comment,) = _comments(world)
     assert "?terminal=" not in comment
     assert "](" not in comment
-    assert "press Resume" in comment
+    assert "press Open session" in comment
     assert f"remove the `{LABEL_WAITING}` label" in comment
 
 
@@ -1796,7 +1840,7 @@ async def test_a_session_alive_past_its_ceiling_parks_for_a_human(
     assert LABEL_WAITING not in world.github.issue.labels
     (comment,) = _comments(world)
     assert "58 minutes" in comment
-    assert "Press Resume on the run's terminal in the dashboard to resume it" in comment
+    assert "Press Open session on the run's terminal in the dashboard to resume it" in comment
     assert await _details(world, EventType.AGENT_PARKED) == [
         {
             "step": "plan",
@@ -2815,7 +2859,7 @@ async def test_a_session_a_person_quits_parks_under_interrupted_with_no_retry(
     assert comment == (
         "`plan` (attempt 1) is paused: a person ended its session from the terminal before it "
         f"was accepted (still missing: {_NEED}).\n\nThe session and its workspace are kept. "
-        f"To resume it, remove the `{LABEL_INTERRUPTED}` label or press Resume on the run's "
+        f"To resume it, remove the `{LABEL_INTERRUPTED}` label or press Open session on the run's "
         "terminal in the dashboard. The agent reads the comments posted since the session last "
         "started working."
     )

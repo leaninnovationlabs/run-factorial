@@ -17,6 +17,11 @@
  *
  * The retired `agents` readiness row lived as one paragraph of prose about every agent at once.
  * Its verdict is now `ConfigFile.warning`, drawn on the manifest it is about.
+ *
+ * A file the checks found problems in carries a mark for them, and so does every folder above it,
+ * so a folded folder still says where to look. A name's ink stays the commit's: a problem is a
+ * mark beside the name, as an unusable manifest's is, and never a colour that could read as
+ * "deleted".
  */
 
 import {
@@ -28,8 +33,10 @@ import {
   IconButton,
   InlineMessage,
   type MenuEntry,
+  ServerText,
   Tooltip,
 } from "../../ui";
+import type { Problem } from "../problems";
 import { repoLockReason } from "./repoEdits";
 import {
   buildTree,
@@ -38,6 +45,7 @@ import {
   EMPTY,
   type ExplorerFile,
   isSelectable,
+  pathsUnder,
   selectableUnder,
   type TreeNode,
   tickOf,
@@ -73,6 +81,8 @@ export interface ConfigTreeProps {
   menuFor?: (node: TreeNode) => MenuEntry[];
   /** A right-click on a folder row that has a menu, with the pointer's place in the window. */
   onContextMenu?: (node: TreeNode, at: { x: number; y: number }) => void;
+  /** What the checks found in each file, by path (`problemsByFile`). */
+  problems?: ReadonlyMap<string, Problem[]>;
 }
 
 function isAgentManifest(file: ExplorerFile): boolean {
@@ -107,8 +117,11 @@ export function ConfigTree({
   onRestore,
   menuFor,
   onContextMenu,
+  problems = NO_PROBLEMS,
 }: ConfigTreeProps) {
   const roots = buildTree(files, folders);
+  // With nothing to tick, no row reserves a checkbox slot: an empty slot reads as a gap.
+  const checkSlot = Boolean(onToggle) && roots.some((node) => selectableUnder(node).length > 0);
   return (
     <div className="text-body">
       <ul>
@@ -127,16 +140,90 @@ export function ConfigTree({
             deletable={deletable}
             openPath={openPath}
             onToggle={onToggle}
+            checkSlot={checkSlot}
             onExpand={onExpand}
             onOpen={onOpen}
             onDelete={onDelete}
             onRestore={onRestore}
             menuFor={menuFor}
             onContextMenu={onContextMenu}
+            problems={problems}
           />
         ))}
       </ul>
     </div>
+  );
+}
+
+/** One level of nesting. Every row starts its depth's indent with a chevron-wide slot, so a file
+ *  lines up with the folders beside it. */
+const INDENT = 16;
+
+const NO_PROBLEMS: ReadonlyMap<string, Problem[]> = new Map();
+
+const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
+/** "1 error, 2 warnings": what a set of problems comes to. */
+function tally(found: Problem[]): string {
+  const errors = found.filter((problem) => problem.tone === "error").length;
+  const warnings = found.length - errors;
+  return [errors && plural(errors, "error"), warnings && plural(warnings, "warning")]
+    .filter(Boolean)
+    .join(", ");
+}
+
+/** A file's problems, as a mark beside its name: the worst of them, with how many there are in
+ *  its role's ink, and the problems themselves, by line, when it is pressed. */
+function FileProblems({ name, found }: { name: string; found: Problem[] }) {
+  if (found.length === 0) return null;
+  const errors = found.filter((problem) => problem.tone === "error").length;
+  return (
+    <InlineMessage
+      appearance={errors > 0 ? "error" : "warning"}
+      iconLabel={`${name}: ${tally(found)}`}
+      count={errors > 0 ? errors : found.length}
+      title={tally(found)}
+    >
+      <ul className="space-y-2">
+        {found.map((problem) => (
+          <li key={problem.key} className="text-body-sm">
+            <span className="block text-subtle">
+              {problem.line === null ? "No line" : `Line ${problem.line}`}
+            </span>
+            <ServerText text={problem.message} />
+          </li>
+        ))}
+      </ul>
+    </InlineMessage>
+  );
+}
+
+/** A folder's mark: its files' worst problem, and which of its files have them. An icon alone,
+ *  because a folder row already carries its tick count and its menu. */
+function FolderProblems({
+  name,
+  byFile,
+}: {
+  name: string;
+  byFile: [path: string, found: Problem[]][];
+}) {
+  const all = byFile.flatMap(([, found]) => found);
+  if (all.length === 0) return null;
+  return (
+    <InlineMessage
+      appearance={all.some((problem) => problem.tone === "error") ? "error" : "warning"}
+      iconLabel={`Validation issues in ${name}: ${tally(all)}`}
+      title={tally(all)}
+    >
+      <ul className="space-y-1">
+        {byFile.map(([path, found]) => (
+          <li key={path} className="text-body-sm">
+            <span className="font-medium">{path.slice(path.lastIndexOf("/") + 1)}</span>{" "}
+            <span className="text-subtle">{tally(found)}</span>
+          </li>
+        ))}
+      </ul>
+    </InlineMessage>
   );
 }
 
@@ -157,6 +244,7 @@ const OPEN_ROW =
 
 interface RowProps {
   node: TreeNode;
+  checkSlot: boolean;
   depth: number;
   expanded: Set<string>;
   selected: Set<string>;
@@ -174,6 +262,7 @@ interface RowProps {
   onRestore?: (paths: string[]) => void;
   menuFor?: (node: TreeNode) => MenuEntry[];
   onContextMenu?: (node: TreeNode, at: { x: number; y: number }) => void;
+  problems: ReadonlyMap<string, Problem[]>;
 }
 
 function TreeRow(props: RowProps) {
@@ -193,7 +282,7 @@ function DirRow(props: RowProps) {
     <li>
       {/* biome-ignore lint/a11y/noStaticElementInteractions: the right-click opens the menu the row's own button opens */}
       <div
-        style={{ paddingLeft: depth * 14 }}
+        style={{ paddingLeft: depth * INDENT }}
         className="flex items-center gap-1.5 rounded-sm py-0.5 pr-1 hover:bg-neutral-subtle-hovered"
         onContextMenu={
           onContextMenu && entries.length > 0
@@ -204,14 +293,18 @@ function DirRow(props: RowProps) {
             : undefined
         }
       >
-        <IconButton
-          icon={isOpen ? "chevron-down" : "chevron-right"}
-          label={isOpen ? `Collapse ${node.name}` : `Expand ${node.name}`}
-          aria-expanded={isOpen}
-          spacing="compact"
-          onClick={() => onExpand(node.path, !isOpen)}
-        />
-        {onToggle && selectable.length > 0 && (
+        <span className="flex size-6 shrink-0 items-center justify-center">
+          <IconButton
+            icon={isOpen ? "chevron-down" : "chevron-right"}
+            label={isOpen ? `Collapse ${node.name}` : `Expand ${node.name}`}
+            aria-expanded={isOpen}
+            spacing="compact"
+            onClick={() => onExpand(node.path, !isOpen)}
+          />
+        </span>
+        {/* While the tree selects, every row reserves the checkbox's width, so a child's icon
+            sits one INDENT right of its parent's. */}
+        {onToggle && selectable.length > 0 ? (
           <Checkbox
             label={`Include every file in ${node.name}`}
             labelHidden
@@ -219,6 +312,8 @@ function DirRow(props: RowProps) {
             isIndeterminate={tick === "partial"}
             onChange={() => onToggle(selectable, tick !== "on")}
           />
+        ) : (
+          props.checkSlot && <span className="w-3.5 shrink-0" />
         )}
         <Icon
           glyph={isOpen ? "folder-open" : "folder"}
@@ -228,8 +323,9 @@ function DirRow(props: RowProps) {
             before it, whose own name carries the folder's. */}
         <Tooltip content={node.name} position="bottom-start" onlyIfTruncated>
           <span
+            // The file name Button's own border and padding, so both names start level.
             className={cx(
-              "truncate font-medium",
+              "truncate border border-transparent px-2 font-medium",
               change === "deleted" && "line-through",
               change ? CHANGE_INK[change] : "text-default",
             )}
@@ -238,6 +334,13 @@ function DirRow(props: RowProps) {
           </span>
         </Tooltip>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          <FolderProblems
+            name={node.name}
+            byFile={pathsUnder(node).flatMap((path): [string, Problem[]][] => {
+              const found = props.problems.get(path);
+              return found ? [[path, found]] : [];
+            })}
+          />
           {selectable.length > 0 && (
             <span className="text-body-sm text-subtlest tabular-nums">
               {selectedCount}/{selectable.length}
@@ -287,13 +390,15 @@ function FileRow(props: RowProps) {
   return (
     <li>
       <div
-        style={{ paddingLeft: depth * 14 + 28 }}
+        style={{ paddingLeft: depth * INDENT }}
         className={cx(
           "relative flex items-center gap-1.5 rounded-sm py-0.5 pr-1 hover:bg-neutral-subtle-hovered",
           openPath === node.path && OPEN_ROW,
-          isStub && "border-l-2 border-dashed border-bold",
+          // A shadow, not a border, so the mark takes no width from the indent.
+          isStub && "shadow-[inset_2px_0_0_var(--ds-border-bold)]",
         )}
       >
+        <span className="size-6 shrink-0" />
         {onToggle &&
           (selectable ? (
             <Checkbox
@@ -303,7 +408,7 @@ function FileRow(props: RowProps) {
               onChange={() => onToggle([node.path], !isSelected)}
             />
           ) : (
-            <span className="w-3.5 shrink-0" />
+            props.checkSlot && <span className="w-3.5 shrink-0" />
           ))}
         {fileIcon(node.name, change)}
         {/* A button never shrinks on its own, so the name's box does: a long name truncates
@@ -329,6 +434,7 @@ function FileRow(props: RowProps) {
             </Button>
           </Tooltip>
         </span>
+        <FileProblems name={node.name} found={props.problems.get(node.path) ?? []} />
         {warning && (
           <InlineMessage appearance="warning" iconLabel={`Unusable: ${node.name}`} title="Unusable">
             {warning}

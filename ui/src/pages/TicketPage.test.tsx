@@ -19,11 +19,29 @@ import {
   CONFIG,
   type Entry,
   type IssueRead,
+  PROJECT_ID,
   run,
   seeded,
   TICKET_ID,
   type TicketOver,
 } from "./TicketPage.fixture";
+
+const JIRA_DISPLAY = {
+  kind: "jira",
+  name: "Jira",
+  ticket_noun: "issue",
+  ticket_url: "https://jira.acme.example/browse/{key}",
+  new_ticket_url: "https://jira.acme.example/secure/CreateIssue!default.jspa",
+};
+
+/** A tracker with its own word for a ticket, so a test can tell the word read from the API. */
+const CHIME_DISPLAY = {
+  kind: "chime",
+  name: "Chime",
+  ticket_noun: "ticket",
+  ticket_url: "https://chime.example/browse/{key}",
+  new_ticket_url: null,
+};
 
 function render(
   extra: Entry[] = [],
@@ -116,6 +134,13 @@ describe("TicketPage", () => {
     // number's bold black after grey words; on the title's own span it matches them.
     const heading = plain(render()).match(/<h1[^>]*>.*?<\/h1>/)?.[0] ?? "";
     expect(heading).toMatch(/#204 <span class="truncate[^"]*">Remit-to address is dropped/);
+  });
+
+  it("names a ticket whose key is not a number as the tracker writes it", () => {
+    const html = plain(render([], { external_key: "ABC-12" }));
+    const heading = html.match(/<h1[^>]*>.*?<\/h1>/)?.[0] ?? "";
+    expect(heading).toMatch(/>ABC-12 <span/);
+    expect(html).not.toContain("#ABC-12");
   });
 
   it("paints the gate the ticket is waiting on in the gate's own colour", () => {
@@ -432,6 +457,43 @@ describe("TicketPage", () => {
       );
       expect(html).toMatch(
         /<a[^>]*href="https:\/\/github\.com\/northwind\/harbor-invoices\/issues\/204"[^>]*>Open issue(?:<[^>]+>)*<\/a>/,
+      );
+    });
+
+    /** The page of an exited ticket keyed `key`, closed on the tracker `tracker` shows. */
+    function closedOn(tracker: typeof JIRA_DISPLAY | typeof CHIME_DISPLAY, key: string): string {
+      return render([], { ...exited, external_key: key }, "closed", CONFIG, (qc) => {
+        qc.setQueryData(keys.project(PROJECT_ID), (project: object) => ({
+          ...project,
+          ticket_source: { kind: tracker.kind, external_ref: key.split("-")[0] },
+          tracker,
+        }));
+        qc.setQueryData(keys.ticketIssue(TICKET_ID), (issue: object) => ({ ...issue, key }));
+      });
+    }
+
+    it("says a ticket is closed in its tracker's words", () => {
+      const html = closedOn(CHIME_DISPLAY, "CH-12");
+      expect(html.replace(/<!-- -->/g, "")).toContain(
+        "Ticket CH-12 is closed on Chime. Reopen it to re-enter.",
+      );
+      expect(html).toContain("The ticket is closed");
+      expect(html).toMatch(/aria-label="Ticket CH-12 on Chime"[^>]*>(?:<[^>]+>)*Ticket</);
+      expect(html).toMatch(
+        /<a[^>]*href="https:\/\/chime\.example\/browse\/CH-12"[^>]*>Open ticket(?:<[^>]+>)*<\/a>/,
+      );
+    });
+
+    it("names a closed Jira issue by its key, with no #", () => {
+      const html = closedOn(JIRA_DISPLAY, "ABC-12");
+      expect(html.replace(/<!-- -->/g, "")).toContain(
+        "Issue ABC-12 is closed on Jira. Reopen it to re-enter.",
+      );
+      expect(html).not.toContain("#ABC-12");
+      expect(button(html, "Description")).toContain('aria-label="Description of ABC-12"');
+      expect(html).toMatch(/aria-label="Issue ABC-12 on Jira"/);
+      expect(html).toMatch(
+        /<a[^>]*href="https:\/\/jira\.acme\.example\/browse\/ABC-12"[^>]*>Open issue(?:<[^>]+>)*<\/a>/,
       );
     });
 

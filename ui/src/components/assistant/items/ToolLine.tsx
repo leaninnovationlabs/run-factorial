@@ -56,23 +56,31 @@ export function failed({ status, ok }: Record<string, unknown>): boolean {
   return status === "done" && ok === false;
 }
 
-export function target(input: unknown): string | null {
+/** `raw` keeps the whole value: an agent's transcript is read for the exact path or command. */
+export function target(input: unknown, raw = false): string | null {
   if (typeof input !== "object" || input === null) return null;
   for (const key of TARGETS) {
     const value = (input as Record<string, unknown>)[key];
     if (typeof value === "string" && value.trim()) {
       const text = value.trim();
-      return text.length > TARGET_MAX ? `${text.slice(0, TARGET_MAX - 1)}…` : text;
+      return !raw && text.length > TARGET_MAX ? `${text.slice(0, TARGET_MAX - 1)}…` : text;
     }
     if (typeof value === "number") return String(value);
   }
   return null;
 }
 
-export function ToolLine({ payload }: { payload: Record<string, unknown> }) {
+/** `raw` names the call by the tool's own name, whole: an agent's tools are not the assistant's. */
+export function ToolLine({
+  payload,
+  raw = false,
+}: {
+  payload: Record<string, unknown>;
+  raw?: boolean;
+}) {
   const { name, status, summary, input } = payload;
   const broke = failed(payload);
-  const about = target(input);
+  const about = target(input, raw);
   const error = broke && typeof summary === "string" ? summary.split("\n")[0] : null;
   return (
     <p className="flex items-start gap-2 text-body-sm text-subtle">
@@ -88,7 +96,7 @@ export function ToolLine({ payload }: { payload: Record<string, unknown> }) {
         )}
       </span>
       <span className="min-w-0 break-words">
-        {words(name)}
+        {raw ? String(name ?? "") : words(name)}
         {about && ` ${about}`}
         {error && <span className="block text-danger">{error}</span>}
       </span>

@@ -98,6 +98,8 @@ async function open(
   draft: EditorDraftPayload | ApiError = DRAFT,
   /** The pinned file's read: already answered, never answering, or refused. */
   pinned: "read" | "pending" | "failed" = "read",
+  address = "/projects/51/configuration/process?draft=41",
+  project: ProjectDetail = PROJECT,
 ) {
   if (draft instanceof ApiError) vi.spyOn(api, "getAssistantDraft").mockRejectedValue(draft);
   else vi.spyOn(api, "getAssistantDraft").mockResolvedValue(draft);
@@ -113,9 +115,9 @@ async function open(
   }
   view = await mount(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/projects/51/configuration/process?draft=41"]}>
+      <MemoryRouter initialEntries={[address]}>
         <Where />
-        <ProcessSection project={PROJECT} />
+        <ProcessSection project={project} />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -151,14 +153,15 @@ describe("useEditorDraft", () => {
   test("a draft written against another commit opens with a warning that says so", async () => {
     await open({ ...DRAFT, base_sha: "c".repeat(40) });
     expect(editor()).not.toBeNull();
+    // A notice in the validation issues: its title line, then the two commits.
     const warning = byText(
       document.body,
-      "h3",
+      "p",
       "The assistant's draft was written against another commit",
     );
     expect(warning).not.toBeNull();
-    expect(warning?.closest("section")?.textContent).toContain("ccccccc");
-    expect(warning?.closest("section")?.textContent).toContain("aaaaaaa");
+    expect(warning?.parentElement?.textContent).toContain("ccccccc");
+    expect(warning?.parentElement?.textContent).toContain("aaaaaaa");
   });
 
   test("with unsaved edits a confirm comes first: Cancel keeps them, Replace takes the draft", async () => {
@@ -221,5 +224,47 @@ describe("useEditorDraft", () => {
     await open(DRAFT, "failed");
     await settle();
     expect(processText()?.value).toBe(DRAFT.content);
+  });
+});
+
+describe("?file=", () => {
+  const TWO_LANES = {
+    ...PROJECT,
+    processes: [
+      ...PROJECT.processes,
+      {
+        ...PROJECT.processes[0],
+        process_key: "hotfix",
+        is_default: false,
+        latest: { ...PROJECT.processes[0]?.latest, id: 31, process_key: "hotfix" },
+      },
+    ],
+  } as unknown as ProjectDetail;
+  const FILE = "/projects/51/configuration/process?file=agents%2Fx%2Fagent.yaml&line=3";
+  const activeTab = () =>
+    document.querySelector('[role="tab"][aria-selected="true"]')?.textContent ?? "";
+
+  test("opens the editor on that file, then leaves the address", async () => {
+    await open(DRAFT, "read", FILE);
+    expect(editor()).not.toBeNull();
+    expect(activeTab()).toContain("agent.yaml");
+    expect(where()).toBe("/projects/51/configuration/process");
+  });
+
+  test("a path that climbs out of the folder opens nothing", async () => {
+    await open(DRAFT, "read", "/projects/51/configuration/process?file=..%2Fsecrets.yaml");
+    expect(editor()).toBeNull();
+  });
+
+  test("with unsaved edits on another process a confirm comes first", async () => {
+    writeDraft(51, "hotfix", SHA, "name: hotfix\n# mine\n");
+    await open(DRAFT, "read", FILE, TWO_LANES);
+    expect(editor()).toBeNull();
+    const confirm = () => document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(confirm()?.textContent).toContain("Leave your unsaved edits to hotfix?");
+    await click(byText(confirm() ?? document.body, "button", "Open the file"));
+    await settle(250);
+    expect(editor()).not.toBeNull();
+    expect(readDraft(51, "hotfix")?.text).toBe("name: hotfix\n# mine\n");
   });
 });

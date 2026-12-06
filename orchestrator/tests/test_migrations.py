@@ -16,7 +16,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from sqlalchemy import Connection, inspect, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from orchestrator.db import Base
@@ -35,6 +35,7 @@ EXPECTED_TABLES = {
     "artifact",
     "email_verification",
     "event",
+    "github_repo_proof",
     "mcp_token",
     "organization",
     "organization_credential",
@@ -1270,3 +1271,384 @@ async def test_the_0042_downgrade_refuses_while_two_repositories_share_a_lane_an
     finally:
         async with engine.begin() as connection:
             await connection.execute(text("DELETE FROM project WHERE name = 'forked'"))
+
+
+async def test_the_0045_backfill_makes_the_host_agree_with_a_code_hosting_source(
+    migration_database: tuple[Config, AsyncEngine],
+) -> None:
+    """After 0045 the API reads `settings.forge` as the host and trusts it to match a GitHub or
+    GitLab source. A wrong JSONB expression would mis-set every project's host at deploy, with
+    no error. A project with no source keeps its key: there it already decided."""
+    alembic_config, engine = migration_database
+    await asyncio.to_thread(command.downgrade, alembic_config, "0044")
+    seeds = [
+        ("forge-stale", "github", {"forge": "gitlab", "egress_allowlist": ["pypi.org"]}),
+        ("forge-missing", "gitlab", {"mcp_allowlist": []}),
+        ("forge-sourceless", None, {"forge": "gitlab"}),
+    ]
+    async with engine.begin() as connection:
+        for name, kind, settings in seeds:
+            project_id = (
+                await connection.execute(
+                    text(
+                        "INSERT INTO project (organization_id, name, github_repo, settings) "
+                        f"VALUES ({DEFAULT_ORG}, :name, 'acme/app', CAST(:settings AS jsonb)) "
+                        "RETURNING id"
+                    ),
+                    {"name": name, "settings": json.dumps(settings)},
+                )
+            ).scalar_one()
+            if kind is not None:
+                await connection.execute(
+                    text(
+                        "INSERT INTO ticket_source (project_id, kind, external_ref) "
+                        "VALUES (:project, :kind, 'acme/app')"
+                    ),
+                    {"project": project_id, "kind": kind},
+                )
+    try:
+        await asyncio.to_thread(command.upgrade, alembic_config, "0045")
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text("SELECT name, settings FROM project WHERE name LIKE 'forge-%'")
+                )
+            ).all()
+        assert dict(tuple(row) for row in rows) == {
+            "forge-stale": {"forge": "github", "egress_allowlist": ["pypi.org"]},
+            "forge-missing": {"forge": "gitlab", "mcp_allowlist": []},
+            "forge-sourceless": {"forge": "gitlab"},
+        }
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM project WHERE name LIKE 'forge-%'"))
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+
+
+_0053_HOSTS = (
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "repo.yarnpkg.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+)
+
+
+async def test_egress_host_refuses_a_bad_host_and_a_default_in_the_menu(
+    engine: AsyncEngine,
+) -> None:
+    """An admin writes these rows by hand, so the database is the only check they meet."""
+    rows = [
+        "('*', 'x', NULL, false)",
+        "('Foo.com', 'x', NULL, false)",
+        "('10.0.0.1', 'x', NULL, false)",
+        "('ok.example.com', 'x', 'Menu', true)",
+    ]
+    for row in rows:
+        with pytest.raises(IntegrityError):
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO egress_host (host, purpose, menu_group, is_default) "
+                        f"VALUES {row}"
+                    )
+                )
+
+
+async def test_0056_gives_every_list_docker_hub_and_completes_a_go_list(
+    migration_database: tuple[Config, AsyncEngine],
+) -> None:
+    alembic_config, engine = migration_database
+    await asyncio.to_thread(command.downgrade, alembic_config, "0055")
+    seeds = {
+        "egress56-docker": ["pypi.org", "registry-1.docker.io"],
+        "egress56-go": ["proxy.golang.org"],
+        "egress56-other": ["pypi.org"],
+    }
+    async with engine.begin() as connection:
+        for name, hosts in seeds.items():
+            await connection.execute(
+                text(
+                    "INSERT INTO project (organization_id, name, github_repo, settings) "
+                    f"VALUES ({DEFAULT_ORG}, :name, 'acme/app', CAST(:settings AS jsonb))"
+                ),
+                {"name": name, "settings": json.dumps({"egress_allowlist": hosts})},
+            )
+    try:
+        await asyncio.to_thread(command.upgrade, alembic_config, "0056")
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text("SELECT name, settings FROM project WHERE name LIKE 'egress56-%'")
+                )
+            ).all()
+        docker = [
+            "auth.docker.io",
+            "production.cloudflare.docker.com",
+            "production.cloudfront.docker.com",
+            "registry-1.docker.io",
+        ]
+        assert {name: sorted(s["egress_allowlist"]) for name, s in rows} == {
+            "egress56-docker": sorted([*docker, "pypi.org"]),
+            "egress56-go": sorted([*docker, "proxy.golang.org", "sum.golang.org"]),
+            "egress56-other": sorted([*docker, "pypi.org"]),
+        }
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM project WHERE name LIKE 'egress56-%'"))
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+
+
+async def test_0053_adds_the_registries_to_every_projects_egress_list(
+    migration_database: tuple[Config, AsyncEngine],
+) -> None:
+    """Every project reached the registries through the deployment list, so none may lose them."""
+    alembic_config, engine = migration_database
+    await asyncio.to_thread(command.downgrade, alembic_config, "0052")
+    seeds = {
+        "egress-absent": {"forge": "github"},
+        "egress-empty": {"egress_allowlist": []},
+        "egress-own": {"egress_allowlist": ["pypi.org", "api.stripe.com"]},
+        "egress-null": {"egress_allowlist": None},
+        "egress-null-host": {"egress_allowlist": [None, "api.stripe.com"]},
+    }
+    async with engine.begin() as connection:
+        for name, settings in seeds.items():
+            await connection.execute(
+                text(
+                    "INSERT INTO project (organization_id, name, github_repo, settings) "
+                    f"VALUES ({DEFAULT_ORG}, :name, 'acme/app', CAST(:settings AS jsonb))"
+                ),
+                {"name": name, "settings": json.dumps(settings)},
+            )
+    try:
+        await asyncio.to_thread(command.upgrade, alembic_config, "0053")
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text("SELECT name, settings FROM project WHERE name LIKE 'egress-%'")
+                )
+            ).all()
+        assert dict(tuple(row) for row in rows) == {
+            "egress-absent": {"forge": "github", "egress_allowlist": sorted(_0053_HOSTS)},
+            "egress-empty": {"egress_allowlist": sorted(_0053_HOSTS)},
+            "egress-own": {
+                "egress_allowlist": sorted({"api.stripe.com", *_0053_HOSTS})
+            },
+            "egress-null": {"egress_allowlist": sorted(_0053_HOSTS)},
+            "egress-null-host": {
+                "egress_allowlist": sorted({"api.stripe.com", *_0053_HOSTS})
+            },
+        }
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM project WHERE name LIKE 'egress-%'"))
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+
+
+def _source_columns(connection: Connection) -> set[str]:
+    return {column["name"] for column in inspect(connection).get_columns("ticket_source")}
+
+
+async def test_0055_gives_the_tracker_webhook_stamps_of_its_own(
+    migration_database: tuple[Config, AsyncEngine],
+) -> None:
+    alembic_config, engine = migration_database
+    stamps = {"tracker_webhook_verified_at", "tracker_webhook_failed_at"}
+    try:
+        await asyncio.to_thread(command.downgrade, alembic_config, "0054")
+        async with engine.connect() as connection:
+            assert await connection.run_sync(_source_columns) & stamps == set()
+        await asyncio.to_thread(command.upgrade, alembic_config, "0055")
+        async with engine.connect() as connection:
+            assert await connection.run_sync(_source_columns) >= stamps
+    finally:
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+
+
+async def test_the_0047_backfill_credits_only_an_owner_who_added_themselves(
+    migration_database: tuple[Config, AsyncEngine],
+) -> None:
+    """The creator decides who gets free compute from here on. An owner an invite or a seed
+    added (`added_by` another address) is not a creator, and `default` never has one."""
+    alembic_config, engine = migration_database
+    await asyncio.to_thread(command.downgrade, alembic_config, "0046")
+    async with engine.begin() as connection:
+        for slug in ("bf-made", "bf-invited"):
+            await connection.execute(
+                text("INSERT INTO organization (slug, name, updated_by) VALUES (:s, :s, 't')"),
+                {"s": slug},
+            )
+        await connection.execute(
+            text("INSERT INTO app_user (email, name) VALUES ('bf@example.com', 'Bf')")
+        )
+        for slug, added_by in (("bf-made", "bf@example.com"), ("bf-invited", "other@example.com")):
+            await connection.execute(
+                text(
+                    "INSERT INTO organization_member "
+                    "(organization_id, user_id, role_id, added_by) "
+                    "SELECT o.id, u.id, r.id, :by FROM organization o, app_user u, role r "
+                    "WHERE o.slug = :s AND u.email = 'bf@example.com' "
+                    "AND r.key = 'owner' AND r.organization_id IS NULL"
+                ),
+                {"s": slug, "by": added_by},
+            )
+    try:
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text(
+                        "SELECT o.slug, o.created_by_user_id IS NOT NULL, o.free_compute "
+                        "FROM organization o WHERE o.slug IN ('default', 'bf-made', 'bf-invited')"
+                    )
+                )
+            ).all()
+        assert {slug: (made, free) for slug, made, free in rows} == {
+            "default": (False, True),
+            "bf-made": (True, True),
+            "bf-invited": (False, True),
+        }
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "DELETE FROM organization_member "
+                    "WHERE user_id IN (SELECT id FROM app_user WHERE email = 'bf@example.com')"
+                )
+            )
+            await connection.execute(text("DELETE FROM organization WHERE slug LIKE 'bf-%'"))
+            await connection.execute(text("DELETE FROM app_user WHERE email = 'bf@example.com'"))
+
+
+def _organization_shape(connection: Connection) -> tuple[set[str], set[str | None]]:
+    inspector = inspect(connection)
+    return (
+        {column["name"] for column in inspector.get_columns("organization")},
+        {check["name"] for check in inspector.get_check_constraints("organization")},
+    )
+
+
+async def test_the_0048_downgrade_leaves_organization_as_0047_made_it(
+    migration_database: tuple[Config, AsyncEngine],
+) -> None:
+    alembic_config, engine = migration_database
+    await asyncio.to_thread(command.downgrade, alembic_config, "0047")
+    try:
+        async with engine.connect() as connection:
+            before = await connection.run_sync(_organization_shape)
+        await asyncio.to_thread(command.upgrade, alembic_config, "0048")
+        async with engine.connect() as connection:
+            columns, checks = await connection.run_sync(_organization_shape)
+            assert columns - before[0] == {"trial_ends_at", "paid_until", "weekly_hours"}
+            assert checks - before[1] == {"ck_organization_weekly_hours"}
+            nulls = (
+                await connection.execute(
+                    text(
+                        "SELECT trial_ends_at, paid_until, weekly_hours "
+                        "FROM organization WHERE slug = 'default'"
+                    )
+                )
+            ).one()
+            assert tuple(nulls) == (None, None, None)
+        await asyncio.to_thread(command.downgrade, alembic_config, "0047")
+        async with engine.connect() as connection:
+            assert await connection.run_sync(_organization_shape) == before
+    finally:
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+
+
+async def _a_project(connection: AsyncConnection, name: str) -> int:
+    """A project `name` on `acme/<name>` in the default organization."""
+    return (
+        await connection.execute(
+            text(
+                "INSERT INTO project (organization_id, name, github_repo) "
+                f"VALUES ({DEFAULT_ORG}, :name, :repo) RETURNING id"
+            ),
+            {"name": name, "repo": f"acme/{name}"},
+        )
+    ).scalar_one()
+
+
+async def test_a_ticket_source_may_name_any_tracker_kind(engine: AsyncEngine) -> None:
+    """Revision 0051: a tracker registers itself in code, so no CHECK names the kinds a ticket
+    source may hold."""
+    async with engine.connect() as connection:
+        project_id = await _a_project(connection, "teapot-source")
+        await connection.execute(
+            text(
+                "INSERT INTO ticket_source (project_id, kind, external_ref) "
+                "VALUES (:project, 'teapot', 'T')"
+            ),
+            {"project": project_id},
+        )
+        await connection.rollback()
+
+
+async def test_the_0051_downgrade_refuses_while_a_source_names_another_tracker(
+    migration_database: tuple[Config, AsyncEngine],
+) -> None:
+    """The restored CHECK could not hold, and the older image has no adapter for the kind."""
+    alembic_config, engine = migration_database
+    async with engine.begin() as connection:
+        project_id = await _a_project(connection, "teapot-downgrade")
+        await connection.execute(
+            text(
+                "INSERT INTO ticket_source (project_id, kind, external_ref) "
+                "VALUES (:project, 'teapot', 'T')"
+            ),
+            {"project": project_id},
+        )
+    try:
+        with pytest.raises(DBAPIError, match="names a tracker other than github, jira or gitlab"):
+            await asyncio.to_thread(command.downgrade, alembic_config, "0050")
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM project WHERE id = :id"), {"id": project_id})
+
+
+def _gateway_token(connection: Connection) -> dict[str, object] | None:
+    """The retired run gateway's token table as the inspector sees it, or None without it."""
+    inspector = inspect(connection)
+    if "gateway_token" not in inspector.get_table_names():
+        return None
+    (foreign_key,) = inspector.get_foreign_keys("gateway_token")
+    return {
+        "columns": [column["name"] for column in inspector.get_columns("gateway_token")],
+        "unique": [c["name"] for c in inspector.get_unique_constraints("gateway_token")],
+        "foreign_key": (foreign_key["name"], foreign_key.get("options", {}).get("ondelete")),
+        "indexes": [
+            index["name"]
+            for index in inspector.get_indexes("gateway_token")
+            if not index.get("duplicates_constraint")
+        ],
+    }
+
+
+async def test_0054_downgrade_recreates_the_gateway_token_table(
+    migration_database: tuple[Config, AsyncEngine],
+) -> None:
+    """An image from before decision 112 still finds the table it reads and writes."""
+    alembic_config, engine = migration_database
+    await asyncio.to_thread(command.downgrade, alembic_config, "0053")
+    try:
+        async with engine.connect() as connection:
+            assert await connection.run_sync(_gateway_token) == {
+                "columns": [
+                    "id",
+                    "step_run_id",
+                    "token_sha256",
+                    "grants",
+                    "created_at",
+                    "expires_at",
+                    "revoked_at",
+                ],
+                "unique": ["uq_gateway_token_token_sha256"],
+                "foreign_key": ("fk_gateway_token_step_run_id_step_run", "CASCADE"),
+                "indexes": ["gateway_token_step_run_idx"],
+            }
+    finally:
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+    async with engine.connect() as connection:
+        assert await connection.run_sync(_gateway_token) is None

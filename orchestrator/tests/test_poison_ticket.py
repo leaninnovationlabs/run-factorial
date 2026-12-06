@@ -43,12 +43,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orchestrator.db.models import Event, StepRun, StepRunStatus, Ticket, TicketStatus
 from orchestrator.events import EventType, append
-from orchestrator.github.client import RateLimited
+from orchestrator.github.client import AppCredentialError, RateLimited, RepositoryNotProven
 from orchestrator.settings import Settings, WorkerSettings
-from orchestrator.worker.context import Projector
-from orchestrator.worker.leases import acquire_leases, release
+from orchestrator.worker.leases import acquire_lease, acquire_leases, release
 from orchestrator.worker.loop import _MAX_ERROR_CHARS, _clear_failures, _record_failure, tick
+from orchestrator.worker.reconcile import reconcile_ticket
 from runtime.contract import SubstrateUnavailable
+from tests.api_harness import TOKEN, build_app, client_for, make_settings
 from tests.reconcile_world import (
     _LEASE_OWNER,
     RecordingProjector,
@@ -56,6 +57,7 @@ from tests.reconcile_world import (
     _build_world,
     _FakeRequestFailed,
     event_rows,
+    exited_via_label,
     run_tick,
     step_runs,
     ticket_row,
@@ -86,18 +88,18 @@ class _ArchivedRepo(RecordingProjector):
     recorded before the raise, and the fake repo is left exactly as a refused write leaves it.
     """
 
-    async def set_labels(self, issue_number: int, labels: Any) -> None:
+    async def set_labels(self, key: str, labels: Any) -> None:
         self.calls.append(("set_labels", frozenset(labels)))
-        raise _FakeRequestFailed(f"PUT /repos/…/issues/{issue_number}/labels → 403 (archived)")
+        raise _FakeRequestFailed(f"PUT /repos/…/issues/{key}/labels → 403 (archived)")
 
 
 class _ArchivedRepoRefusingComments(_ArchivedRepo):
     """The honest version of the motivating case: an archived repo refuses the courtesy comment
     too. Quarantine must happen anyway."""
 
-    async def comment(self, issue_number: int, body: str) -> None:
+    async def comment(self, key: str, body: str) -> None:
         self.calls.append(("comment", body))
-        raise _FakeRequestFailed(f"POST /repos/…/issues/{issue_number}/comments → 403 (archived)")
+        raise _FakeRequestFailed(f"POST /repos/…/issues/{key}/comments → 403 (archived)")
 
 
 @dataclass
@@ -109,7 +111,7 @@ class _ArchivedRepoThatHangsOnTheComment(_ArchivedRepo):
     started: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def comment(self, issue_number: int, body: str) -> None:
+    async def comment(self, key: str, body: str) -> None:
         self.calls.append(("comment", body))
         self.started.set()
         await self.release.wait()
@@ -118,15 +120,23 @@ class _ArchivedRepoThatHangsOnTheComment(_ArchivedRepo):
 class _SpentRateLimit(_ArchivedRepo):
     """The connection's token spent its hourly GitHub limit: every write refuses until reset."""
 
-    async def set_labels(self, issue_number: int, labels: Any) -> None:
+    async def set_labels(self, key: str, labels: Any) -> None:
         self.calls.append(("set_labels", frozenset(labels)))
         raise RateLimited(datetime.now(UTC) + timedelta(hours=1))
+
+
+class _UnprovenRepo(_ArchivedRepo):
+    """The Factorial GitHub App no longer reaches the repository: a person must connect again."""
+
+    async def set_labels(self, key: str, labels: Any) -> None:
+        self.calls.append(("set_labels", frozenset(labels)))
+        raise RepositoryNotProven("The Factorial GitHub App is suspended on acme")
 
 
 class _ArchivedRepoWithALongExcuse(_ArchivedRepo):
     """A githubkit error carries the whole response body; the event store must not."""
 
-    async def set_labels(self, issue_number: int, labels: Any) -> None:
+    async def set_labels(self, key: str, labels: Any) -> None:
         self.calls.append(("set_labels", frozenset(labels)))
         raise _FakeRequestFailed("403 (archived). " * 500)
 
@@ -142,7 +152,7 @@ def _archive_the_repo[P: _ArchivedRepo](world: World, projector_cls: type[P]) ->
     archived = projector_cls(github=world.github)
     elsewhere = projector_cls(github=replace(world.github))
 
-    def choose(repo: str) -> Projector:
+    def choose(repo: str) -> RecordingProjector:
         return archived if repo == world.repo else elsewhere
 
     github = replace(world.project_github, projector=choose)
@@ -576,3 +586,126 @@ async def test_a_spent_rate_limit_never_quarantines(world: World) -> None:
     assert ticket.quarantined_at is None and ticket.consecutive_failures == 0
     assert len(archived.calls) == _AFTER + 2
     assert await _leasable(poisoned)
+
+
+async def test_a_refused_connection_holds_the_ticket_and_never_quarantines(world: World) -> None:
+    """The connection, not the ticket, is wrong: counted, every ticket on it would be quarantined,
+    and connecting again would not bring them back."""
+    poisoned, refused, _ = await _poison(world, _UnprovenRepo)
+
+    for _ in range(_AFTER + 2):
+        await _one_tick(poisoned)
+
+    ticket = await ticket_row(poisoned)
+    assert ticket.quarantined_at is None and ticket.consecutive_failures == 0
+    assert len(refused.calls) == _AFTER + 2
+    assert await _leasable(poisoned)
+
+
+async def test_a_refused_mint_spends_no_attempt_and_resumes_once_connected(world: World) -> None:
+    async def refuse(repo: str, permissions: Any) -> str:
+        raise RepositoryNotProven(f"{repo} is not a repository this project chose")
+
+    world.mint_with(refuse)
+    for _ in range(_AFTER + 2):
+        await _one_tick(world)
+
+    ticket = await ticket_row(world)
+    assert ticket.quarantined_at is None and ticket.consecutive_failures == 0
+    assert await step_runs(world) == [], "the refused spawn rolled back, so no attempt is spent"
+
+    async def mint(repo: str, permissions: Any) -> str:
+        return "ghs_minted"
+
+    world.mint_with(mint)
+    await _one_tick(world)
+    (run,) = await step_runs(world)
+    assert run.status == StepRunStatus.RUNNING and run.attempt == 1
+
+
+async def test_a_project_keys_fault_still_counts(world: World) -> None:
+    """A key the project pasted itself is the project's to fix, and stays a counted failure."""
+    ticket_id = world.ticket_id
+    async with world.sessions() as session:
+        await _record_failure(
+            session, ticket_id, AppCredentialError("unusable key"), deps=world.deps, limit=_AFTER
+        )
+    assert (await ticket_row(world)).consecutive_failures == 1
+
+
+async def test_a_moved_source_takes_its_exited_ticket_out_of_the_loop_unannounced(
+    world: World,
+) -> None:
+    """After the ticket source moves, the loop neither leases nor reads the exited ticket, and
+    writes nothing on the new repository: there, an open issue with the same number and no exit
+    label would otherwise take a fresh attempt. Nor does the quarantine post its courtesy."""
+    await exited_via_label(world)
+    await _hand_the_ticket_back(world)
+    async with world.sessions() as session:
+        # Due in the next fleet pass, as an exit no pass has looked at since.
+        await session.execute(
+            update(Ticket).where(Ticket.id == world.ticket_id).values(last_leased_at=None)
+        )
+    await _move_the_source(world)
+    reads = dict(world.github.issue_reads_by_repo)
+    writes = list(world.projector.writes_by_repo)
+    runs = len(await step_runs(world))
+
+    await _one_tick(world)
+
+    assert world.github.issue_reads_by_repo == reads
+    assert world.projector.writes_by_repo == writes
+    assert len(await step_runs(world)) == runs
+    assert not await _leasable(world)
+    ticket = await ticket_row(world)
+    assert (ticket.status, ticket.quarantined_at is not None) == (TicketStatus.EXITED, True)
+
+
+async def test_a_pass_leased_before_the_source_moved_reads_and_writes_nothing(
+    world: World,
+) -> None:
+    """A pass that leased and loaded the exited ticket before the move committed still reads
+    the source's new reference. The move wrote the quarantine in the same transaction, so the
+    pass finds it on the row, though the ticket it loaded predates it."""
+    await exited_via_label(world)
+    await _hand_the_ticket_back(world)
+    async with world.sessions() as session:
+        asked = await session.scalar(select(func.now()))
+        assert asked is not None
+        leased = await acquire_lease(session, world.ticket_id, _OWNER, _TTL, requested_at=asked)
+    assert leased is not None
+    runs = len(await step_runs(world))
+    try:
+        async with world.sessions() as session:
+            ticket = await session.get(Ticket, world.ticket_id)
+            assert ticket is not None and ticket.quarantined_at is None
+            await _move_the_source(world)
+            reads = dict(world.github.issue_reads_by_repo)
+            writes = list(world.projector.writes_by_repo)
+
+            await reconcile_ticket(session, ticket, world.deps, lease_owner=_OWNER, lease_ttl=_TTL)
+
+        assert world.github.issue_reads_by_repo == reads
+        assert world.projector.writes_by_repo == writes
+        assert len(await step_runs(world)) == runs
+    finally:
+        world.deps.sandbox_starts.release(world.ticket_id)
+        async with world.sessions() as session:
+            await release(session, world.ticket_id, _OWNER)
+
+
+async def _move_the_source(world: World) -> None:
+    """A person moves the ticket source to `acme/other`, where an open issue with the ticket's
+    number carries no exit label."""
+    async with (
+        world.sessions() as session,
+        client_for(build_app(make_settings(), session)) as client,
+    ):
+        moved = await client.put(
+            f"/api/projects/{world.project_id}/ticket-source",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={"kind": "github", "external_ref": "acme/other"},
+        )
+    assert moved.status_code == 200, moved.text
+    world.github.intake_repo = "acme/other"
+    world.github.issue = replace(world.github.issue, labels=frozenset({"factorial:new"}))

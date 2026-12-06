@@ -11,8 +11,8 @@ from tests.reconcile_world import PNG_BYTES, FakeMedia
 
 UUID_A = "11111111-2222-4333-8444-555555555555"
 UUID_B = "66666666-7777-4888-9999-aaaaaaaaaaaa"
-ISSUE = ItemRef("issue", 12)
-COMMENT = ItemRef("issue_comment", 12, 1001)
+ISSUE = ItemRef("issue", "12")
+COMMENT = ItemRef("issue_comment", "12", 1001)
 
 
 def _factory(media: FakeMedia) -> Callable[[str], FakeMedia]:

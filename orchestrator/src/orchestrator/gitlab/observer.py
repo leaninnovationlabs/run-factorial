@@ -61,7 +61,7 @@ def _issue_from(payload: dict[str, Any]) -> IssueState:
     )
     state = payload.get("state") or "opened"
     return IssueState(
-        number=int(payload["iid"]),
+        key=str(int(payload["iid"])),
         title=str(payload.get("title") or ""),
         body=str(payload.get("description") or ""),
         state="open" if state == "opened" else "closed",
@@ -99,11 +99,14 @@ def gitlab_views(source: StateSource, *, bot_login: str = "") -> tuple[SourceTra
 
 
 class GitLabStateSource(StateSource):
+    """Observes one issue and its project. `issue_number` None observes the project alone, the
+    code host's half of a snapshot."""
+
     @property
     def approvals_bound_to_head(self) -> bool:
         return False
 
-    def __init__(self, client: GitLabClient, repo: str, issue_number: int) -> None:
+    def __init__(self, client: GitLabClient, repo: str, issue_number: int | None) -> None:
         self._client = client
         self._repo = repo
         self._issue_number = issue_number
@@ -112,6 +115,7 @@ class GitLabStateSource(StateSource):
         self._branches = AsyncOnce(self._fetch_branches)
         self._mrs = AsyncOnce(self._fetch_mrs)
         self._mr_reviews = AsyncKeyedMemo(self._fetch_mr_reviews)
+        self._mr_mergers = AsyncKeyedMemo(self._fetch_mr_merger)
         self._file_texts = AsyncKeyedMemo(self._fetch_file_text)
 
     @property
@@ -167,9 +171,7 @@ class GitLabStateSource(StateSource):
         return tuple(out)
 
     async def issue_comments(self) -> Sequence[CommentState]:
-        rows = await self._client.paginate(
-            f"/projects/{self._pid}/issues/{self._issue_number}/notes"
-        )
+        rows = await self._client.paginate(f"/projects/{self._pid}/issues/{self._ticket()}/notes")
         return tuple(_human_notes(rows))
 
     async def pr_comments(self, number: int) -> Sequence[CommentState]:
@@ -225,6 +227,21 @@ class GitLabStateSource(StateSource):
             return Mergeability.UNKNOWN
         return Mergeability.CLEAN
 
+    async def pr_merged_by(self, number: int) -> str | None:
+        return await self._mr_mergers.get(number)
+
+    async def _fetch_mr_merger(self, number: int) -> str | None:
+        payload = await self._client.get(f"/projects/{self._pid}/merge_requests/{number}")
+        if not isinstance(payload, dict):
+            return None
+        # `merged_by` is deprecated since GitLab 14.7 and can be null where `merge_user` is set.
+        for key in ("merge_user", "merged_by"):
+            user = payload.get(key)
+            username = user.get("username") if isinstance(user, dict) else None
+            if isinstance(username, str) and username:
+                return username
+        return None
+
     async def _mr_head_sha(self, number: int) -> str | None:
         for pull in await self._mrs.get():
             if pull.number == number and pull.head_sha:
@@ -273,10 +290,16 @@ class GitLabStateSource(StateSource):
             return "read"
         return "none"
 
+    def _ticket(self) -> int:
+        if self._issue_number is None:
+            raise RuntimeError("this source observes no ticket")
+        return self._issue_number
+
     async def _fetch_issue(self) -> IssueState:
-        payload = await self._client.get(f"/projects/{self._pid}/issues/{self._issue_number}")
+        number = self._ticket()
+        payload = await self._client.get(f"/projects/{self._pid}/issues/{number}")
         if not isinstance(payload, dict):
-            raise GitLabError(f"issue {self._issue_number} in {self._repo} was not an object")
+            raise GitLabError(f"issue {number} in {self._repo} was not an object")
         return _issue_from(payload)
 
     async def _fetch_file_text(self, key: tuple[str, str]) -> str | None:

@@ -36,8 +36,10 @@ are a projection of that state for people to read.
   - `owner/repo`, its intake repository.
   - `id:N`, the orchestrator's own project ID.
 - A ticket is one of:
-  - `owner/repo#N`. The repository names the project.
-  - `N` or `#N`, with the `project` argument.
+  - its `ref`: where its project's tickets are, `#`, and its key. On GitHub and GitLab this is
+    `owner/repo#N`, and the repository names the project.
+  - its key, with the `project` argument: `N` or `#N` on GitHub and GitLab, or the tracker's
+    own key.
   - `id:N`, the orchestrator's own ticket ID.
 - Every output carries a `ref`. Use it in the next call instead of building one.
 - When a reference does not resolve, the error lists the valid values. Pick one of them; do not
@@ -55,7 +57,7 @@ are a projection of that state for people to read.
    | `escalated` | A step failed or was rejected, and escalated to a person. | `factorial_ticket_unblock`, which grants a fresh attempt when the step's retry policy allows one; in the dashboard, Retry continues the failed session instead |
    | `interrupted` | Someone interrupted the agent, or ended its session from its terminal. Its workspace is kept. | `factorial_ticket_resume` |
    | `waiting` | A session went idle and parked. | `factorial_ticket_resume` |
-   | `waiting`, on a step whose postconditions call `request_approval()` | The agent finished and asks for a person's approval. | The person reads the work beside the run in the dashboard and presses Approve. No tool approves. |
+   | `waiting`, on a step whose postconditions call `request_approval()` | The agent finished and asks for a person's approval. | The person reads the work beside the run in the dashboard and presses Approve Output. No tool approves. |
    | `ceiling` | A session reached its wall-clock ceiling. | A person presses Resume in the dashboard. No tool lifts a ceiling. |
    | `rollover` | A short state between two runs. | None. Check again shortly. |
 
@@ -68,8 +70,9 @@ are a projection of that state for people to read.
 
 ## Open a ticket
 
-1. Ask the person for the title, the body and the assignee's GitHub login. The assignee owns the
-   ticket and approves its gates. Never choose an assignee yourself.
+1. Ask the person for the title, the body and the assignee's login on the project's host (GitHub
+   or GitLab). The assignee owns the ticket and approves its gates. Never choose an assignee
+   yourself.
 2. Call `factorial_project_get` to see that admission is active (a paused project refuses creation) and which lanes exist. When the
    project has more than one lane, ask which `process` to use.
 3. Call `factorial_ticket_create` with an `idempotency_key` that you make for this request. If the
@@ -110,11 +113,12 @@ are a projection of that state for people to read.
 5. `factorial_config_commit` only after the person approves the diff. It validates again, commits
    to the `factorial` branch and syncs. When nothing changed, it skips the commit and only syncs,
    so calling it again with the same content is safe.
-6. Files under `agents/` and `skills/`, and the gate approver fields (`approvers`,
-   `approverPermission`), and adopting a direct push to the `factorial` branch, are
-   dashboard-only. That includes adding, removing or renaming a gate on an existing lane. A new
-   lane's gates must leave the approver fields unset. If the change needs them, tell the person and
-   stop.
+6. The gate approver fields (`approvers`, `approverPermission`), deletions, and adopting a
+   direct push to the `factorial` branch are dashboard-only. That includes adding, removing or
+   renaming a gate on an existing lane. A new lane's gates must leave the approver fields unset.
+   If the change needs them, tell the person and stop. You may write files under `agents/` and
+   `skills/`. Keep the sentence in each agent's prompt that agents never merge, self-approve, add
+   labels, or push to main. If a commit drops it, `warnings` names the file: tell the person.
 7. A ticket already in flight keeps the config it was admitted with. New tickets get the change;
    `factorial_ticket_restart` moves a ticket in flight onto it and starts that ticket again from
    the first step, which closes its PRs and deletes its branches. Ask the person first.

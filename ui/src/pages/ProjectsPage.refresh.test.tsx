@@ -7,14 +7,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api } from "../api/client";
 import { keys, REFRESH_MIN_MS } from "../api/queries";
 import type { ProjectListItem } from "../api/types";
 import { byText, click, type Mounted, mount, settle } from "../testDom";
 import { ProjectsPage } from "./ProjectsPage";
+import { overview, usage } from "./projects.fixture";
 
 let view: Mounted | null = null;
+
+beforeEach(() => {
+  vi.spyOn(api, "getProjectsUsage").mockResolvedValue(usage());
+});
 
 afterEach(async () => {
   await view?.unmount();
@@ -31,7 +36,6 @@ const PROJECT: ProjectListItem = {
   settings: {},
   active: true,
   created_at: "2026-09-01T09:00:00Z",
-  runtime: null,
 };
 
 const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
@@ -43,6 +47,9 @@ async function page() {
     defaultOptions: { queries: { retry: false, staleTime: Number.POSITIVE_INFINITY } },
   });
   qc.setQueryData(keys.projects, []);
+  qc.setQueryData(keys.overview, overview([]));
+  qc.setQueryData(keys.projectsUsage, usage());
+  qc.setQueryData(keys.runtimes, []);
   view = await mount(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/projects"]}>
@@ -84,6 +91,17 @@ describe("the projects page's refresh", () => {
     await wait(50);
     expect(busy(root)).toBe(false);
     expect(root.textContent).toContain("project 1");
+  });
+
+  it("reads the figures again once the list has settled, since nothing else refetches them", async () => {
+    vi.spyOn(api, "refreshFleet").mockResolvedValue({ requested_at: "2026-09-23T09:00:00Z" });
+    vi.spyOn(api, "listProjects").mockResolvedValue([PROJECT]);
+    const sums = vi.mocked(api.getProjectsUsage);
+    const root = await page();
+    expect(sums).not.toHaveBeenCalled();
+    await click(byText(root, "button", "Refresh"));
+    await settle();
+    expect(sums).toHaveBeenCalledOnce();
   });
 
   it("says why a refresh failed, as an error", async () => {

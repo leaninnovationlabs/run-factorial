@@ -8,8 +8,10 @@ exactly one way and asserts the one warning (and, for the clean config, none).
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.api.services.organizations import default_organization_id
@@ -19,7 +21,13 @@ from orchestrator.db.models import ProcessVersion, Project
 from orchestrator.factorial import RepoConfigSource
 from orchestrator.github import ContentsNotFound
 from orchestrator.gitlab.client import GitLabError
-from tests.api_harness import authed_client_for, build_app, make_settings, seed_project
+from tests.api_harness import (
+    authed_client_for,
+    build_app,
+    ensure_ready_runtime,
+    make_settings,
+    seed_project,
+)
 from tests.repo_source_fakes import SAMPLE_PROCESS_PATH, SHA, FakeContents, sample_files
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
@@ -268,7 +276,12 @@ async def test_vocabulary_serves_the_closed_registries() -> None:
     assert response.status_code == 200
     body = response.json()
     by_name = {p["name"]: p for p in body["predicates"]}
-    assert by_name["pr_approved"] == {"name": "pr_approved", "min_args": 2, "max_args": 3}
+    assert by_name["pr_approved"] == {
+        "name": "pr_approved",
+        "min_args": 2,
+        "max_args": 3,
+        "args": ["head", "base", "by?"],
+    }
     assert len(by_name) == 13
     assert body["actions"] == ["fix_the_contract"]
     assert "slug" in body["placeholders"]
@@ -313,6 +326,46 @@ async def test_validate_reports_parse_errors(async_session: AsyncSession) -> Non
     assert body["valid"] is False
     assert body["errors"] and body["warnings"] == []
     assert body["content"] is None
+
+
+def _line_of(text: str, needle: str) -> int:
+    (found,) = [n for n, line in enumerate(text.split("\n"), 1) if needle in line]
+    return found
+
+
+async def test_validate_gives_each_problem_and_warning_its_lines(
+    async_session: AsyncSession,
+) -> None:
+    """The editor marks the lines each problem is about. Two problems the graph check finds
+    together come back as two, each at its own line, beside the one message as before."""
+    project = Project(
+        organization_id=await default_organization_id(async_session), name="p", github_repo="o/r"
+    )
+    async_session.add(project)
+    await async_session.flush()
+    broken = (
+        config_yaml()
+        .replace("    next: done\n", "    next: dnoe\n")
+        .replace("  step: plan\n", "  step: plna\n")
+    )
+    warned = config_yaml(defaults="defaults:\n  retry: {maxAttempts: 2, backoff: 10m}\n")
+    url = f"/api/projects/{project.id}/process-versions/validate"
+    async with authed_client_for(build_app(make_settings(), async_session)) as client:
+        invalid = (await client.post(url, json={"content": broken})).json()
+        valid = (await client.post(url, json={"content": warned})).json()
+
+    assert len(invalid["errors"]) == 1
+    assert {(i["message"], i["where"], i["line"], i["end_line"]) for i in invalid["issues"]} == {
+        ("entry.step 'plna' is not a step.", "entry.step", *[_line_of(broken, "step: plna")] * 2),
+        (
+            "Step 'plan': next 'dnoe' is not a step.",
+            "steps.0.next",
+            *[_line_of(broken, "next: dnoe")] * 2,
+        ),
+    }
+    (escalation,) = [w for w in valid["warnings"] if w["code"] == "missing-escalation"]
+    # The block the warning names is missing, so the line of what lacks it is marked.
+    assert escalation["line"] == escalation["end_line"] == _line_of(warned, "defaults:")
 
 
 async def test_snapshot_content_get(async_session: AsyncSession) -> None:
@@ -378,8 +431,8 @@ async def test_version_raw_reads_the_repo_at_the_pin(async_session: AsyncSession
     from orchestrator.api.deps import config_source_optional_dependency
 
     class StubSource:
-        async def process_path_at(self, repo: str, key: str, sha: str) -> str:
-            assert (repo, key, sha) == ("o/r", "t", "a" * 40)
+        def process_path(self, key: str) -> str:
+            assert key == "t"
             return ".factorial/processes/process-t.yaml"
 
         async def read_process_text(self, repo: str, path: str, sha: str) -> str:
@@ -527,7 +580,7 @@ async def test_version_raw_fails_loud_when_the_pinned_read_breaks(
     from orchestrator.api.deps import config_source_optional_dependency
 
     class BrokenSource:
-        async def process_path_at(self, repo: str, key: str, sha: str) -> str:
+        def process_path(self, key: str) -> str:
             return ".factorial/processes/process-t.yaml"
 
         async def read_process_text(self, repo: str, path: str, sha: str) -> str:
@@ -558,6 +611,7 @@ async def test_version_raw_fails_loud_when_the_pinned_read_breaks(
 async def test_project_repo_input_is_normalized(async_session: AsyncSession) -> None:
     """The two realistic paste shapes — a clone URL and a .git suffix — must not survive into
     github_repo: a bad string strands the project behind an App-access check that cannot pass."""
+    await ensure_ready_runtime(async_session)
     async with authed_client_for(build_app(make_settings(), async_session)) as client:
         from_url = await client.post(
             "/api/orgs/default/projects",
@@ -626,8 +680,7 @@ async def test_version_raw_reads_the_repository_the_version_came_from(
     from orchestrator.api.deps import config_source_optional_dependency
 
     class StubSource:
-        async def process_path_at(self, repo: str, key: str, sha: str) -> str:
-            assert repo == "o/old"
+        def process_path(self, key: str) -> str:
             return ".factorial/processes/process-t.yaml"
 
         async def read_process_text(self, repo: str, path: str, sha: str) -> str:
@@ -753,3 +806,84 @@ async def _old_version(
     session.add(row)
     await session.flush()
     return row
+
+
+async def test_an_organization_cannot_create_past_its_project_limit(
+    async_session: AsyncSession,
+) -> None:
+    await ensure_ready_runtime(async_session)
+    organization_id = await default_organization_id(async_session)
+    held = await async_session.scalar(
+        select(func.count(Project.id)).where(Project.organization_id == organization_id)
+    )
+    settings = make_settings()
+    settings.multi_org.max_projects_per_org = (held or 0) + 1
+    async with authed_client_for(build_app(settings, async_session)) as client:
+        last = await client.post(
+            "/api/orgs/default/projects", json={"name": "last", "github_repo": "acme/last"}
+        )
+        refused = await client.post(
+            "/api/orgs/default/projects", json={"name": "over", "github_repo": "acme/over"}
+        )
+    assert last.status_code == 201, last.text
+    assert refused.status_code == 409
+    assert "the most it can have" in refused.json()["detail"]
+
+
+async def test_a_runtime_on_the_factorial_managed_key_counts_as_connected(
+    async_session: AsyncSession,
+) -> None:
+    """It stores no model key by design, so a stored-key rule alone would refuse every project."""
+    from orchestrator.api.routes.admin import _has_ready_runtime
+    from orchestrator.db.models import Organization, Runtime
+
+    organization = Organization(slug=f"lent-{uuid4().hex[:8]}", name="Lent", updated_by="test")
+    async_session.add(organization)
+    await async_session.flush()
+    runtime = Runtime(
+        organization_id=organization.id,
+        slug="claude-lent",
+        name="claude-lent",
+        type="claude_api",
+        details={"isolation": "e2b", "model_key": "own"},
+    )
+    async_session.add(runtime)
+    await async_session.flush()
+    assert not await _has_ready_runtime(async_session, organization.id)
+
+    runtime.details = {"isolation": "e2b", "model_key": "managed"}
+    await async_session.flush()
+    assert await _has_ready_runtime(async_session, organization.id)
+
+
+async def test_version_raw_names_the_legacy_layout_when_the_pinned_file_is_missing(
+    async_session: AsyncSession,
+) -> None:
+    """A pin whose commit holds only `.adlc/` is the repository's state, not an outage: a 409
+    that names the move, never a 502 that says try again."""
+    from orchestrator.api.deps import config_source_optional_dependency
+
+    files = sample_files(repo="o/old", sha=SHA)
+    text = files.pop(("o/old", SAMPLE_PROCESS_PATH, SHA))
+    files[("o/old", ".adlc/process.yaml", SHA)] = text
+    contents = FakeContents(files)
+    project = await seed_project(async_session, "o/new")
+    config = parse_process(text, origin="test")
+    row = ProcessVersion(
+        project_id=project.id,
+        source_repo="o/old",
+        process_key=config.name,
+        source_commit_sha=SHA,
+        content=config.model_dump(mode="json", by_alias=True),
+    )
+    async_session.add(row)
+    await async_session.flush()
+    app = build_app(make_settings(), async_session)
+    app.dependency_overrides[config_source_optional_dependency] = lambda: RepoConfigSource(
+        contents
+    )
+    async with authed_client_for(app) as client:
+        response = await client.get(f"/api/projects/{project.id}/process-versions/{row.id}/raw")
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "git mv .adlc/process.yaml .factorial/processes/process-<name>.yaml" in detail

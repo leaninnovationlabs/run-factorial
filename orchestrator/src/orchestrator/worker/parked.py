@@ -22,8 +22,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Protocol
 
+from orchestrator.adapters.labels import LABEL_PREFIX, LABEL_PREFIXES
 from orchestrator.db.models import TicketStatus
-from orchestrator.github import LABEL_PREFIX, LABEL_PREFIXES
 from orchestrator.github.client import GitHubClient
 from orchestrator.github.observer import list_issues
 from orchestrator.github.state import AsyncKeyedMemo, IssueState
@@ -134,7 +134,7 @@ class ParkedListings:
     def __init__(self, source: ParkedFactory) -> None:
         self._source = source
         self._memo: AsyncKeyedMemo[
-            tuple[GitHubClient, str, str], Mapping[int, IssueState] | None
+            tuple[GitHubClient, str, str], Mapping[str, IssueState] | None
         ] = AsyncKeyedMemo(self._load)
         self.listings = 0
         self.served = 0
@@ -145,17 +145,17 @@ class ParkedListings:
 
     async def _load(
         self, key: tuple[GitHubClient, str, str]
-    ) -> Mapping[int, IssueState] | None:
+    ) -> Mapping[str, IssueState] | None:
         client, repo, label = key
         self.listings += 1
         issues = await self._source(client).labelled_issues(repo, label)
         if issues is None:
             self.failed += 1
             return None
-        return {issue.number: issue for issue in issues}
+        return {issue.key: issue for issue in issues}
 
     async def issue(
-        self, client: GitHubClient, repo: str, number: int, labels: Sequence[str]
+        self, client: GitHubClient, repo: str, key: str, labels: Sequence[str]
     ) -> IssueState | None:
         """The issue as its parking listing has it, or None — the caller then reads it itself.
 
@@ -165,8 +165,8 @@ class ParkedListings:
         """
         for label in labels:
             listing = await self._memo.get((client, repo, label))
-            if listing is not None and number in listing:
+            if listing is not None and key in listing:
                 self.served += 1
-                return listing[number]
+                return listing[key]
         self.fell_back += 1
         return None

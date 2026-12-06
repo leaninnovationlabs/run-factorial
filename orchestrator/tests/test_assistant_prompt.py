@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from orchestrator.assistant.prompt import history_message, system_prompt, turn_message
+import json
+from pathlib import Path
+
+from orchestrator.assistant.prompt import (
+    _CONFIG_FILE,  # pyright: ignore[reportPrivateUsage]
+    history_message,
+    system_prompt,
+    turn_message,
+)
 from orchestrator.mcp_server.chat.teaching import INSTRUCTIONS
 
 
@@ -232,3 +240,16 @@ def test_history_cuts_a_long_file_and_says_an_image_was_there() -> None:
         "<<<\nshot.png\n>>>"
     ) in told
     assert told.endswith("\nWhy?")
+
+
+def test_config_file_shape_matches_the_dashboards_link_cases() -> None:
+    # The dashboard copies `_CONFIG_FILE` to make links (ui/.../configFileLink.ts); both run these.
+    cases_path = (
+        Path(__file__).resolve().parents[2]
+        / "ui/src/components/assistant/configFileCases.json"
+    )
+    cases = json.loads(cases_path.read_text())
+    for file in cases["valid"]:
+        assert _CONFIG_FILE.fullmatch(f".factorial/{file}"), file
+    for file in cases["invalid"]:
+        assert not _CONFIG_FILE.fullmatch(f".factorial/{file}"), file

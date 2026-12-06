@@ -7,10 +7,18 @@ the sample changes shape, this file is supposed to notice.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
 
 from orchestrator.config import ConfigError
 from orchestrator.factorial import RepoConfigSource
+from orchestrator.factorial.source import (
+    MAX_REFERENCE_BYTES,
+    MAX_REFERENCE_FILES,
+    reference_path_ok,
+)
+from orchestrator.github import DirEntry
 from tests.repo_source_fakes import (
     HEAD_SHA,
     REPO,
@@ -45,25 +53,23 @@ async def test_load_processes_parses_the_sample() -> None:
     assert process.step_names == ("plan", "spec_review_gate", "build", "test", "code_review_gate")
 
 
-async def test_a_repo_still_on_the_root_file_loads_under_its_own_name() -> None:
-    """The legacy layout is read for ever, and keeps whatever `name:` it carries: identity rules
-    guard a NEW lane, never an established one."""
+async def test_a_repo_still_on_the_root_file_has_no_lanes() -> None:
+    """Only `processes/` is read: a root `process.yaml` is a layout the branch never carries."""
     files = {
         (repo, path.replace(f"processes/process-{SAMPLE_KEY}.yaml", "process.yaml"), sha): text
         for (repo, path, sha), text in sample_files().items()
     }
     source, _ = make_source(files)
-    assert set(await source.load_processes(REPO, SHA)) == {SAMPLE_KEY}
-
-
-async def test_a_repo_carrying_both_layouts_is_refused() -> None:
-    """Silently preferring one would leave an operator editing a file nothing reads."""
-    files = sample_files()
-    files[(REPO, ".factorial/process.yaml", SHA)] = files[(REPO, SAMPLE_PROCESS_PATH, SHA)]
-    source, _ = make_source(files)
     with pytest.raises(ConfigError) as exc:
         await source.load_processes(REPO, SHA)
-    assert "both layouts" in str(exc.value)
+    assert ".factorial/processes" in str(exc.value)
+
+
+async def test_a_root_file_beside_processes_is_ignored() -> None:
+    files = sample_files()
+    files[(REPO, ".factorial/process.yaml", SHA)] = "not: a process\n"
+    source, _ = make_source(files)
+    assert set(await source.load_processes(REPO, SHA)) == {SAMPLE_KEY}
 
 
 async def test_a_file_that_is_not_a_process_file_is_refused_not_skipped() -> None:
@@ -77,24 +83,12 @@ async def test_a_file_that_is_not_a_process_file_is_refused_not_skipped() -> Non
     assert "'hotfix.yaml' is not one" in str(exc.value)
 
 
-async def test_the_path_a_version_reads_follows_the_layout_of_its_own_commit() -> None:
-    """A version registered before `processes/` existed still reads the root file."""
-    new = sample_files()
-    legacy = {
-        (repo, path.replace(f"processes/process-{SAMPLE_KEY}.yaml", "process.yaml"), HEAD_SHA): text
-        for (repo, path, _), text in new.items()
-    }
-    source, _ = make_source(new | legacy)
-    assert await source.process_path_at(REPO, SAMPLE_KEY, SHA) == SAMPLE_PROCESS_PATH
-    assert await source.process_path_at(REPO, SAMPLE_KEY, HEAD_SHA) == ".factorial/process.yaml"
-
-
 async def test_missing_process_names_the_origin() -> None:
-    """A repo with neither folder is told to create the current one, not the retired one."""
+    """A repo with no folder is told where its process files go."""
     source, _ = make_source(files={})
     with pytest.raises(ConfigError) as exc:
         await source.load_processes(REPO, SHA)
-    assert f"{REPO}@{SHA[:7]}:.factorial/process.yaml" in str(exc.value)
+    assert f"{REPO}@{SHA[:7]}:.factorial/processes" in str(exc.value)
 
 
 # --- agents -------------------------------------------------------------------------------------
@@ -214,7 +208,7 @@ async def test_agent_files_are_fetched_concurrently() -> None:
     """Eight reads of pure latency if they were serialized; the manifest read must precede them."""
     source, contents = make_source()
     await source.load_agent(REPO, ".factorial/agents/plan-agent/agent.yaml", SHA)
-    # 2 prompts + 3 local skills + 2 shared skills + 1 shared mcp server
+    # 2 prompts + 3 local skills + 2 shared skills + .mcp.json
     assert contents.max_inflight == 8
 
 
@@ -228,32 +222,14 @@ async def test_a_shared_skill_used_by_two_agents_is_read_once() -> None:
     assert contents.fetches.count(shared) == 1  # one round trip, because the sha is immutable
 
 
-# --- which folder (issue #138) --------------------------------------------------------------
+# --- which folder --------------------------------------------------------------------------
 
 
-async def test_resolve_dir_prefers_factorial() -> None:
-    source, _ = make_source(sample_files() | sample_files(config_dir=".adlc"))
+async def test_an_adlc_folder_is_not_read() -> None:
+    source, _ = make_source(sample_files(config_dir=".adlc"))
     assert await source.resolve_dir(REPO, SHA) == ".factorial"
-
-
-async def test_resolve_dir_falls_back_to_adlc() -> None:
-    source, _ = make_source(sample_files(config_dir=".adlc"))
-    assert await source.resolve_dir(REPO, SHA) == ".adlc"
-
-
-async def test_resolve_dir_is_probed_once_per_commit() -> None:
-    source, contents = make_source(sample_files(config_dir=".adlc"))
-    assert await source.resolve_dir(REPO, SHA) == ".adlc"
-    assert await source.resolve_dir(REPO, SHA) == ".adlc"
-    # `list_dir` returns () for an absent folder rather than raising, so the memo keeps the
-    # miss — probing a repo that has not moved yet costs one call, not one per caller.
-    assert contents.dir_fetches.count((REPO, ".factorial", SHA)) == 1
-
-
-async def test_load_processes_reads_the_folder_that_exists() -> None:
-    source, _ = make_source(sample_files(config_dir=".adlc"))
-    processes = await source.load_processes(REPO, SHA)
-    assert processes[SAMPLE_KEY].name == SAMPLE_KEY
+    with pytest.raises(ConfigError):
+        await source.load_processes(REPO, SHA)
 
 
 async def test_shared_skills_follow_the_manifest_root_not_the_source_default() -> None:
@@ -275,23 +251,100 @@ async def test_shared_skills_follow_the_manifest_root_not_the_source_default() -
 # --- shared component names -----------------------------------------------------------------
 
 
-async def test_mcp_server_names_reads_file_stems_not_folder_names() -> None:
-    """Unlike `agent_names`/`shared_skill_names`, one file IS one server — no folder to list."""
+async def test_mcp_server_names_reads_the_keys_of_mcp_json() -> None:
     source, _ = make_source()
     assert await source.mcp_server_names(REPO, SHA) == ("product-docs",)
 
 
 async def test_an_mcp_example_counts_as_a_file_the_repo_holds_for_its_name() -> None:
     """Read only to keep the catalog off a file the repo already has, so an example the catalog
-    once wrote must count, or a later commit would write over the operator's copy of it."""
+    once wrote must count, or a later commit would write over the operator's copy of it. One
+    that does not parse counts as holding every name."""
     files = {
-        (REPO, f".factorial/mcp/{name}", SHA): "# x\n"
-        for name in ("product-docs.yaml.example", "product-docs.yaml", "search.yaml.example")
+        (REPO, ".factorial/.mcp.json", SHA): '{"mcpServers": {"product-docs": {}}}',
+        (REPO, ".factorial/.mcp.json.example", SHA): '{"mcpServers": {"search": {}}}',
     }
     source, _ = make_source(files=files)
     assert await source.mcp_server_names(REPO, SHA) == ("product-docs", "search")
+    files[(REPO, ".factorial/.mcp.json.example", SHA)] = "{not json"
+    source, _ = make_source(files=files)
+    assert await source.mcp_server_names(REPO, SHA) == ("*", "product-docs")
 
 
-async def test_mcp_server_names_with_no_mcp_folder_is_empty() -> None:
+async def test_mcp_server_names_with_no_mcp_json_is_empty() -> None:
     source, _ = make_source(files={})
     assert await source.mcp_server_names(REPO, SHA) == ()
+
+
+# --- skill references -------------------------------------------------------------------------
+
+REFS = ".factorial/skills/project-constitution/references"
+PLAN = ".factorial/agents/plan-agent/agent.yaml"
+
+
+async def test_a_skill_s_references_travel_with_it_at_the_pin() -> None:
+    files = sample_files()
+    files[(REPO, f"{REFS}/naming.md", SHA)] = "# names\n"
+    files[(REPO, f"{REFS}/deep/table.csv", SHA)] = "a,b\n"
+    source, contents = make_source(files)
+    contents.raw[(REPO, f"{REFS}/logo.png", SHA)] = b"\x89PNG\r\n\x1a\n\xff"
+    agent = await source.load_agent(REPO, PLAN, SHA)
+    skill = next(s for s in agent.skills if s.name == "project-constitution")
+    assert dict(skill.references) == {
+        "naming.md": b"# names\n",
+        "deep/table.csv": b"a,b\n",
+        "logo.png": b"\x89PNG\r\n\x1a\n\xff",
+    }
+    assert all(not s.references for s in agent.skills if s.name != "project-constitution")
+
+
+class _WithLinks(FakeContents):
+    """`references/` holding `shared.md`, a link to a file elsewhere in the repo, and
+    `escape`, a link out of it."""
+
+    async def list_dir(self, repo: str, path: str, sha: str) -> Sequence[DirEntry]:
+        if path == REFS:
+            return (
+                DirEntry(name="escape", path=f"{REFS}/escape", type="symlink", sha="e" * 40),
+                DirEntry(name="shared.md", path=f"{REFS}/shared.md", type="symlink", sha="f" * 40),
+            )
+        return await super().list_dir(repo, path, sha)
+
+
+async def test_a_symlink_in_references_is_copied_as_its_target_inside_the_repo() -> None:
+    files = sample_files()
+    files[(REPO, "docs/shared.md", SHA)] = "# shared\n"
+    contents = _WithLinks(files)
+    contents.blobs = {
+        "e" * 40: b"../../../../../../etc/passwd",
+        "f" * 40: b"../../../../docs/shared.md",
+    }
+    agent = await RepoConfigSource(contents).load_agent(REPO, PLAN, SHA)
+    skill = next(s for s in agent.skills if s.name == "project-constitution")
+    assert dict(skill.references) == {"shared.md": b"# shared\n"}
+
+
+async def test_more_references_than_the_cap_are_left_out() -> None:
+    files = sample_files()
+    for index in range(MAX_REFERENCE_FILES + 1):
+        files[(REPO, f"{REFS}/{index}.md", SHA)] = "x"
+    source, _ = make_source(files)
+    agent = await source.load_agent(REPO, PLAN, SHA)
+    assert all(not skill.references for skill in agent.skills)
+
+
+async def test_references_past_the_size_cap_are_left_out() -> None:
+    files = sample_files()
+    files[(REPO, f"{REFS}/big.md", SHA)] = "x" * (MAX_REFERENCE_BYTES + 1)
+    source, _ = make_source(files)
+    agent = await source.load_agent(REPO, PLAN, SHA)
+    assert all(not skill.references for skill in agent.skills)
+
+
+@pytest.mark.parametrize("rel", ["../SKILL.md", "a/../../x", "/etc/passwd", "a//b", "./a", "a\\b"])
+def test_a_reference_path_that_leaves_its_folder_is_refused(rel: str) -> None:
+    assert not reference_path_ok(rel)
+
+
+def test_an_ordinary_reference_path_is_kept() -> None:
+    assert reference_path_ok("notes/naming.md")

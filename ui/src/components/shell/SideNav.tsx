@@ -5,10 +5,11 @@
  * the top bar's (`TopNav`).
  *
  * Outside a project it names the organization's places — Overview, Projects, the Assistant — and
- * a Settings group under them: Runtimes, MCP access and the assistant's settings, each shown only
- * to a reader who holds the permission its page needs, and the group not at all when none is.
- * Inside one — a project's own pages, or a ticket's, which belongs to a project — it is the
- * project's: its pages with its configuration under them (`ProjectNav`).
+ * a Settings group under them: Runtimes, MCP access, the assistant's settings, Usage and Billing
+ * (while the deployment bills) and Members, each shown only to a reader who holds the
+ * permission its page needs, and the group not at all
+ * when none is. Inside one — a project's own pages, or a ticket's, which belongs to a project —
+ * it is the project's: its pages with its configuration under them (`ProjectNav`).
  *
  * Drawn over the page it covers the top bar, so it carries what the bar says: the product, the
  * organization's switcher, and inside a project the project's, on a filled band from edge to edge.
@@ -43,14 +44,26 @@ import {
 } from "../ui";
 import { pushLayer } from "../ui/layers";
 import { OrganizationSwitcher } from "./OrganizationSwitcher";
-import { preloadRoute } from "./routes";
+import { preloadRoute, routeFor } from "./routes";
+
+const SUPPORT_EMAIL = "info@leaninnovationlabs.com";
+const SUPPORT_MAILTO = `mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent("Factorial support")}`;
+const DISCUSSIONS = "https://github.com/leaninnovationlabs/run-factorial/discussions";
 
 export const SIDE_NAV_ID = "side-nav";
 
 export type SideNavMode = "full" | "compact" | "overlay" | "hidden";
 
 /** `needs` is the permission the page's reads need: an item the API would refuse is not shown. */
-type Item = { to: string; icon: Glyph; label: string; match?: string[]; needs?: string };
+type Item = {
+  to: string;
+  icon: Glyph;
+  label: string;
+  match?: string[];
+  needs?: string;
+  /** Shown only while the deployment bills. */
+  billing?: true;
+};
 
 const PLACES: Item[] = [
   { to: "/overview", icon: "overview", label: "Overview" },
@@ -65,6 +78,8 @@ const SETTINGS: Item[] = [
   { to: "/runtimes", icon: "runtimes", label: "Runtimes", needs: "runtimes:manage" },
   { to: "/account/mcp", icon: "key", label: "MCP access", needs: "mcp_tokens:mint" },
   { to: "/settings", icon: "sparkles", label: "Assistant settings", needs: "assistant:configure" },
+  { to: "/usage", icon: "chart", label: "Usage", needs: "org:read", billing: true },
+  { to: "/billing", icon: "card", label: "Billing", needs: "org:read", billing: true },
 ];
 
 /** Who may act in the organization (design.md §7.19). */
@@ -201,6 +216,18 @@ export function SideNav({
               description: "The .factorial/ folder, from scratch",
               onClick: () => open(`${DOCS}/connect-a-repository/`),
             },
+            {
+              label: "Reach out for support",
+              description: SUPPORT_EMAIL,
+              onClick: () => {
+                window.location.href = SUPPORT_MAILTO;
+              },
+            },
+            {
+              label: "Discussions",
+              description: "Ask and share on GitHub",
+              onClick: () => open(DISCUSSIONS),
+            },
           ]}
         />
         <FootMenu
@@ -236,10 +263,10 @@ export function SideNav({
 
 /**
  * The organization's own places — Overview, Projects, the Assistant — then Settings, a group that
- * folds away: Runtimes, MCP access and the assistant's settings. The fold is the reader's, kept in
- * the browser, and going to one of its pages unfolds it. Each page keeps its icon inside the group,
- * as a project's configuration pages do. Compact, there is no group to fold: each page is an icon
- * of its own, after a rule.
+ * folds away: Runtimes, MCP access, the assistant's settings, Usage, Billing and Members. The fold is the
+ * reader's, kept in the browser, and going to one of its pages unfolds it. Each page keeps its
+ * icon inside the group, as a project's configuration pages do. Compact, there is no group to
+ * fold: each page is an icon of its own, after a rule.
  */
 function OrganizationNav({
   pathname,
@@ -251,8 +278,12 @@ function OrganizationNav({
   onNavigate?: () => void;
 }) {
   const [open, setOpen] = usePersistentState(SETTINGS_OPEN_KEY, parseFlag, serializeFlag);
-  const held = useOrganizationDetail().data?.permissions ?? [];
-  const reachable = (item: Item) => item.needs === undefined || held.includes(item.needs);
+  const organization = useOrganizationDetail().data;
+  const held = organization?.permissions ?? [];
+  const reachable = (item: Item) =>
+    (item.needs === undefined || held.includes(item.needs)) &&
+    (!item.billing || Boolean(organization?.billing_access)) &&
+    routeFor(item.to) !== null;
   const places = PLACES.filter(reachable);
   const settings = [...SETTINGS, MEMBERS].filter(reachable);
   const onSettings = settings.some((item) => itemActive(item, pathname));

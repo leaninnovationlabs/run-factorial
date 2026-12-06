@@ -157,6 +157,38 @@ def test_snapshot_without_runtime_still_parses(sample_process: ProcessConfig) ->
     assert ProcessConfig.model_validate(dumped).runtime is None
 
 
+# ------------------------------------------------------------------------- vars
+
+
+def test_vars_are_inlined_and_builtins_stay_literal(sample_process: ProcessConfig) -> None:
+    spec = sample_process.find_step("plan")
+    assert isinstance(spec, AgentStep)
+    assert spec.workspace.branch == "spec/{ticket}-{slug}"
+    assert spec.workspace.base == "main"
+    assert "{spec_branch}" not in str(sample_process.model_dump())
+
+
+def test_a_snapshot_has_no_vars_and_reparses(sample_process: ProcessConfig) -> None:
+    """A snapshot with `vars` fails to parse on an older build, so a rollback quarantines every
+    ticket pinned to it (decision 31)."""
+    dumped = sample_process.model_dump(mode="json", by_alias=True)
+    assert "vars" not in dumped
+    assert ProcessConfig.model_validate(dumped) == sample_process
+
+
+@pytest.mark.parametrize("name", ["ticket", "slug", "roles", "not-a-name"])
+def test_a_var_cannot_shadow_a_builtin(sample_raw: dict[str, Any], name: str) -> None:
+    raw = _mutated(sample_raw, lambda r: r["vars"].update({name: "x"}))
+    with pytest.raises(ValidationError, match="vars"):
+        ProcessConfig.model_validate(raw)
+
+
+def test_a_var_cannot_reference_another(sample_raw: dict[str, Any]) -> None:
+    raw = _mutated(sample_raw, lambda r: r["vars"].update({"other": "{spec_branch}-x"}))
+    with pytest.raises(ValidationError, match="cannot reference another var"):
+        ProcessConfig.model_validate(raw)
+
+
 # ----------------------------------------------------------------- the canonical sample
 
 
@@ -1996,3 +2028,38 @@ def test_a_manifest_that_still_declares_max_duration_parses() -> None:
     manifest = parse_agent(text, origin="acme/widgets@a1b2c3d:.factorial/agents/plan/agent.yaml")
     assert manifest.limits.max_duration == timedelta(hours=1)
     assert manifest.limits.max_turns == 200
+
+
+def test_a_merge_gate_parses() -> None:
+    raw = _stacked_raw()
+    _stacked_gate(raw, "spec_review_gate")["type"] = "merge"
+    gate = ProcessConfig.model_validate(raw).step("spec_review_gate")
+    assert isinstance(gate, GateStep)
+    assert gate.gate.type == "merge"
+
+
+def test_a_merge_gate_that_merges_is_refused() -> None:
+    raw = _stacked_raw()
+    _stacked_gate(raw, "spec_merge_gate")["type"] = "merge"
+    with pytest.raises(ValidationError, match=r"type: merge.*onApprove\.merge"):
+        ProcessConfig.model_validate(raw)
+
+
+def test_a_merge_gate_with_on_conflict_is_refused() -> None:
+    raw = _stacked_raw()
+    gate = _stacked_gate(raw, "spec_review_gate")
+    gate["type"] = "merge"
+    gate["onConflict"] = {"rerunStep": "build"}
+    with pytest.raises(ValidationError, match=r"type: merge.*onConflict") as raised:
+        ProcessConfig.model_validate(raw)
+    assert "needs gate.onApprove.merge" not in str(raised.value)
+
+
+def test_a_pinned_pr_approval_snapshot_parses_unchanged() -> None:
+    raw = _stacked_raw()
+    snapshot = ProcessConfig.model_validate(raw).model_dump(mode="json", by_alias=True)
+    again = ProcessConfig.model_validate(snapshot)
+    assert again.model_dump(mode="json", by_alias=True) == snapshot
+    gate = again.step("spec_merge_gate")
+    assert isinstance(gate, GateStep)
+    assert gate.gate.type == "pr_approval"

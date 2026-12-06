@@ -68,6 +68,7 @@ __all__ = [
     "family",
     "is_platform_minted",
     "is_subscription",
+    "model_key_of",
     "offer_of",
     "parse_offers",
     "parse_runtime_details",
@@ -196,7 +197,8 @@ class _CodexSubscriptionDetails(_Details):
 
 
 class _ClaudeApiDetails(_Details):
-    pass
+    #: Whose Claude key the runs use: the runtime's own, or the deployment's (decision 105).
+    model_key: Literal["own", "managed"] = "own"
 
 
 class _ClaudeSubscriptionDetails(_Details):
@@ -327,6 +329,11 @@ def sandbox_key_of(details: Mapping[str, object] | None) -> Literal["own", "mana
     return "managed" if (details or {}).get("sandbox_key") == "managed" else "own"
 
 
+def model_key_of(details: Mapping[str, object] | None) -> Literal["own", "managed"]:
+    """A stored row's model key; only a `claude_api` row can say managed."""
+    return "managed" if (details or {}).get("model_key") == "managed" else "own"
+
+
 def isolation_of(details: Mapping[str, object] | None) -> Isolation:
     """A stored row's isolation. A row written before the field existed runs on the host; one
     naming an isolation this code does not know is refused, never quietly run on the host."""
@@ -415,11 +422,12 @@ def parse_offers(entries: Iterable[str]) -> frozenset[str]:
 
 
 def create_credential_names(
-    rt: str, isolation: Isolation, *, managed: bool = False
+    rt: str, isolation: Isolation, *, managed: bool = False, managed_model: bool = False
 ) -> frozenset[str]:
-    """The credentials a create may carry: the type's own, unless the host mints it, and the
-    sandbox key in a sandbox unless the deployment's managed key stands in for it."""
-    names = set() if is_platform_minted(rt) else {credential_name_for(rt)}
+    """The credentials a create may carry: the type's own, unless the host mints it or the
+    deployment's Claude key stands in for it, and the sandbox key in a sandbox unless the
+    deployment's managed key stands in for it."""
+    names = set() if is_platform_minted(rt) or managed_model else {credential_name_for(rt)}
     if isolation == "e2b" and not managed:
         names.add(E2B_CREDENTIAL)
     return frozenset(names)

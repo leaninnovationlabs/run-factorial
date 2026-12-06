@@ -8,7 +8,12 @@
  * but the server's answer is still the one that counts.
  */
 
+/** The slug the server seeds the Factorial Managed runtime under. */
+export const MANAGED_SLUG = "factorial-managed";
+
 import type { RuntimeTemplateBuild, RuntimeType } from "../../api/types";
+import { formatRelative } from "../../format";
+import type { SelectEntry } from "../ui";
 
 /** `orchestrator.factorial.runtimes.SLUG_RE`, and `ProcessConfig.runtime`'s rule: what a repo
  *  may write after `runtime:`. */
@@ -127,44 +132,116 @@ export function templateOf(details: Record<string, unknown> | undefined): string
   return typeof details?.template === "string" ? details.template : "";
 }
 
-/** The runtime's own harness first, as the builder names it (`claude-<version>`), then
- *  the builds that passed the session smoke; newest first within each, as listed. */
-export function orderBuilds(builds: readonly RuntimeTemplateBuild[]): RuntimeTemplateBuild[] {
-  return [...builds].sort(
-    (a, b) =>
-      Number(b.matches_harness) - Number(a.matches_harness) ||
-      Number(b.verified) - Number(a.verified),
-  );
+/** Whether a run can start on the build: the runtime's own CLI, and passed the session smoke
+ *  (decision 25). The worker refuses every other build. */
+export function usableBuild(build: RuntimeTemplateBuild): boolean {
+  return build.matches_harness && build.verified;
 }
 
-/** The build a picker offers first, from a list in `orderBuilds` order: one of the runtime's own
- *  CLI, never `current`. A build of the other CLI fails at its first run, so none is offered
- *  when no build matches. */
+/** Usable builds first, then the runtime's own CLI unverified, then the other CLI; newest
+ *  first within each. */
+export function orderBuilds(builds: readonly RuntimeTemplateBuild[]): RuntimeTemplateBuild[] {
+  const rank = (b: RuntimeTemplateBuild) => (usableBuild(b) ? 0 : b.matches_harness ? 1 : 2);
+  return [...builds].sort((a, b) => rank(a) - rank(b) || b.created_at.localeCompare(a.created_at));
+}
+
+/** The build a picker starts on: `current` while a run can still start on it, so opening the
+ *  picker changes nothing, else the newest usable build. Null when none is usable. */
 export function defaultBuild(
-  ordered: readonly RuntimeTemplateBuild[],
+  builds: readonly RuntimeTemplateBuild[],
   current = "",
 ): RuntimeTemplateBuild | null {
-  return ordered.find((b) => b.matches_harness && b.pin !== current) ?? null;
+  const usable = orderBuilds(builds).filter(usableBuild);
+  return usable.find((b) => b.pin === current) ?? usable[0] ?? null;
 }
 
-/** What the team's build list says of the build `pin` names: it passed the session smoke, it
- *  did not, or the list does not hold it. Null while the list is unknown. */
+/** A build as one option line: the name, the age and the id, and the size when the team's
+ *  builds differ in it. */
+export function buildLabel(build: RuntimeTemplateBuild, current = "", sized = false): string {
+  const size = sized ? ` · ${build.cpu_count} vCPU, ${build.memory_mb / 1024} GiB` : "";
+  const mark = build.pin === current ? " (current)" : "";
+  return `${build.template} · built ${formatRelative(build.created_at)} · ${build.build_id.slice(0, 8)}${size}${mark}`;
+}
+
+/** The builds worth showing: for each template, its newest verified build and anything built
+ *  after it (its newest build alone when none is verified), plus the pins in `keep` (the
+ *  current one, a pick). E2B keeps every build a template ever had and cannot delete one, so
+ *  each rebuild would otherwise lengthen the list for good. A date that does not parse is kept. */
+export function recentBuilds(
+  builds: readonly RuntimeTemplateBuild[],
+  keep: readonly string[] = [],
+): RuntimeTemplateBuild[] {
+  const cutoff = new Map<string, number>();
+  const newest = new Map<string, number>();
+  for (const b of builds) {
+    const at = Date.parse(b.created_at);
+    if (Number.isNaN(at)) continue;
+    if (at > (newest.get(b.template) ?? Number.NEGATIVE_INFINITY)) newest.set(b.template, at);
+    if (b.verified && at > (cutoff.get(b.template) ?? Number.NEGATIVE_INFINITY))
+      cutoff.set(b.template, at);
+  }
+  return builds.filter((b) => {
+    const at = Date.parse(b.created_at);
+    if (keep.includes(b.pin) || Number.isNaN(at)) return true;
+    return at >= (cutoff.get(b.template) ?? newest.get(b.template) ?? at);
+  });
+}
+
+/** The picker's options, the same on the create page and the runtime's page: the usable builds
+ *  to choose from, and the others shown but disabled, under a group that says why. */
+export function templateOptions(
+  builds: readonly RuntimeTemplateBuild[],
+  current = "",
+): SelectEntry[] {
+  const ordered = orderBuilds(builds);
+  const sized = new Set(builds.map((b) => `${b.cpu_count}/${b.memory_mb}`)).size > 1;
+  const option = (b: RuntimeTemplateBuild, isDisabled: boolean) => ({
+    value: b.pin,
+    label: buildLabel(b, current, sized),
+    isDisabled,
+  });
+  const groups: [string, RuntimeTemplateBuild[], boolean][] = [
+    ["Ready", ordered.filter(usableBuild), false],
+    [
+      "Not verified: a run refuses it",
+      ordered.filter((b) => b.matches_harness && !b.verified),
+      true,
+    ],
+    ["For the other CLI", ordered.filter((b) => !b.matches_harness), true],
+  ];
+  return groups
+    .filter(([, members]) => members.length > 0)
+    .map(([group, members, disabled]) => ({
+      group,
+      options: members.map((b) => option(b, disabled && b.pin !== current)),
+    }));
+}
+
+/** What the team's build list says of the build `pin` names: a run can start on it, it did not
+ *  pass the session smoke, it is for the other CLI, or the list does not hold it. Null while the
+ *  list is unknown. */
 export function buildVerdict(
   builds: readonly RuntimeTemplateBuild[] | undefined,
   pin: string,
-): "passed" | "unverified" | "unlisted" | null {
+): "passed" | "unverified" | "other_cli" | "unlisted" | null {
   if (builds === undefined) return null;
   const build = builds.find((each) => each.pin === pin);
   if (build === undefined) return "unlisted";
+  if (!build.matches_harness) return "other_cli";
   return build.verified ? "passed" : "unverified";
 }
 
 export type CredentialState = "connected" | "none";
 
 /** Whether a runtime holds the one credential its type is connected by. Exact-name for every
- *  type: a stray name under another key would not get it past login. */
-export function credentialState(type: RuntimeType, names: readonly string[]): CredentialState {
-  if (!requiresStoredCredential(type)) return "connected";
+ *  type: a stray name under another key would not get it past login. A runtime on the Factorial
+ *  Managed Key stores no model key by design. */
+export function credentialState(
+  type: RuntimeType,
+  names: readonly string[],
+  details?: Record<string, unknown>,
+): CredentialState {
+  if (!requiresStoredCredential(type) || details?.model_key === "managed") return "connected";
   return names.includes(credentialNameFor(type)) ? "connected" : "none";
 }
 

@@ -7,12 +7,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.adapters.registry import every_tracker_credential
 from orchestrator.config import (
     AgentStep,
     FileInput,
@@ -36,6 +37,7 @@ from orchestrator.factorial.runtimes import (
     bedrock_model_of,
     bedrock_region_of,
     credential_name_for,
+    model_key_of,
     requires_stored_credential,
 )
 from orchestrator.github import GH_TOKEN_KEY
@@ -48,17 +50,21 @@ from orchestrator.secrets.store import (
     resolve_for_run,
     resolve_for_runtime,
 )
+from orchestrator.settings import ManagedModel
 from orchestrator.worker.attachments import MediaFactory, TextItem, resolve_attachments
 from orchestrator.worker.reviewers import GateReviewers, gate_reviewers, qualify
 from orchestrator.worker.rework import _latest_details, _rejecting_gates
+from orchestrator.worker.run_credentials import grant_run_credentials
 from orchestrator.worker.templates import _find_pr, _glob, _ref_name
 from orchestrator.worker.tick_context import _Tick
+from orchestrator.worker.ticket_access import ticket_run_env
 from runtime.contract import (
     MissingAttachment,
     RunAttachment,
     RunInput,
     SecretRoute,
 )
+from runtime.ticket_command import TICKET_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -213,8 +219,9 @@ async def _resolve_inputs(
 
 
 def media_for(tick: _Tick) -> MediaFactory | None:
-    """The images an input embeds are fetched with the ticket's own tracker credentials."""
-    return tick.host().media(tick.project.github_repo)
+    """Where the images an input embeds are fetched: a ticket's from the tracker, a review's from
+    the code host (`ProjectBindings.media`)."""
+    return tick.host().media()
 
 
 def _wants_pr_review_comments(inputs: Sequence[InputRef]) -> bool:
@@ -259,15 +266,15 @@ async def _resolve_input_refs(
             resolved.append(
                 _Resolved(
                     RunInput(name=item.source, value=body),
-                    (TextItem(item.source, ItemRef("issue", tick.issue.number), body),),
+                    (TextItem(item.source, ItemRef("issue", tick.issue.key), body),),
                 )
             )
         elif item.source == "ticket_comments":
-            entries = _entries(tick, await tick.source.issue_comments())
+            entries = _entries(tick, await tick.source.issue_comments(), side="ticket")
             resolved.append(
                 _Resolved(
                     RunInput(name=item.source, value=_render_digest(entries)),
-                    _text_items(item.source, tick.issue.number, entries),
+                    _text_items(item.source, tick.issue.key, entries),
                 )
             )
         elif item.source == "pr_review_comments":
@@ -291,11 +298,13 @@ async def _resolve_input_refs(
                     else ()
                 )
             trusted = await _trusted_authors(tick, reviewers, reviews)
-            entries = _entries(tick, comments, reviews, trusted)
+            entries = _entries(tick, comments, side="code", reviews=reviews, approvers=trusted)
             resolved.append(
                 _Resolved(
                     RunInput(name=item.source, value=_render_digest(entries)),
-                    () if pr_number is None else _text_items(item.source, pr_number, entries),
+                    ()
+                    if pr_number is None
+                    else _text_items(item.source, str(pr_number), entries, on_ticket=False),
                 )
             )
         else:
@@ -328,23 +337,31 @@ async def _trusted_authors(
 def _entries(
     tick: _Tick,
     comments: Sequence[CommentState],
+    *,
+    side: Literal["ticket", "code"],
     reviews: Sequence[ReviewState] = (),
     approvers: Sequence[str] = (),
 ) -> list[_Entry]:
+    """`_kept_entries` on one host's comments, with the owner and the bot as that host names
+    them: the ticket's on the tracker, the code-host login it maps to on the code host."""
+    host = tick.host()
+    owner = tick.ticket.owner_at_admission
+    if side == "ticket":
+        bot_login = host.tracker.bot_login
+    else:
+        owner, bot_login = host.people.login(owner) or "", host.forge.bot_login
     return _kept_entries(
-        comments,
-        owner=tick.ticket.owner_at_admission,
-        bot_login=tick.ctx.bot_login,
-        reviews=reviews,
-        approvers=approvers,
+        comments, owner=owner, bot_login=bot_login, reviews=reviews, approvers=approvers
     )
 
 
-def _text_items(source: str, number: int, entries: Sequence[_Entry]) -> tuple[TextItem, ...]:
-    """Each kept item of a digest, on issue or PR `number`. One with no id cannot be fetched, so
+def _text_items(
+    source: str, key: str, entries: Sequence[_Entry], *, on_ticket: bool = True
+) -> tuple[TextItem, ...]:
+    """Each kept item of a digest, on issue or PR `key`. One with no id cannot be fetched, so
     it carries no image."""
     return tuple(
-        TextItem(source, ItemRef(part.kind, number, part.id), part.text)
+        TextItem(source, ItemRef(part.kind, key, part.id, on_ticket), part.text)
         for entry in entries
         for part in entry.parts
         if part.id is not None
@@ -362,7 +379,8 @@ def _kept_entries(
     """`ticket_comments` / `pr_review_comments`, filtered to what an agent may actually read.
 
     The owner filter is a security boundary: a comment becomes agent input only when its author
-    casefold-equals the ticket's owner at admission. Everything else is data the orchestrator may
+    casefold-equals the ticket's owner at admission, as the comments' host names that person
+    (`_entries`). Everything else is data the orchestrator may
     log, never text an agent receives — an agent acts on its inputs unsupervised, so admitting a
     third party's comment would open a prompt-injection channel.
 
@@ -477,7 +495,7 @@ async def _rework_inputs(tick: _Tick, step: AgentStep, attempt: int) -> tuple[_R
             pull_request = _find_pr(await tick.source.pull_requests(), head, base)
             pr_number = None if pull_request is None else pull_request.number
             reviewers = gate_reviewers(
-                gate.gate, tick.config.roles, tick.values, bot_login=tick.ctx.bot_login
+                gate.gate, tick.config.roles, tick.values, bot_login=tick.host().forge.bot_login
             )
             resolved.extend(
                 await _resolve_input_refs(tick, on_reject.inputs, pr_number, reviewers=reviewers)
@@ -559,7 +577,9 @@ def _minted_bedrock(owned: str, details: object) -> dict[str, SecretStr]:
     }
 
 
-async def view_credentials(session: AsyncSession, run: StepRun) -> dict[str, SecretStr]:
+async def view_credentials(
+    session: AsyncSession, run: StepRun, managed_model: ManagedModel
+) -> dict[str, SecretStr]:
     """The model credential a read-only view of `run`'s session starts with, and nothing else:
     no GitHub token, minted or stored, and not the E2B key.
 
@@ -576,6 +596,9 @@ async def view_credentials(session: AsyncSession, run: StepRun) -> dict[str, Sec
     owned = credential_name_for(runtime_type)
     if not requires_stored_credential(runtime_type):
         return _minted_bedrock(owned, details)
+    if runtime_type == "claude_api" and model_key_of(details) == "managed":
+        key = managed_model.anthropic_api_key
+        return {} if key is None else {owned: key}
     value = await get_for_runtime(session, run.runtime_id, owned)
     return {} if value is None else {owned: value}
 
@@ -598,12 +621,14 @@ async def run_secrets(
     run_id: int,
 ) -> RunSecrets:
     """Everything the substrate injects for one run: the agent's declarations, the registry
-    runtime's own credentials when the run is on one, plus a `GH_TOKEN` and `FACTORIAL_BOT_LOGIN`
-    from the project's own forge connection.
+    runtime's own credentials when the run is on one, plus what `grant_run_credentials` mints: a
+    `GH_TOKEN` and `FACTORIAL_BOT_LOGIN` from the project's own forge connection. Beside them,
+    the run's ticket values (`ticket_run_env`), which are no credential.
 
-    Shared with the resume path. An adapter must never read its own process environment for a
-    credential — that made the encrypted store authoritative in name only, and it failed exactly
-    where the design intends, on a host that keeps credentials out of the service environment.
+    Shared with the resume path. An adapter must never read its own process
+    environment for a credential — that made the encrypted store authoritative in name only, and
+    it failed exactly where the design intends, on a host that keeps credentials out of the
+    service environment.
     """
     # The agent's own declarations *plus* every key its MCP servers reference: the adapter renders
     # `{secrets.KEY}` out of what is injected here, and an unresolved reference is a spawn failure
@@ -635,24 +660,38 @@ async def run_secrets(
         secrets.update({name: value for name, value in held.items() if name != E2B_CREDENTIAL})
         if not requires_stored_credential(runtime_type):
             secrets.update(_minted_bedrock(ENV_BEARER, details))
+        if runtime_type == "claude_api" and model_key_of(details) == "managed":
+            # The deployment's key, read at use and never stored: a key the row still holds
+            # from before the move is not used.
+            key = tick.deps.managed_model.anthropic_api_key
+            if key is None:
+                secrets.pop(credential_name_for(runtime_type), None)
+            else:
+                secrets[credential_name_for(runtime_type)] = key
     # A connection's credentials only mint the run's: none reaches a run under its own name,
-    # whatever the manifest declares. Token mode's stored token arrives as `GH_TOKEN` below.
-    for key in CONNECTION_SECRETS:
+    # whatever the manifest declares. Token mode's stored token arrives as `GH_TOKEN` below, and
+    # a tracker's is never the run's at all: Factorial acts on the tracker for it. Every
+    # registered tracker's, since a row can outlive the ticket source kind that stored it. No
+    # project secret poses as a ticket value, whether or not the run's path sets that one.
+    host = tick.host()
+    withheld = (
+        CONNECTION_SECRETS
+        | host.forge.withheld_secrets
+        | host.tracker.withheld_secrets
+        | every_tracker_credential()
+        | TICKET_ENV
+    )
+    for key in withheld:
         secrets.pop(key, None)
-    forge = tick.host().forge
-    for key in forge.withheld_secrets:
-        secrets.pop(key, None)
-    # Minted per run on the project's own forge, scoped to this agent's permission request
-    # (design.md §7.1). A resume mints a NEW one rather than reusing the run's original:
-    # that token was scoped for an hour at spawn and the ticket may have sat parked past it.
     secrets.update(
-        await forge.grant_run_secrets(
-            repo,
-            run_id,
-            now=tick.now,
+        await grant_run_credentials(
+            tick,
+            repo=repo,
+            run_id=run_id,
             permissions=requested_permissions(resolved.manifest.permissions),
         )
     )
+    secrets.update(ticket_run_env(host, tick.ticket.external_key))
     return RunSecrets(secrets, runtime_held)
 
 
@@ -668,14 +707,15 @@ async def sandbox_delivery(
 ) -> tuple[tuple[SecretRoute, ...], tuple[str, ...]]:
     """How a sandbox run is supplied each project secret its agent reads itself: the header
     routes the operator chose on the Secrets page, and every other one in its environment
-    (decision 75). Never a key the orchestrator mints or the runtime holds; those reach the run
-    their own way."""
+    (decision 75). Never a key the orchestrator mints or sets or the runtime holds; those reach
+    the run their own way."""
     owned = {
         GH_TOKEN_KEY,
         MINTED_GITLAB_TOKEN,
         BOT_LOGIN_KEY,
         ENV_BEARER,
         credential_name_for(runtime_type),
+        *TICKET_ENV,
     }
     owned |= secrets.runtime_held
     chosen = await deliveries(tick.session, tick.ticket.project_id)
@@ -690,14 +730,3 @@ async def sandbox_delivery(
         else:
             exposed.append(key)
     return tuple(routes), tuple(exposed)
-
-
-async def release_run_credential(tick: _Tick, run_id: int) -> None:
-    """Delete the per-run credential the forge minted. A GitHub run has nothing to delete."""
-    try:
-        await tick.host().forge.release_run_credential(tick.project.github_repo, run_id)
-    except Exception:
-        logger.exception(
-            "ticket %s: could not release the run credential for run %s", tick.ticket.id, run_id
-        )
-

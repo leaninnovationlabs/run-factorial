@@ -50,6 +50,7 @@ describe("the token roots", () => {
       ".factory-board__frame",
       ".factory-board__instruments",
       ".factory-board__list",
+      ".factory-board__mini",
     ]);
   });
 });

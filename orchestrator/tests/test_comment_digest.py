@@ -2,10 +2,11 @@
 the byte cap.
 
 A pure function of a comment list, a review list, and four strings, so it is tested as one: no
-database, no GitHub, no substrate. `test_reconcile.py` covers the other half — that a real tick
-threads the result into `RunSpec.inputs` for `ticket_comments` / `pr_review_comments` and for a
-rework attempt's `GateReject.inputs`, and that the approvers a rework passes in are read from the
-PINNED process version.
+database, no GitHub, no substrate. `_entries`, which picks the owner and the bot for the host the
+comments are on, is tested the same way over a stand-in tick. `test_reconcile.py` covers the
+other half — that a real tick threads the result into `RunSpec.inputs` for `ticket_comments` /
+`pr_review_comments` and for a rework attempt's `GateReject.inputs`, and that the approvers a
+rework passes in are read from the PINNED process version.
 
 **The owner filter is a security boundary.** An agent acts on its inputs unsupervised, so a comment
 becomes agent input only when its author casefold-equals the ticket's owner at admission — every
@@ -20,10 +21,15 @@ COMMENT may come from; it only says whose REVIEW text may also join the same dig
 from __future__ import annotations
 
 from collections.abc import Sequence
+from types import SimpleNamespace
+from typing import Any
 
+from orchestrator.adapters.bindings import Bindings, ProjectBindings
+from orchestrator.adapters.people import People
 from orchestrator.github.state import CommentState, ReviewState
 from orchestrator.worker.inputs import (
     _MAX_COMMENT_DIGEST_BYTES,
+    _entries,
     _kept_entries,
     _render_digest,
 )
@@ -392,3 +398,37 @@ def test_the_combined_digest_still_truncates_from_the_front_and_keeps_the_newest
     assert "NEWEST-MARKER" in digest
     assert "OLDEST" not in digest
     assert len(digest.encode("utf-8")) <= _MAX_COMMENT_DIGEST_BYTES + 200
+
+
+def _tick(*, owner: str, tracker_bot: str, forge_bot: str, people: People) -> Any:
+    """What `_entries` reads off a tick: the ticket's owner and the project's two hosts."""
+    bindings = ProjectBindings(
+        Bindings(
+            SimpleNamespace(bot_login=tracker_bot),  # type: ignore[arg-type]
+            SimpleNamespace(bot_login=forge_bot),  # type: ignore[arg-type]
+        ),
+        code_repo="acme/app",
+        tracker_ref="REF",
+        people=people,
+    )
+    return SimpleNamespace(host=lambda: bindings, ticket=SimpleNamespace(owner_at_admission=owner))
+
+
+def test_each_side_fails_closed_on_its_own_hosts_bot_login() -> None:
+    """The code host's bot says nothing about who the tracker's bot is: a tracker with no bot
+    login refuses its digest even beside a code host that has one, and the code side reads the
+    owner by the login the tracker user maps to."""
+    tick = _tick(
+        owner="acc-op",
+        tracker_bot="",
+        forge_bot=BOT_LOGIN,
+        people=People({"operator": "acc-op"}, identity=False),
+    )
+    ticket = _entries(tick, [_comment("acc-op", "on the ticket")], side="ticket")
+    code = _entries(
+        tick,
+        [_comment("operator", "on the pull request"), _comment("acc-op", "not by that name")],
+        side="code",
+    )
+    assert _render_digest(ticket) == ""
+    assert [entry.text for entry in code] == ["on the pull request"]

@@ -23,6 +23,8 @@ import pytest
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from orchestrator.adapters.keys import NUMERIC_KEYS, KeyGrammar
+from orchestrator.adapters.registry import host_registries
 from orchestrator.api.services.organizations import default_organization_id
 from orchestrator.config import ProcessConfig
 from orchestrator.db.models import (
@@ -178,7 +180,7 @@ async def test_tick_drains_every_reconcilable_ticket_not_just_the_first_batch(
 
 
 async def test_run_forever_ticks_on_the_interval_and_stops_cleanly(
-    world: World, migrated_database: str
+    isolated_world: World, isolated_database: str
 ) -> None:
     """The interval tick is the guarantee; NOTIFY only shortens it (tech-stack decision 4).
 
@@ -186,7 +188,7 @@ async def test_run_forever_ticks_on_the_interval_and_stops_cleanly(
     path is exercised for real rather than mocked away — and shutdown must not leave it behind.
     """
     settings = Settings(
-        database_url=migrated_database,
+        database_url=isolated_database,
         worker=WorkerSettings(
             poll_interval_seconds=0.05, min_pass_gap_seconds=0, name="runner-forever", batch_size=50
         ),
@@ -194,8 +196,8 @@ async def test_run_forever_ticks_on_the_interval_and_stops_cleanly(
     stop = asyncio.Event()
     task = asyncio.create_task(
         run_forever(
-            world.deps,
-            sessions=world.sessions,
+            isolated_world.deps,
+            sessions=isolated_world.sessions,
             settings=settings,
             stop=stop,
             install_signal_handlers=False,
@@ -204,14 +206,14 @@ async def test_run_forever_ticks_on_the_interval_and_stops_cleanly(
     try:
         for _ in range(100):  # bounded poll instead of a sleep-and-hope
             await asyncio.sleep(0.05)
-            if await step_runs(world):
+            if await step_runs(isolated_world):
                 break
-        assert [run.step_name for run in await step_runs(world)] == ["plan"]
+        assert [run.step_name for run in await step_runs(isolated_world)] == ["plan"]
     finally:
         stop.set()
         await asyncio.wait_for(task, timeout=5)
 
-    assert (await ticket_row(world)).lease_owner is None
+    assert (await ticket_row(isolated_world)).lease_owner is None
 
 
 # --------------------------------------------------------------------------- spawning
@@ -582,6 +584,57 @@ async def test_postconditions_hold_advances_and_projects_on_success(world: World
     assert calls["set_labels"] == frozenset({"factorial:spec-review"})
     assert calls["set_assignees"] == ("reviewer-1",)
     assert calls["comment"] == "Spec ready for review: https://github.test/pr/101"
+
+
+async def test_a_tracker_on_another_host_assigns_each_logins_tracker_user(world: World) -> None:
+    """`assign` names code-host logins. A tracker on another host is given the user each one
+    maps to, whatever the case the process file spelled it in, never the login itself."""
+    await world.track_elsewhere({"Reviewer-1": "acc-r1"})
+    await run_tick(world)
+    world.github.deliver_spec(world.issue_number)
+    world.adapter.complete(RunStatus.SUCCEEDED, summary="done")
+    world.projector.calls.clear()
+    await run_tick(world)
+
+    assert (await ticket_row(world)).current_step == "spec_gate"
+    assert dict(world.projector.calls)["set_assignees"] == ("acc-r1",)
+
+
+async def test_a_one_assignee_tracker_gets_the_first_login_and_is_not_rewritten(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A tracker that holds one assignee is given the first mapped login. Compared with all
+    of them, the ticket it wrote would read as wrong on every tick, and be written again."""
+    cfg = _process(f"two-reviewers-{uuid4().hex[:8]}").model_dump(mode="json", by_alias=True)
+    cfg["roles"]["reviewers"] = ["reviewer-1", "reviewer-2"]
+    world = await _build_world(maker, config=ProcessConfig.model_validate(cfg))
+    await world.track_elsewhere(
+        {"reviewer-1": "acc-r1", "reviewer-2": "acc-r2"}, max_assignees=1
+    )
+    await run_tick(world)
+    world.github.deliver_spec(world.issue_number)
+    world.adapter.complete(RunStatus.SUCCEEDED, summary="done")
+    world.projector.calls.clear()
+    await run_tick(world)
+    assigned = [users for name, users in world.projector.calls if name == "set_assignees"]
+    world.projector.calls.clear()
+    await run_tick(world)
+
+    assert (await ticket_row(world)).current_step == "spec_gate"
+    assert assigned == [("acc-r1",)]
+    assert [name for name, _ in world.projector.calls if name == "set_assignees"] == []
+
+
+async def test_a_login_with_no_tracker_user_is_never_assigned(world: World) -> None:
+    await world.track_elsewhere({})
+    await run_tick(world)
+    world.github.deliver_spec(world.issue_number)
+    world.adapter.complete(RunStatus.SUCCEEDED, summary="done")
+    world.projector.calls.clear()
+    await run_tick(world)
+
+    assert (await ticket_row(world)).current_step == "spec_gate"
+    assert dict(world.projector.calls)["set_assignees"] == ()
 
 
 async def test_a_snapshot_pinned_before_the_rename_still_drives_a_ticket(
@@ -1112,7 +1165,9 @@ async def test_admit_issue_admits_the_named_issue_without_listing_the_repo(
     world = await _build_world(maker, admit=False)
     await _set_active(world, True)
 
-    ids = await admit_issue(world.sessions, world.deps, world.project_id, world.issue_number)
+    ids = await admit_issue(
+        world.sessions, world.deps, world.project_id, str(world.issue_number)
+    )
 
     assert len(ids) == 1
     async with world.sessions() as session:
@@ -1140,7 +1195,10 @@ async def test_admit_issue_leaves_an_issue_that_is_a_ticket_alone(
             update(Ticket).where(Ticket.id == world.ticket_id).values(status=status)
         )
 
-    assert await admit_issue(world.sessions, world.deps, world.project_id, world.issue_number) == []
+    assert (
+        await admit_issue(world.sessions, world.deps, world.project_id, str(world.issue_number))
+        == []
+    )
     assert world.github.issue_reads == 0
 
 
@@ -1149,7 +1207,64 @@ async def test_admit_issue_admits_nothing_on_a_paused_project(
 ) -> None:
     world = await _build_world(maker, admit=False)  # the project starts inactive
 
-    assert await admit_issue(world.sessions, world.deps, world.project_id, world.issue_number) == []
+    assert (
+        await admit_issue(world.sessions, world.deps, world.project_id, str(world.issue_number))
+        == []
+    )
+    assert world.github.issue_reads == 0
+
+
+@pytest.mark.parametrize("key", ["24a", "²", "1" * 13, "012", "#12"])
+async def test_admission_reads_nothing_for_a_key_its_grammar_refuses(
+    maker: async_sessionmaker[AsyncSession], caplog: pytest.LogCaptureFixture, key: str
+) -> None:
+    """A wake carries any printable text, so the grammar is the gate. `012` and `#12` are the
+    world's issue 12 in another spelling: the ticket lookup would miss it, and GitHub, reading
+    `012` as 12, would judge an issue that may be a ticket already."""
+    world = await _build_world(maker, admit=False)
+    await _set_active(world, True)
+
+    with caplog.at_level(logging.WARNING, logger=admission.__name__):
+        assert await admit_issue(world.sessions, world.deps, world.project_id, key) == []
+
+    assert [r.getMessage() for r in caplog.records if r.name == admission.__name__] == []
+    assert world.github.issue_reads == 0
+    assert await admit_issue(
+        world.sessions, world.deps, world.project_id, str(world.issue_number)
+    ), "the same world admits issue 12 by its own key"
+
+
+class _RefKeys:
+    def parse(self, text: str) -> str | None:
+        number = text.removeprefix("REF-")
+        return text if text != number and NUMERIC_KEYS.parse(number) == number else None
+
+
+async def test_admission_reads_a_wake_with_its_tracker_s_grammar(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The project's tracker decides what a key is: one whose keys are `REF-<n>` refuses `12`,
+    which an issue number's grammar reads, before any read."""
+    from dataclasses import dataclass, field
+
+    world = await _build_world(maker, admit=False)
+    await _set_active(world, True)
+    shipped, _ = host_registries(world.deps.github_for)
+
+    @dataclass
+    class Elsewhere:
+        inner: Any
+        keys: Any = field(default_factory=_RefKeys)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def tracker(session: AsyncSession, project: Project) -> Any:
+        return Elsewhere(await shipped["github"](session, project))
+
+    world.deps = replace(world.deps, trackers={"github": tracker})
+
+    assert await admit_issue(world.sessions, world.deps, world.project_id, "12") == []
     assert world.github.issue_reads == 0
 
 
@@ -1159,7 +1274,10 @@ async def test_admit_issue_waits_on_an_issue_its_entry_rule_rejects(
     world = await _build_world(maker, labels=frozenset({"wontfix"}), admit=False)
     await _set_active(world, True)
 
-    assert await admit_issue(world.sessions, world.deps, world.project_id, world.issue_number) == []
+    assert (
+        await admit_issue(world.sessions, world.deps, world.project_id, str(world.issue_number))
+        == []
+    )
     assert await _admitted_events(world) == []
 
 
@@ -1248,7 +1366,9 @@ async def test_a_gitlab_project_without_its_own_credentials_is_never_read(
         "orchestrator.gitlab.project_client.client_for_project", no_credentials
     )
     assert await admit_gitlab_all(world.sessions) == []
-    assert asked == [world.project_id]
+    # The pass asks every active GitLab project, and another module on this worker may have
+    # left one active.
+    assert asked.count(world.project_id) == 1
 
 
 async def test_a_gitlab_ticket_without_its_project_s_client_never_reads_github(
@@ -1275,6 +1395,23 @@ async def test_a_gitlab_ticket_without_its_project_s_client_never_reads_github(
     held = [r.getMessage() for r in caplog.records if "is held" in r.getMessage()]
     assert len(held) == 1
     assert "GitLab is not configured for this project" in held[0]
+
+
+async def test_a_ticket_of_a_tracker_that_is_not_installed_is_held_saying_so(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ticket source stored for a tracker no adapter registers holds its tickets, and the
+    hold names the tracker rather than a GitHub connection the project may not need."""
+    async with world.sessions() as session:
+        source = await session.get_one(TicketSource, world.source_id)  # type: ignore[attr-defined]
+        source.kind = "nosuch"
+    reads = world.github.issue_reads
+    with caplog.at_level(logging.WARNING, logger="orchestrator.worker.context"):
+        await run_tick(world)
+    assert world.github.issue_reads == reads
+    [held] = [r.getMessage() for r in caplog.records if "is held" in r.getMessage()]
+    assert "no tracker named nosuch is installed" in held
+    assert "GitHub" not in held
 
 
 
@@ -1309,18 +1446,18 @@ async def test_the_startup_sweep_goes_on_past_a_project_that_fails(
     assert later.repo in swept
 
 
-async def test_a_jira_tracker_pairs_with_the_github_forge(world: World) -> None:
+async def test_a_tracker_off_the_code_host_pairs_with_the_github_forge(world: World) -> None:
     """A tracker-only kind plus the GitHub forge runs a full reconcile tick (issue #420)."""
     from collections.abc import Iterable
     from dataclasses import dataclass
 
-    from orchestrator.adapters.split import SourceTracker, views_from_source
+    from orchestrator.adapters.split import SourceTracker
     from orchestrator.adapters.state import SnapshotState
     from orchestrator.github import IssueState as SharedIssue
 
-    jira_issue = SharedIssue(
-        number=12,
-        title="From Jira",
+    elsewhere_issue = SharedIssue(
+        key="12",
+        title="From elsewhere",
         body="tracker body",
         state="open",
         labels=frozenset({"factorial:new"}),
@@ -1329,30 +1466,31 @@ async def test_a_jira_tracker_pairs_with_the_github_forge(world: World) -> None:
     writes: list[tuple[str, object]] = []
 
     class FakeWrites:
-        async def set_labels(self, issue_number: int, labels: Iterable[str]) -> None:
+        async def set_labels(self, key: str, labels: Iterable[str]) -> None:
             writes.append(("labels", list(labels)))
 
-        async def close_issue(self, issue_number: int) -> None:
-            writes.append(("close", issue_number))
+        async def close(self, key: str) -> None:
+            writes.append(("close", key))
 
-        async def set_assignees(self, issue_number: int, logins: Iterable[str]) -> None:
-            writes.append(("assign", list(logins)))
+        async def set_assignees(self, key: str, users: Iterable[str]) -> None:
+            writes.append(("assign", list(users)))
 
-        async def comment(self, issue_number: int, body: str) -> None:
+        async def comment(self, key: str, body: str) -> None:
             writes.append(("comment", body))
 
-        async def merge_pr(self, *args: object, **kwargs: object) -> str:
-            raise AssertionError("the tracker does not merge")
-
     @dataclass
-    class FakeJira:
-        kind: str = "jira"
-        bot_login: str = "jira-bot"
+    class FakeElsewhere:
+        kind: str = "nosuch"
+        bot_login: str = "elsewhere-bot"
+        keys: KeyGrammar = NUMERIC_KEYS
+        closes_on_merge: bool = False
+        withheld_secrets: frozenset[str] = frozenset()
+        max_assignees: int | None = None
 
         def observe(self, repo: str, key: str) -> SourceTracker:
             del repo, key
             return SourceTracker(
-                SnapshotState(repo="jira", issue_state=jira_issue), bot_login=self.bot_login
+                SnapshotState(repo="nosuch", issue_state=elsewhere_issue), bot_login=self.bot_login
             )
 
         def writes(self, repo: str) -> FakeWrites:
@@ -1372,26 +1510,33 @@ async def test_a_jira_tracker_pairs_with_the_github_forge(world: World) -> None:
 
         async def candidates(self, repo: str) -> tuple[SharedIssue, ...]:
             del repo
-            return (jira_issue,)
+            return (elsewhere_issue,)
 
-        def views(self, source: object) -> object:
-            return views_from_source(source, bot_login=self.bot_login)  # type: ignore[arg-type]
+        def hold_until(self, ref: str) -> None:
+            del ref
+            return None
 
-    fake = FakeJira()
+        async def listed_ticket(
+            self, ref: str, key: str, labels: object, listings: object
+        ) -> None:
+            del ref, key, labels, listings
+            return None
 
-    async def factory(_session: AsyncSession, _project: Project) -> FakeJira:
+    fake = FakeElsewhere()
+
+    async def factory(_session: AsyncSession, _project: Project) -> FakeElsewhere:
         return fake
 
-    world.deps = replace(world.deps, trackers={"jira": factory})
+    world.deps = replace(world.deps, trackers={"nosuch": factory})
     async with world.sessions() as session:
         project = await session.get_one(Project, world.project_id)
         project.settings = {**project.settings, "forge": "github"}
         source = await session.get_one(TicketSource, world.source_id)  # type: ignore[attr-defined]
-        source.kind = TicketSourceKind.JIRA
+        source.kind = "nosuch"
 
     reads = world.github.issue_reads
     await run_tick(world)
-    assert (await ticket_row(world)).title == "From Jira"
+    assert (await ticket_row(world)).title == "From elsewhere"
     assert world.github.issue_reads == reads
     assert any(name == "labels" for name, _ in writes)
 

@@ -100,10 +100,27 @@ describe("IssueList", () => {
 
   it("marks a ticket that waits for a sandbox, and no other", () => {
     const html = render({ kind: "lane", lane: "gate" }, [
-      { ...(NODES[0] as IssueNode), sandboxWaiting: true },
+      { ...(NODES[0] as IssueNode), sandboxWaiting: "pool" },
       NODES[1] as IssueNode,
     ]);
     expect(count(html, "Waiting for a sandbox")).toBe(1);
+    expect(html).not.toContain("Waiting for compute time");
+  });
+
+  it("marks a ticket that waits for hours as that", () => {
+    const html = render({ kind: "lane", lane: "gate" }, [
+      { ...(NODES[0] as IssueNode), sandboxWaiting: "compute" },
+    ]);
+    expect(html).toContain("Waiting for compute time");
+    expect(html).not.toContain("Waiting for a sandbox");
+  });
+
+  it("marks a ticket that waits for a subscription as that", () => {
+    const html = render({ kind: "lane", lane: "gate" }, [
+      { ...(NODES[0] as IssueNode), sandboxWaiting: "billing" },
+    ]);
+    expect(html).toContain("Waiting for a subscription");
+    expect(html).not.toContain("Waiting for a sandbox");
   });
 
   it("links each row to the ticket page", () => {

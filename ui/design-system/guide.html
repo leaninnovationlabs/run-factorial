@@ -815,6 +815,10 @@
   --ds-surface-overlay-hovered: #f0f1f2;
   --ds-surface-overlay-pressed: #dddee1;
   --table-head: var(--ds-background-neutral);
+  --diff-added: #dafbe1;
+  --diff-removed: #ffebe9;
+  --diff-hunk: #ddf4ff;
+  --diff-attention: #fff8c5;
   --ds-shadow-raised: 0px 1px 1px #1e1f2140, 0px 0px 1px #1e1f214f;
   --ds-shadow-overlay: 0px 8px 12px #1e1f2126, 0px 0px 1px #1e1f214f;
   --ds-shadow-overflow: 0px 0px 8px #1e1f2129, 0px 0px 1px #1e1f211f;
@@ -964,6 +968,10 @@
   --ds-surface-overlay-hovered: #303134;
   --ds-surface-overlay-pressed: #3d3f43;
   --table-head: var(--ds-surface-sunken);
+  --diff-added: #2ea04326;
+  --diff-removed: #f851491a;
+  --diff-hunk: #388bfd1a;
+  --diff-attention: #bb800926;
   --ds-shadow-raised: 0px 0px 0px 1px #00000000, 0px 1px 1px #01040480, 0px 0px 1px #01040480;
   --ds-shadow-overlay: 0px 0px 0px 1px #bdbdbd1f, 0px 8px 12px #0104045c, 0px 0px 1px 1px #01040480;
   --ds-shadow-overflow: 0px 0px 12px #0104048f, 0px 0px 1px #01040480;
@@ -1114,6 +1122,10 @@
     --ds-surface-overlay-hovered: #303134;
     --ds-surface-overlay-pressed: #3d3f43;
     --table-head: var(--ds-surface-sunken);
+    --diff-added: #2ea04326;
+    --diff-removed: #f851491a;
+    --diff-hunk: #388bfd1a;
+    --diff-attention: #bb800926;
     --ds-shadow-raised: 0px 0px 0px 1px #00000000, 0px 1px 1px #01040480, 0px 0px 1px #01040480;
     --ds-shadow-overlay: 0px 0px 0px 1px #bdbdbd1f, 0px 8px 12px #0104045c, 0px 0px 1px 1px #01040480;
     --ds-shadow-overflow: 0px 0px 12px #0104048f, 0px 0px 1px #01040480;
@@ -1536,6 +1548,9 @@
 :root:has([data-tab-bar]) {
   --tab-bar-clearance: calc(3.5rem + 1px + env(safe-area-inset-bottom));
 }
+:root:has([data-foot-bar]) {
+  --foot-bar-clearance: calc(2.5rem + 1px);
+}
 @media (forced-colors: active) {
   :where( a, button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"]) ):focus-visible {
     outline-color: Highlight;
@@ -1718,6 +1733,10 @@ to <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words
 <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bg-{status}-bold</code>, each with <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">-hovered</code>.</li>
 <li><strong>Borders and rings:</strong> <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">border-default | bold | input | focused | selected | disabled | {status}</code>; <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">ring-*</code> likewise; <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">outline-focused</code>.</li>
 <li><strong>Charts:</strong> <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bg-chart-{neutral|information|warning|danger|success|discovery}</code>.</li>
+<li><strong>Diffs:</strong> <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bg-diff-added</code>, <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bg-diff-removed</code>, <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bg-diff-hunk</code>. These are GitHub&#x27;s row tints,
+not ADS tokens, so a change looks the same as on its pull request. <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bg-diff-attention</code> is the
+same family&#x27;s amber (Primer&#x27;s attention-subtle). The config editor tints the selected problem&#x27;s
+lines with <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bg-diff-removed</code> for an error and <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bg-diff-attention</code> for a warning.</li>
 </ul>
 <p>The full list is the <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">@theme inline</code> block in <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">ui/src/index.css</code>. To use a token that has no class
 yet, copy it into <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">tokens.css</code> under its ADS name (all theme blocks) and add the mapping there.
@@ -1748,7 +1767,9 @@ the whole page, such as &quot;Check your email&quot;, does not close.</li>
 fill, and a row of subtle buttons looked like text. Here <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">default</code> is the one everyday button,
 on a light wash of its own (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">--button-fill</code>, lighter than ADS&#x27;s neutral in light mode). <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">ghost</code> has no fill: an icon button is <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">ghost</code> unless you set another
 appearance, and you use <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">ghost</code> for an item in a row or a place, such as a pager&#x27;s page. Do not
-use it for an action with a label.</li>
+use it for an action with a label. <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">link</code> looks like a link in text. Use it for the second
+way beside a main choice, for example your own key below the managed sandbox. Do not put it in
+a row of buttons.</li>
 <li><strong>Hover, pressed and selected come from the finesse set together.</strong></li>
 <li><strong>Dark mode changes colour and nothing else.</strong> The one exception is the nav mark&#x27;s blend in
 <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">theme/dark.css</code>.</li>
@@ -1823,8 +1844,10 @@ or in a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-
 button. Irreversible action → <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">ConfirmDialog</code> (modal). Discarding a local draft → do it at once
 and offer Undo in a flag.</li>
 <li><strong>Reading surfaces and edit forms open in a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">Drawer</code></strong>: modal, slides in from the right, dims
-the page, never shifts the layout.</li>
-<li><strong>The assistant&#x27;s conversation is the one exception.</strong> It has two more frames, and neither is
+the page, never shifts the layout. An assistant proposal card is the exception: you edit the
+proposal in place, inside the card. An egress host row is edited in place too, because the
+edit is one host and its note.</li>
+<li><strong>The assistant&#x27;s conversation is also an exception.</strong> It has two more frames, and neither is
 modal: a column docked at the right edge of the page, which makes the page narrower, and a
 small window that floats over the bottom right corner of the page (decision 63). Do not use
 either for a different surface.</li>
@@ -1854,8 +1877,43 @@ never takes the focus, so it holds text only. An <code class="rounded-xs bg-neut
 hold a link, and a press moves the focus into it so that a keyboard gets to the link. The
 assistant&#x27;s chips use it. <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">HoverCard</code> is not an ADS name: ADS has no card
 that opens on hover. It uses the layer stack and a popup&#x27;s surface.</li>
+<li><strong>A list of things with figures can be a grid of cards.</strong> The Projects page draws a card for
+each project, and a project&#x27;s Tickets page a card for each ticket. The head says which thing
+it is, with its state at the right. The name is the card&#x27;s heading, in <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">text-heading-sm</code>, one
+step above a panel&#x27;s title. A link out to the host is an icon beside the name, as a ticket&#x27;s
+issue link is: a project&#x27;s repository is its host&#x27;s mark (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">RepoLink</code> with <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">size=&quot;sm&quot;</code>), with
+the repository in the tooltip. GitHub&#x27;s and GitLab&#x27;s marks are the one exception to the icon
+set&#x27;s strokes. The figures are under their own labels (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">StatTile</code> with
+<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">spacing=&quot;compact&quot;</code>). A project&#x27;s card ends with a picture of its tickets. A click on the card
+opens the thing. The cards stand on the page, not in a panel, because the page&#x27;s title names
+them. A list page with no figures, such as Runtimes, stays a table.</li>
+<li><strong>A page of cards also offers a list.</strong> <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">LayoutToggle</code> is a segmented control with Cards and
+List. It is the first control in the bar under the page&#x27;s title, before the page&#x27;s filter and
+sort, so the controls that come and go with a layout never move it. The list is a panel with
+no title. Cards is the default. The browser keeps the
+reader&#x27;s choice, and the address does not. The cards sort from a select, because they have no
+column heads. The list sorts by its column heads, so the select goes with the cards. A phone
+draws the list and does not show the toggle (Phone width).</li>
 <li><strong>Action feedback</strong> goes through <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">useActionFeedback</code> / <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">showFlag</code>. A slow action says so after
 <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">SLOW_AFTER_MS</code>.</li>
+<li><strong>A check never moves what is being edited.</strong> The config editor&#x27;s problems are in a panel at its
+foot, named Validation issues: a bar of one height that counts them, and a list of one height
+that scrolls inside. Only the person opens, closes and sizes it: its top border is a
+<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">PaneResizer</code>, as the explorer&#x27;s right border is, dragged or moved with the arrow keys. The
+counts are toggles (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">Button</code> with <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">isSelected</code>, in a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">fieldset</code>): one shows only that kind,
+pressed again it shows all, and the counts stay the whole draft&#x27;s. The toolbar&#x27;s verdict, when it
+has issues to show, is a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">Pressable</code> that opens the list at its first problem.</li>
+<li><strong>Every entry in the list is one row, of one size.</strong> A notice (a deletion, a missing agent, a
+failed request) is drawn as a problem is: its icon, a first line, small text, and its actions as
+compact buttons, never a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">SectionMessage</code> of its own, which would make one kind larger than the
+other. A problem is a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">Pressable</code> row. The selected one carries a bar the whole height of its
+row in its own role&#x27;s colour, as a message&#x27;s edge is, and the editor tints its lines. Every row
+keeps the bar&#x27;s width, so selecting moves nothing.</li>
+<li><strong>The explorer marks where the problems are.</strong> A file with problems carries an <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">InlineMessage</code>
+mark with their count (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">count</code>, for a row too narrow for words), and each folder above it
+carries the mark alone. A name keeps the commit&#x27;s ink, so a problem never reads as a deletion.
+What floats at the window&#x27;s foot rises above the bar (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">--foot-bar-clearance</code> in <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">index.css</code>), as
+it does above the phone&#x27;s tab bar (decision 101).</li>
 <li><strong>Data loading</strong> wraps a query in <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">QueryBoundary</code>, with a skeleton shaped like the content, not
 a page-wide spinner.</li>
 </ul>
@@ -1875,6 +1933,9 @@ the phone draws a different thing, for example a list in place of a board. When 
 layout changes, use a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">max-md:</code> or <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">md:</code> class.</li>
 <li><strong>Overview</strong> shows the issue list without the board, the instruments and Board settings. A row
 is 44px high (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">ROW_PX_TOUCH</code>), so a thumb can press it.</li>
+<li><strong>Projects</strong> shows a list in place of the cards, with the same figures
+(<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">components/project/ProjectList.tsx</code>). A card with its tickets is too tall for a phone.
+A project&#x27;s <strong>Tickets</strong> page shows its table as stacked items in place of the cards.</li>
 <li><strong>A table</strong> that gives <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">DataTable</code> a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">stack</code> shows each row as a stacked item: the title, one
 fact at its right, and the named facts under it. A select above the items replaces the sort in
 the column heads. A table without <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">stack</code> scrolls in its own region.</li>
@@ -1921,6 +1982,14 @@ twin (&quot;View data&quot;).</li>
 <li><strong>Dashboard figures</strong> (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">components/dashboard/</code>): CSS bars and stacked bars. A mark paints
 <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">var(--look)</code>, and a look is a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">--dash-*</code> property in <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">dashboard.css</code>, a tint of a chart token.
 No colour value leaves <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">tokens.css</code>, and no <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">.tsx</code> names one.</li>
+<li><strong>A meter</strong> (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">components/ui/Meter.tsx</code>) shows how much of a limit is used, for example the
+week&#x27;s hours on the Usage page. Its appearance is default, warning or danger. The page writes
+the same figure as text beside it. <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">Meter</code> is not an ADS name: ADS has a progress bar, which is
+for work that will complete.</li>
+<li><strong>The mini band</strong> (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">components/factory-board/MiniBand.tsx</code>) is one project&#x27;s band of the
+factory board at the size of a card. It uses the lanes, the squares and the looks of the
+board. A square is not a control. A lane that holds tickets is one link, and its name and its
+tooltip give the count.</li>
 <li>No chart library (recharts, d3, visx) until a figure needs a continuous axis or more than one
 time scale (decision 62).</li>
 <li>Every chart shows its numbers as text too: a tooltip, a legend and a table twin.</li>

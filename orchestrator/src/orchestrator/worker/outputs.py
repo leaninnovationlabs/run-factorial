@@ -1,25 +1,24 @@
 """A step's declared files (tech-stack decision 71): what each run of a step that declares
-`preview.files` changed on its branch, recorded once per run as `run_outputs_observed`. A step
-that awaits review (`request_approval()`) is read while it waits: its run is recorded again at
-each idle spell with its postconditions unmet, whenever its branch moves off the commit the
-latest record read (on an idle tick, or a parked run's re-check), and once more at its end, and
-the reader takes the latest. A spell GitHub would not answer for is asked again on each later
-tick of that spell (`observe_waiting_outputs`); an end it would not answer for keeps the last
-spell's record, since the later ticks ask only for a run with no record. A failed look-up that
-found the branch keeps its `commit`, so the same answer is not asked for again until it moves.
+`preview.files` changed on its branch. Its end is recorded once as `run_outputs_observed`. A
+working run is recorded as `run_outputs_progress` each time its branch moves off the commit the
+last one read, first off its spawn head (`observe_running_outputs`). A step that awaits review
+(`request_approval()`) is also recorded as `run_outputs_observed` at each idle spell with its
+postconditions unmet and whenever its branch moves in one (`observe_waiting_outputs`), the newest
+record standing for its end. A failed look-up that found the branch keeps its `commit`, so the
+same answer is not asked for again until it moves.
 
 The record is the step's footprint, wider than what it declares: every file this generation's
-attempts changed on the run's branch, read at the branch's head when recorded: the run's end
-commit, or where a waiting review run's branch stood when it stopped. The API selects the declared
-files from it (`events/outputs.py`), so showing every file later needs nothing new here. A run's
-changes start where its branch stood at spawn (`agent_spawned`'s `branch_heads`), else at the
-base: a step working on a branch another step pushed is not credited with that step's files.
+attempts changed on the run's branch, read at the branch's head when recorded. The API selects
+the declared files from it (`events/outputs.py`). A run's changes start where its branch stood at
+spawn (`agent_spawned`'s `branch_heads`), else at the base: a step working on a branch another
+step pushed is not credited with that step's files.
 
-The agent pushes; this module only looks: `_poll_run` asks as soon as a run ends,
-`observe_pending_outputs` asks again on later ticks for a run with no record at all, and once the
-step's next attempt exists a run GitHub would not answer for is recorded `lookup_failed`. Like
-every preview, the record is informational: nothing here raises into the ticket's pass or holds up
-acceptance.
+The agent pushes; this module only looks. A working run's tick asks whether its branch moved,
+one memoized branch listing per tick per ticket. `_poll_run` asks as soon as a run ends,
+`observe_pending_outputs` asks again on later ticks for an ended run with no
+`run_outputs_observed`, and once the step's next attempt exists a run GitHub would not answer
+for is recorded `lookup_failed`. Like every preview, the record is informational: nothing here
+raises into the ticket's pass or holds up acceptance.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ from orchestrator.config import AgentStep
 from orchestrator.config.conditions import awaits_review
 from orchestrator.db.models import Event, StepRun, current_runs
 from orchestrator.events import EventType
-from orchestrator.events.outputs import outputs_observation, spawn_heads
+from orchestrator.events.outputs import chosen_record, spawn_heads
 from orchestrator.events.read_models import latest_run_event
 from orchestrator.github import TreeEntry
 from orchestrator.github.contents import ComparedFile, ContentsNotFound, TreeTruncated
@@ -53,7 +52,14 @@ from orchestrator.worker.tick_context import _Tick
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["FOOTPRINT_MAX", "observe_outputs", "observe_pending_outputs", "observe_waiting_outputs"]
+__all__ = [
+    "FOOTPRINT_MAX",
+    "observe_outputs",
+    "observe_pending_outputs",
+    "observe_running_outputs",
+    "observe_waiting_outputs",
+]
+
 
 #: The most paths one record keeps, GitHub's own limit on a comparison. A declared file is never
 #: the one dropped, and a pattern's files go before undeclared ones.
@@ -61,36 +67,18 @@ FOOTPRINT_MAX: Final = 300
 
 
 async def observe_outputs(tick: _Tick, step: AgentStep, run: StepRun) -> None:
-    """Record what `run` changed, unless that is already recorded and the step does not await
+    """Record what `run` changed at its end, unless that is recorded and the step does not await
     review, whose every record replaces the last. A GitHub error records nothing: a later tick
-    asks again for a run with no record, or for a waiting review run's spell
-    (`observe_waiting_outputs`), and never for a review run's end."""
+    asks again for an ended run with no record, or for a waiting review run's spell."""
     if (
-        not declares_files(step)
-        or tick.bindings is None
-        or (
-            not awaits_review(step.postconditions)
-            and await recorded(tick, run, EventType.RUN_OUTPUTS_OBSERVED)
+        declares_files(step)
+        and tick.bindings is not None
+        and (
+            awaits_review(step.postconditions)
+            or not await recorded(tick, run, EventType.RUN_OUTPUTS_OBSERVED)
         )
     ):
-        return
-    try:
-        async with tick.session.begin_nested():
-            details = await _look_up(tick, step, run)
-            await tick.emit(
-                EventType.RUN_OUTPUTS_OBSERVED,
-                run=run,
-                step=step.name,
-                attempt=run.attempt,
-                **details,
-            )
-    except Exception:
-        logger.warning(
-            "ticket %s run %s: the output look-up failed; a later tick retries it",
-            tick.ticket.external_key,
-            run.id,
-            exc_info=True,
-        )
+        await _record(tick, step, run, EventType.RUN_OUTPUTS_OBSERVED)
 
 
 async def observe_waiting_outputs(tick: _Tick, step: AgentStep, run: StepRun) -> None:
@@ -109,14 +97,42 @@ async def observe_waiting_outputs(tick: _Tick, step: AgentStep, run: StepRun) ->
             )
         )
     ).one()
-    if observed is None or (idle is not None and observed < idle) or await _moved(tick, step, run):
+    if (
+        observed is None
+        or (idle is not None and observed < idle)
+        or await _moved(tick, step, run, EventType.RUN_OUTPUTS_OBSERVED)
+    ):
         await observe_outputs(tick, step, run)
 
 
-async def _moved(tick: _Tick, step: AgentStep, run: StepRun) -> bool:
-    """Does the run's branch end on another commit than its latest record read? A push, a bot or
-    "Update branch" can move it while the person reads the files. The tick's branch listing is
-    memoized and the run's postconditions already read it, so this asks the forge nothing new."""
+async def observe_running_outputs(tick: _Tick, step: AgentStep, run: StepRun) -> None:
+    """Record a working run whenever its branch moves, so its files show as they stand."""
+    if (
+        declares_files(step)
+        and tick.bindings is not None
+        and await _moved(tick, step, run, EventType.RUN_OUTPUTS_PROGRESS)
+    ):
+        await _record(tick, step, run, EventType.RUN_OUTPUTS_PROGRESS)
+
+
+async def _record(tick: _Tick, step: AgentStep, run: StepRun, kind: EventType) -> None:
+    try:
+        async with tick.session.begin_nested():
+            details = await _look_up(tick, step, run)
+            await tick.emit(kind, run=run, step=step.name, attempt=run.attempt, **details)
+    except Exception:
+        logger.warning(
+            "ticket %s run %s: the output look-up failed; a later tick retries it",
+            tick.ticket.external_key,
+            run.id,
+            exc_info=True,
+        )
+
+
+async def _moved(tick: _Tick, step: AgentStep, run: StepRun, kind: EventType) -> bool:
+    """Does the run's one branch end on another commit than its latest `kind` record read, or,
+    with none, than its spawn head? A push, a bot or "Update branch" can move it. The tick's
+    branch listing is memoized, so at most one per tick per ticket."""
     if tick.bindings is None:
         return False
     try:
@@ -132,12 +148,19 @@ async def _moved(tick: _Tick, step: AgentStep, run: StepRun) -> bool:
     found = named_branches(
         branches, step.workspace.branch, tick.values, await run_slug(tick, step, run)
     )
-    head = found[0].sha if len(found) == 1 else None
-    return head != (await outputs_observation(tick.session, run) or {}).get("commit")
+    if len(found) != 1:
+        return False
+    (branch,) = found
+    last = (
+        await tick.session.execute(latest_run_event(run.ticket_id, run.id, [kind], Event.details))
+    ).scalar_one_or_none()
+    if last is None:
+        return branch.sha != (await spawn_heads(tick.session, run)).get(branch.name)
+    return branch.sha != last.get("commit")
 
 
 async def observe_pending_outputs(tick: _Tick) -> None:
-    """Ask again for each ended run of a step that declares files with nothing recorded."""
+    """Ask again for each ended run of a step that declares files with no end record."""
     steps = {
         step.name: step
         for step in tick.config.steps
@@ -155,7 +178,8 @@ async def observe_pending_outputs(tick: _Tick) -> None:
                 step=run.step_name,
                 attempt=run.attempt,
                 status="lookup_failed",
-                reason="GitHub could not be read before the step's next attempt started",
+                reason=f"{tick.host().forge.display.name} could not be read before the step's "
+                "next attempt started",
             )
             continue
         await observe_outputs(tick, steps[run.step_name], run)
@@ -292,8 +316,8 @@ def _entry(
 
 async def _earlier_files(tick: _Tick, run: StepRun, branch: str) -> list[Mapping[str, Any]]:
     """The files of each earlier current attempt of this step on `branch`, oldest first, from
-    each attempt's latest record. An attempt on another branch changed nothing here: a rework
-    that chose a new slug starts its footprint again."""
+    the record each attempt's files read from (`chosen_record`). An attempt on another branch
+    changed nothing here: a rework that chose a new slug starts its footprint again."""
     newest = (
         select(func.max(Event.id))
         .join(StepRun, Event.step_run_id == StepRun.id)
@@ -303,16 +327,23 @@ async def _earlier_files(tick: _Tick, run: StepRun, branch: str) -> list[Mapping
             StepRun.step_name == run.step_name,
             current_runs(run.generation),
             StepRun.id < run.id,
-            Event.type == EventType.RUN_OUTPUTS_OBSERVED,
+            Event.type.in_([EventType.RUN_OUTPUTS_OBSERVED, EventType.RUN_OUTPUTS_PROGRESS]),
         )
-        .group_by(Event.step_run_id)
+        .group_by(Event.step_run_id, Event.type)
     )
-    records = await tick.session.scalars(
-        select(Event.details).where(Event.id.in_(newest)).order_by(Event.step_run_id)
+    rows = await tick.session.execute(
+        select(Event.step_run_id, Event.type, Event.details)
+        .where(Event.id.in_(newest))
+        .order_by(Event.step_run_id)
     )
-    return [
-        item
-        for details in records
-        if details.get("status") == "observed" and details.get("branch") == branch
-        for item in details.get("files") or []
-    ]
+    by_run: dict[int, dict[str, Mapping[str, Any]]] = {}
+    for run_id, kind, details in rows:
+        by_run.setdefault(run_id, {})[kind] = details
+    files: list[Mapping[str, Any]] = []
+    for kinds in by_run.values():
+        details = chosen_record(
+            kinds.get(EventType.RUN_OUTPUTS_OBSERVED), kinds.get(EventType.RUN_OUTPUTS_PROGRESS)
+        )
+        if details and details.get("status") == "observed" and details.get("branch") == branch:
+            files.extend(details.get("files") or [])
+    return files

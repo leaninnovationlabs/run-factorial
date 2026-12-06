@@ -4,6 +4,7 @@ permissions) and the artifact expectations derived from postconditions.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,21 +14,24 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orchestrator.config import AgentManifest
 from orchestrator.db.models import ProcessVersion, Ticket
+from orchestrator.forge.ca_file import CA_ENV_KEYS
 from orchestrator.github import (
     APP_PERMISSIONS,
 )
 from orchestrator.gitlab import project_client
-from orchestrator.gitlab.ca_file import CA_ENV_KEYS
+from orchestrator.secrets import store
 from orchestrator.settings import GitLabSettings, Settings
 from runtime.contract import (
     ArtifactKind,
 )
+from runtime.ticket_command import TICKET_ENV
 from tests.reconcile_world import (
     MANIFEST,
     RESOLVED_AGENT,
     World,
     _build_world,
     event_rows,
+    interrupt_then_release,
     run_tick,
     step_runs,
 )
@@ -183,3 +187,158 @@ async def test_a_github_run_gets_nothing_of_gitlabs_in_a_worker_configured_for_b
     secrets = world.adapter.spawns[0].secrets
     assert not {*CA_ENV_KEYS, "GIT_HTTP_HOST", "GITLAB_HOST", "GITLAB_TOKEN"} & set(secrets)
     assert secrets["GH_TOKEN"].get_secret_value() == "ghs_faketoken"
+
+
+
+async def test_a_run_whose_forge_comes_from_its_gitlab_ticket_source_targets_gitlab(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """With no `settings.forge`, the ticket source names the forge: a GitHub target would have the
+    sandbox clone from github.com while its credentials are GitLab's."""
+    from sqlalchemy import update
+
+    from orchestrator.db.models import Project, TicketSource, TicketSourceKind
+    from orchestrator.worker.agent_steps import _run_forge
+
+    world = await _build_world(maker)
+    async with maker() as session, session.begin():
+        await session.execute(
+            update(TicketSource)
+            .where(TicketSource.project_id == world.project_id)
+            .values(kind=TicketSourceKind.GITLAB)
+        )
+        project = await session.get(Project, world.project_id)
+        assert project is not None
+        target = await _run_forge(session, project)
+
+    assert target.kind == "gitlab"
+
+
+# ------------------------------------------------------------------------- the run's ticket
+
+
+def _ticket_values(secrets: Mapping[str, SecretStr]) -> dict[str, str]:
+    return {key: secrets[key].get_secret_value() for key in TICKET_ENV if key in secrets}
+
+
+async def test_a_run_whose_ticket_is_in_its_code_repository_takes_the_forge_path(
+    world: World,
+) -> None:
+    """The run's code-host token reaches the issue."""
+    await run_tick(world)
+
+    secrets = world.adapter.spawns[0].secrets
+    assert _ticket_values(secrets) == {
+        "FACTORIAL_TICKET_KEY": "12",
+        "FACTORIAL_TICKET_PATH": "forge",
+        "FACTORIAL_TICKET_REPO": world.repo,
+    }
+    assert "FACTORIAL_GATEWAY_TOKEN" not in secrets
+    assert "FACTORIAL_GATEWAY_URL" not in secrets
+
+
+async def test_a_run_whose_issues_live_in_another_repository_takes_the_none_path(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The run's code-host token does not cover the issues repository, and nothing else reaches
+    it: the secrets carry the key and the path, no repository, and no gateway values."""
+    world = await _build_world(maker, intake_repo="acme/issues")
+    await run_tick(world)
+
+    secrets = world.adapter.spawns[0].secrets
+    assert _ticket_values(secrets) == {
+        "FACTORIAL_TICKET_KEY": "12",
+        "FACTORIAL_TICKET_PATH": "none",
+    }
+    assert not any(key.startswith("FACTORIAL_GATEWAY") for key in secrets)
+
+
+async def test_a_resumed_run_is_handed_its_ticket_values_again(world: World) -> None:
+    """A run spawned before ticket access gets them at its resume."""
+    await run_tick(world)
+    await interrupt_then_release(world)
+    await run_tick(world)
+
+    assert _ticket_values(world.adapter.resumed_secrets) == {
+        "FACTORIAL_TICKET_KEY": "12",
+        "FACTORIAL_TICKET_PATH": "forge",
+        "FACTORIAL_TICKET_REPO": world.repo,
+    }
+
+
+_REFERENCING_INSTRUCTIONS = "Title: {pr_title_prefix} Plan\n{pr_closing_line}\nBranch {ticket}"
+
+
+async def test_the_instructions_get_the_trackers_pull_request_reference(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    agent = replace(RESOLVED_AGENT, instructions=_REFERENCING_INSTRUCTIONS)
+    world = await _build_world(maker, resolved_agent=agent)
+    await run_tick(world)
+
+    assert world.adapter.spawns[0].prompts.instructions == (
+        "Title: [Issue #12] Plan\nCloses #12.\nBranch {ticket}"
+    )
+
+
+async def test_instructions_for_a_ticket_in_another_repository_name_it_there_and_close_nothing(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A bare `#12` in a pull request of the code repository would name that repository's
+    issue 12."""
+    agent = replace(RESOLVED_AGENT, instructions=_REFERENCING_INSTRUCTIONS)
+    world = await _build_world(maker, resolved_agent=agent, intake_repo="acme/issues")
+    await run_tick(world)
+
+    assert world.adapter.spawns[0].prompts.instructions == (
+        "Title: [Issue acme/issues#12] Plan\n\nBranch {ticket}"
+    )
+
+
+#: Declares every ticket value, so nothing but the worker's own keeps a stored one from a run.
+TICKET_NAMING_AGENT = replace(
+    RESOLVED_AGENT,
+    manifest=AgentManifest.model_validate(
+        MANIFEST.model_dump(mode="json", by_alias=True)
+        | {"secrets": [{"key": "GH_TOKEN"}, *({"key": key} for key in sorted(TICKET_ENV))]}
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("intake_repo", "expected"),
+    [
+        (None, {"FACTORIAL_TICKET_KEY": "12", "FACTORIAL_TICKET_PATH": "forge"}),
+        ("acme/issues", {"FACTORIAL_TICKET_KEY": "12", "FACTORIAL_TICKET_PATH": "none"}),
+    ],
+    ids=["forge", "none"],
+)
+async def test_a_project_secret_cannot_choose_the_ticket_path(
+    maker: async_sessionmaker[AsyncSession],
+    master_key: None,
+    intake_repo: str | None,
+    expected: dict[str, str],
+) -> None:
+    """The manifest declares the ticket values and the project stores each under its name. The
+    run is handed the worker's at its spawn and at its resume; on the none path, where the
+    worker names no repository, the stored one is not handed over either."""
+    world = await _build_world(maker, resolved_agent=TICKET_NAMING_AGENT, intake_repo=intake_repo)
+    async with world.sessions() as session:
+        await store.put(session, world.project_id, "FACTORIAL_TICKET_KEY", "99")
+        await store.put(
+            session,
+            world.project_id,
+            "FACTORIAL_TICKET_PATH",
+            "forge" if intake_repo else "none",
+        )
+        await store.put(session, world.project_id, "FACTORIAL_TICKET_REPO", "acme/elsewhere")
+
+    await run_tick(world)
+    await interrupt_then_release(world)
+    await run_tick(world)
+
+    if intake_repo is None:
+        expected = {**expected, "FACTORIAL_TICKET_REPO": world.repo}
+    (spec,) = world.adapter.spawns
+    assert _ticket_values(spec.secrets) == expected
+    assert _ticket_values(world.adapter.resumed_secrets) == expected

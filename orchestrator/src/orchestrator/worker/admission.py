@@ -37,7 +37,15 @@ from sqlalchemy import Select, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.adapters.bindings import Bindings, TrackerPort
+from orchestrator.adapters.bindings import ProjectBindings, TrackerPort
+from orchestrator.adapters.labels import (
+    BLOCKED_LABELS,
+    DONE_LABELS,
+    EXIT_LABELS,
+    INTERRUPTED_LABELS,
+    WAITING_LABELS,
+)
+from orchestrator.adapters.people import People
 from orchestrator.config import (
     AllOf,
     AnyOf,
@@ -62,16 +70,7 @@ from orchestrator.db.session import SessionScope
 from orchestrator.events import EventType, append
 from orchestrator.factorial.process_policy import DefaultProcessInvalid, parse_default_process
 from orchestrator.factorial.registry import latest_process_versions
-from orchestrator.github import (
-    BLOCKED_LABELS,
-    DONE_LABELS,
-    EXIT_LABELS,
-    INTERRUPTED_LABELS,
-    WAITING_LABELS,
-    IssueState,
-    StateSource,
-    list_issues,
-)
+from orchestrator.github import IssueState, StateSource, list_issues
 from orchestrator.github.client import GitHubClient, is_rate_limited
 from orchestrator.github.state import SeededIssue
 from orchestrator.gitlab.client import GitLabClient
@@ -197,8 +196,9 @@ async def admit_project(
     ticket_source: TicketSource,
     candidates: CandidateSource,
     *,
-    state_source: Callable[[str, int], StateSource],
+    state_source: Callable[[str, str], StateSource],
     bot_login: str,
+    people: People,
 ) -> Sequence[Ticket]:
     """Admit every candidate issue that resolves a lane and whose lane's `entry.when` holds,
     observed through the project's own forge client."""
@@ -218,6 +218,7 @@ async def admit_project(
         default_note,
         state_source,
         bot_login,
+        people,
     ):
         if isinstance(outcome, Pending):
             await _record_refusal(session, project, outcome)
@@ -233,7 +234,7 @@ async def pending_bound(
     session: AsyncSession,
     project: Project,
     ticket_source: TicketSource,
-    bindings: Bindings,
+    bindings: ProjectBindings,
     *,
     limit: int | None = None,
 ) -> Sequence[Pending]:
@@ -243,10 +244,17 @@ async def pending_bound(
         project,
         ticket_source,
         _TrackerCandidates(bindings.tracker),
-        lambda repo, number: bindings.snapshot(repo, str(number)),
-        bindings.bot_login,
+        _observed_through(bindings),
+        bindings.forge.bot_login,
         limit=limit,
+        people=bindings.people,
     )
+
+
+def _observed_through(bindings: ProjectBindings) -> Callable[[str, str], StateSource]:
+    """Admission's `state_source` over `bindings`, which address each side by its own reference:
+    the intake repository it is handed is the tracker's already."""
+    return lambda _repo, key: bindings.snapshot(key)
 
 
 async def pending_issues(
@@ -254,10 +262,11 @@ async def pending_issues(
     project: Project,
     ticket_source: TicketSource,
     candidates: CandidateSource,
-    state_source: Callable[[str, int], StateSource],
+    state_source: Callable[[str, str], StateSource],
     bot_login: str,
     *,
     limit: int | None = None,
+    people: People,
 ) -> Sequence[Pending]:
     """The same pass `admit_project` runs, reporting what it declines instead of admitting.
 
@@ -280,6 +289,7 @@ async def pending_issues(
         default_note,
         state_source,
         bot_login,
+        people,
     )
     async with aclosing(verdicts):
         async for _, outcome in verdicts:
@@ -298,17 +308,20 @@ async def _verdicts(
     lanes: Mapping[str, ProcessVersion],
     default: str | None,
     default_note: str | None,
-    state_source: Callable[[str, int], StateSource],
+    state_source: Callable[[str, str], StateSource],
     bot_login: str,
+    people: People,
 ) -> AsyncGenerator[tuple[IssueState, tuple[ProcessVersion, ProcessConfig, str] | Pending]]:
     repo = intake_repo(project, ticket_source)
     known = await _known_keys(session, ticket_source.id)
     for issue in await candidates.open_issues(repo):
-        if str(issue.number) in known:
+        if issue.key in known:
             continue  # already admitted — including tickets that are long done
         yield (
             issue,
-            await _decide(issue, repo, lanes, default, default_note, state_source, bot_login),
+            await _decide(
+                issue, repo, lanes, default, default_note, state_source, bot_login, people
+            ),
         )
 
 
@@ -316,17 +329,21 @@ async def pending_issue(
     session: AsyncSession,
     project: Project,
     ticket_source: TicketSource,
-    number: int,
-    state_source: Callable[[str, int], StateSource],
+    key: str,
+    state_source: Callable[[str, str], StateSource],
     bot_login: str,
+    *,
+    people: People,
 ) -> Pending | None:
     """`pending_issues` for one issue: why the pass declines it, or None when the issue is a
     ticket already or the next pass admits it.
 
-    Reads that one issue instead of listing the repo, so asking about one number costs one GitHub
-    read rather than one per open issue.
+    Reads that one issue instead of listing the repo, so asking about one issue costs one
+    tracker read rather than one per open issue.
     """
-    verdict = await _judge_issue(session, project, ticket_source, number, state_source, bot_login)
+    verdict = await _judge_issue(
+        session, project, ticket_source, key, state_source, bot_login, people
+    )
     return verdict if isinstance(verdict, Pending) else None
 
 
@@ -337,15 +354,16 @@ async def _judge_issue(
     session: AsyncSession,
     project: Project,
     ticket_source: TicketSource,
-    number: int,
-    state_source: Callable[[str, int], StateSource],
+    key: str,
+    state_source: Callable[[str, str], StateSource],
     bot_login: str,
+    people: People,
 ) -> _Admissible | Pending | None:
     """One issue's verdict from one read of it: None when it is a ticket already, whatever its
     status, so a finished ticket is never admitted again."""
     admitted = await session.scalar(
         select(Ticket.id).where(
-            Ticket.ticket_source_id == ticket_source.id, Ticket.external_key == str(number)
+            Ticket.ticket_source_id == ticket_source.id, Ticket.external_key == key
         )
     )
     if admitted is not None:
@@ -354,17 +372,17 @@ async def _judge_issue(
     lanes, default, default_note = await _lanes(session, project)
     if not lanes:
         return Pending(
-            external_key=str(number),
+            external_key=key,
             title="",
             process_key=None,
             reason="not_ready",
             detail="the project has no process version, so nothing can be admitted",
         )
-    source = state_source(repo, number)
+    source = state_source(repo, key)
     issue = await source.issue()
     if issue.state != "open":
         return Pending(
-            external_key=str(number),
+            external_key=key,
             title=issue.title,
             process_key=None,
             reason="not_ready",
@@ -372,7 +390,7 @@ async def _judge_issue(
         )
     # `_decide` builds its own source; handing this one back reuses the issue it already read.
     outcome = await _decide(
-        issue, repo, lanes, default, default_note, lambda _repo, _number: source, bot_login
+        issue, repo, lanes, default, default_note, lambda _repo, _key: source, bot_login, people
     )
     return outcome if isinstance(outcome, Pending) else (issue, outcome)
 
@@ -381,11 +399,14 @@ async def _admit_named(
     session: AsyncSession,
     project: Project,
     ticket_source: TicketSource,
-    number: int,
-    state_source: Callable[[str, int], StateSource],
+    key: str,
+    state_source: Callable[[str, str], StateSource],
     bot_login: str,
+    people: People,
 ) -> Sequence[Ticket]:
-    verdict = await _judge_issue(session, project, ticket_source, number, state_source, bot_login)
+    verdict = await _judge_issue(
+        session, project, ticket_source, key, state_source, bot_login, people
+    )
     if verdict is None:
         return ()
     if isinstance(verdict, Pending):
@@ -402,8 +423,9 @@ async def _decide(
     lanes: Mapping[str, ProcessVersion],
     default: str | None,
     default_note: str | None,
-    state_source: Callable[[str, int], StateSource],
+    state_source: Callable[[str, str], StateSource],
     bot_login: str,
+    people: People,
 ) -> tuple[ProcessVersion, ProcessConfig, str] | Pending:
     """Resolve this issue's lane, then ask that lane whether it is ready. One issue, one verdict.
 
@@ -414,7 +436,7 @@ async def _decide(
     selection = select_process(issue.labels, available=lanes.keys(), default=default)
     if isinstance(selection, NotSelected):
         return Pending(
-            external_key=str(issue.number),
+            external_key=issue.key,
             title=issue.title,
             process_key=None,
             reason=selection.reason,
@@ -431,17 +453,17 @@ async def _decide(
     # at 0. One the listing admits is read again and judged on that read, because the listing
     # can lag a fresh assignment, and a gate whose approvers are `{ticket_owner}` would wait for
     # ever on "".
-    seeded = SeededIssue(state_source(repo, issue.number), issue)
+    seeded = SeededIssue(state_source(repo, issue.key), issue)
     owner = issue.assignees[0] if issue.assignees else ""
-    entry = await _entry_result(config, repo, issue.number, seeded, owner, bot_login)
+    entry = await _entry_result(config, repo, issue.key, seeded, owner, bot_login, people)
     if entry.value:
         source = seeded.inner
         observed = await source.issue()
         owner = observed.assignees[0] if observed.assignees else ""
-        entry = await _entry_result(config, repo, issue.number, source, owner, bot_login)
+        entry = await _entry_result(config, repo, issue.key, source, owner, bot_login, people)
     if not entry.value:
         return Pending(
-            external_key=str(issue.number),
+            external_key=issue.key,
             title=issue.title,
             process_key=selection.key,
             reason="not_ready",
@@ -509,18 +531,20 @@ async def _record_refusal(session: AsyncSession, project: Project, pending: Pend
 async def _entry_result(
     config: ProcessConfig,
     repo: str,
-    number: int,
+    key: str,
     source: StateSource,
     owner: str,
     bot_login: str,
+    people: People,
 ) -> Evaluation:
     """`entry.when` against the issue as observed — the admission guard, not the driver (§2.3).
 
     The whole `Evaluation` rather than its verdict, so the diagnostic pass can say WHICH leaves
     are still false. Admitting reads only `.value`; the walk is the same one either way.
     """
-    # No ticket row exists yet, so `{ticket_owner}` is read off the issue itself.
-    values = {"ticket": str(number), "repo": repo, "ticket_owner": owner}
+    # No ticket row exists yet, so `{ticket_owner}` is read off the issue itself: the code-host
+    # login of its first assignee, as `templates.ticket_values` gives it once the row exists.
+    values = {"ticket": key, "repo": repo, "ticket_owner": people.login(owner) or ""}
     ctx = EvalContext(source=source, values=values, bot_login=bot_login)
     return await evaluate(config.entry.when, ctx)
 
@@ -707,7 +731,7 @@ async def _admit_active(
 
 
 async def admit_issue(
-    scope: SessionScope, deps: ReconcileDeps, project_id: int, number: int
+    scope: SessionScope, deps: ReconcileDeps, project_id: int, key: str
 ) -> Sequence[int]:
     """Admit the one issue a webhook named, if its lane's entry rule holds now: the ids of the
     tickets admitted, none or one.
@@ -717,7 +741,7 @@ async def admit_issue(
     would not. It runs isolated like one project's pass, and a paused project admits nothing
     here either. The fleet pass still lists every open issue, so a dropped wake waits for it.
     """
-    admit = partial(_admit_bound_issue, deps=deps, number=number)
+    admit = partial(_admit_bound_issue, deps=deps, key=key)
     admitted = await _isolated(scope, project_id, admit)
     return [ticket.id for ticket in admitted]
 
@@ -730,7 +754,7 @@ async def _admit_bound(
     deps: ReconcileDeps,
     candidates: CandidateFactory | None,
 ) -> Sequence[Ticket]:
-    bindings = await _bindings_to_admit_through(session, project, ticket_source, deps)
+    bindings = await _bindings_to_admit_through(session, project, deps)
     if bindings is None:
         return ()
     if candidates is not None:
@@ -747,8 +771,9 @@ async def _admit_bound(
         project,
         ticket_source,
         source,
-        state_source=lambda repo, number: bindings.snapshot(repo, str(number)),
-        bot_login=bindings.bot_login,
+        state_source=_observed_through(bindings),
+        bot_login=bindings.forge.bot_login,
+        people=bindings.people,
     )
 
 
@@ -758,30 +783,36 @@ async def _admit_bound_issue(
     ticket_source: TicketSource,
     *,
     deps: ReconcileDeps,
-    number: int,
+    key: str,
 ) -> Sequence[Ticket]:
-    bindings = await _bindings_to_admit_through(session, project, ticket_source, deps)
+    bindings = await _bindings_to_admit_through(session, project, deps)
     if bindings is None:
+        return ()
+    # The ticket lookup matches the key exactly, so only the spelling the tracker writes may
+    # pass: `012` would miss ticket 12, and GitHub, reading it as 12, would judge the issue again.
+    if bindings.tracker.keys.parse(key) != key:
+        logger.debug("project %s: %r is not a ticket key; admitting nothing", project.name, key)
         return ()
     return await _admit_named(
         session,
         project,
         ticket_source,
-        number,
-        lambda repo, issue_number: bindings.snapshot(repo, str(issue_number)),
-        bindings.bot_login,
+        key,
+        _observed_through(bindings),
+        bindings.forge.bot_login,
+        bindings.people,
     )
 
 
 async def _bindings_to_admit_through(
-    session: AsyncSession, project: Project, ticket_source: TicketSource, deps: ReconcileDeps
-) -> Bindings | None:
+    session: AsyncSession, project: Project, deps: ReconcileDeps
+) -> ProjectBindings | None:
     bindings = await deps.bindings_or_hold(session, project)
     if bindings is None:
         return None
-    if (until := bindings.forge.hold_until(intake_repo(project, ticket_source))) is not None:
+    if (until := bindings.tracker.hold_until(bindings.tracker_ref)) is not None:
         logger.info(
-            "project %s waits for its forge until %s; admitting nothing", project.name, until
+            "project %s waits for its tracker until %s; admitting nothing", project.name, until
         )
         return None
     return bindings
@@ -825,7 +856,7 @@ async def _admit(
     ticket = Ticket(
         project_id=project.id,
         ticket_source_id=ticket_source.id,
-        external_key=str(issue.number),
+        external_key=issue.key,
         # Pinned here and never re-read (design.md §2.8).
         process_version_id=version.id,
         # `{ticket_owner}` — the assignee at admission, stable across later reassignment.
@@ -861,7 +892,7 @@ async def _admit(
                 reason="admission",
             )
     except IntegrityError:
-        logger.info("issue %s in %s was already admitted", issue.number, project.github_repo)
+        logger.info("issue %s in %s was already admitted", issue.key, project.github_repo)
         return None
     return ticket
 

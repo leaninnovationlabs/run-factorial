@@ -45,7 +45,8 @@ from typing import Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.adapters.bindings import Bindings
+from orchestrator.adapters.bindings import ProjectBindings
+from orchestrator.adapters.labels import EXIT_LABELS, LABEL_DONE, LABEL_EXIT, PARKING_LABELS
 from orchestrator.config import (
     ActionStep,
     AgentStep,
@@ -67,12 +68,6 @@ from orchestrator.events.approvals import latest_approval
 from orchestrator.events.types import requested_via
 from orchestrator.events.workspaces import WHY_NOT_SERVABLE
 from orchestrator.factorial import AgentPins
-from orchestrator.github import (
-    EXIT_LABELS,
-    LABEL_DONE,
-    LABEL_EXIT,
-    PARKING_LABELS,
-)
 from orchestrator.github.state import IssueState, SeededIssue, StateSource
 from orchestrator.logs import note, revert_on_error
 from orchestrator.predicates import EvalContext, evaluate, needs
@@ -124,7 +119,7 @@ from orchestrator.worker.restarts import (
     restart,
 )
 from orchestrator.worker.retries import STEP_RETRY_EVENTS, answer_step_retry
-from orchestrator.worker.templates import _resolve_slug
+from orchestrator.worker.templates import _resolve_slug, ticket_values
 from orchestrator.worker.tick_context import (
     _FAILED_STATUSES,
     Launches,
@@ -210,15 +205,23 @@ async def reconcile_ticket(
     bindings = await deps.bindings_or_hold(session, project)
     if bindings is None:
         return
-    if (until := bindings.forge.hold_until(project.github_repo)) is not None:
-        logger.debug("project %s waits for its forge until %s", project.name, until)
+    # A ticket source moves and quarantines its exited tickets in one transaction, so a pass
+    # leased before the move that read the new reference above finds the quarantine here. Read
+    # from the row: `ticket` may have been loaded before the move committed.
+    quarantined = select(Ticket.quarantined_at).where(Ticket.id == ticket.id)
+    if await session.scalar(quarantined) is not None:
         return
-    source: StateSource = bindings.snapshot(project.github_repo, ticket.external_key)
-    bot_login = bindings.bot_login
+    until = bindings.forge.hold_until(bindings.code_repo) or bindings.tracker.hold_until(
+        bindings.tracker_ref
+    )
+    if until is not None:
+        logger.debug("project %s waits for its tracker or forge until %s", project.name, until)
+        return
+    source: StateSource = bindings.snapshot(ticket.external_key)
     labels = PARKING_LABELS_BY_STATUS.get(ticket.status)
     if labels is not None:
-        seeded = await bindings.forge.listed_issue(
-            project.github_repo, ticket.external_key, labels, listings
+        seeded = await bindings.tracker.listed_ticket(
+            bindings.tracker_ref, ticket.external_key, labels, listings
         )
         if seeded is not None:
             # Observed this tick by the repo's parked listing, so seeding keeps the source's
@@ -282,13 +285,18 @@ async def reconcile_ticket(
         config_repo=config_repo,
         lease_owner=lease_owner,
         lease_ttl=lease_ttl,
-        bot_login=bot_login,
         bindings=bindings,
         launches=launches,
     )
 
     if ticket.status != TicketStatus.EXITED:
-        exit_via = await _exit_wanted(session, ticket, issue, config.terminal.step)
+        exit_via = await _exit_wanted(
+            session,
+            ticket,
+            issue,
+            config.terminal.step,
+            closes_on_merge=bindings.tracker.closes_on_merge and bindings.ticket_in_code_repo,
+        )
 
     resume_request = unblock_request = locked = None
     if exit_via is None and ticket.status == TicketStatus.BLOCKED:
@@ -510,15 +518,10 @@ async def _tick_for(
     issue: IssueState,
     lease_owner: str,
     lease_ttl: timedelta,
-    bot_login: str,
-    bindings: Bindings,
+    bindings: ProjectBindings,
     launches: Launches | None,
 ) -> _Tick:
-    values = {
-        "ticket": ticket.external_key,
-        "ticket_owner": ticket.owner_at_admission,
-        "repo": project.github_repo,
-    }
+    values = ticket_values(ticket, repo=project.github_repo, people=bindings.people)
     # `{slug}` carry-forward, read back per tick from durable `Artifact` rows: see
     # `templates._resolve_slug` for when it resolves and `templates._glob` for why matchers never
     # take it.
@@ -538,7 +541,7 @@ async def _tick_for(
         issue=issue,
         now=deps.now(),
         values=values,
-        ctx=EvalContext(source=source, values=values, bot_login=bot_login),
+        ctx=EvalContext(source=source, values=values, bot_login=bindings.forge.bot_login),
         plan=_Plan(),
         lease_owner=lease_owner,
         lease_ttl=lease_ttl,

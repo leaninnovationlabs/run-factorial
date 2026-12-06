@@ -4,7 +4,7 @@ a tool error."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import ClassVar, Literal
 
 __all__ = [
@@ -78,7 +78,8 @@ RefusalCode = Literal[
 class ServiceError(Exception):
     """A refusal with a message for the caller, an optional next step, the valid values when
     the caller named something that does not exist or is ambiguous, and a code a client may
-    branch on. `missing_runtimes` lists the slugs a `runtime_missing` refusal asks to create.
+    branch on. `missing_runtimes` maps each slug a `runtime_missing` refusal names to the processes
+    naming it, so a client can offer a switch per process.
     `tool_hint` is the next step for a tool caller, an MCP client or the assistant,
     when it differs from the person's: the tool to call or the argument to pass. The dashboard
     never shows it. `path` is the config file the refusal is about; every reader gets it in
@@ -94,7 +95,7 @@ class ServiceError(Exception):
         candidates: Sequence[str] = (),
         code: RefusalCode | None = None,
         tool_hint: str | None = None,
-        missing_runtimes: Sequence[str] = (),
+        missing_runtimes: Mapping[str, Sequence[str]] | None = None,
         path: str | None = None,
     ) -> None:
         super().__init__(message)
@@ -104,7 +105,7 @@ class ServiceError(Exception):
         self.candidates = tuple(candidates)
         self.code = code
         self.tool_hint = tool_hint
-        self.missing_runtimes = tuple(missing_runtimes)
+        self.missing_runtimes = {k: list(v) for k, v in (missing_runtimes or {}).items()}
 
 
 def as_sentence(text: str) -> str:
