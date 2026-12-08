@@ -17,6 +17,7 @@ from typing import Final
 
 import asyncpg
 
+from orchestrator.aio import pause, wait_either
 from orchestrator.db.session import asyncpg_dsn
 
 __all__ = ["RETRY_SECONDS", "listen_forever"]
@@ -55,7 +56,7 @@ async def listen_forever(
                 exc,
                 delay,
             )
-            await _pause(stopping, delay)
+            await pause(stopping, delay)
             delay = min(delay * 2, longest_delay)
             continue
 
@@ -74,7 +75,7 @@ async def listen_forever(
             log.info("LISTEN %s connected", channel)
             on_connect()
             while not stopping.is_set() and not lost.is_set():
-                await _wait(lost, stopping, probe_seconds)
+                await wait_either(lost, stopping, probe_seconds)
                 if not stopping.is_set() and not lost.is_set():
                     await asyncio.wait_for(connection.fetchval("SELECT 1"), timeout=5)
         except Exception as exc:
@@ -95,20 +96,5 @@ async def listen_forever(
         # that held for a whole probe interval resets the delay.
         if clock.time() - connected_at >= probe_seconds:
             delay = retry_seconds
-        await _pause(stopping, delay)
+        await pause(stopping, delay)
         delay = min(delay * 2, longest_delay)
-
-
-async def _pause(stopping: asyncio.Event, seconds: float) -> None:
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(stopping.wait(), timeout=seconds)
-
-
-async def _wait(lost: asyncio.Event, stopping: asyncio.Event, seconds: float) -> None:
-    waiters = [asyncio.create_task(lost.wait()), asyncio.create_task(stopping.wait())]
-    try:
-        await asyncio.wait(waiters, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        for waiter in waiters:
-            waiter.cancel()
-        await asyncio.gather(*waiters, return_exceptions=True)

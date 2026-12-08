@@ -9,7 +9,7 @@ import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import { keys } from "../../api/queries";
-import type { ProjectDashboard } from "../../api/types";
+import type { ProjectDashboard } from "../../api/types/tickets";
 import { formatDay } from "../../format";
 import { type DashboardSection, DashboardView } from "./DashboardView";
 import { allTime, dashboard, PROJECT_ID, twelveWeeksClipped } from "./dashboard.fixture";

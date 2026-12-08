@@ -3,8 +3,9 @@
 
 import { act } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { ApiError, api } from "../../../api/client";
-import type { EditableProposal } from "../../../api/types";
+import { api } from "../../../api/client";
+import { ApiError } from "../../../api/http";
+import type { EditableProposal } from "../../../api/types/assistant";
 import { byText, click, type Mounted, press, settle, type } from "../../../testDom";
 import { pushLayer } from "../../ui/layers";
 import { mountInAssistant } from "../testFakes";

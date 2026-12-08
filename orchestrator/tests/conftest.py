@@ -40,6 +40,7 @@ from tests.api_harness import (
     make_settings,
     seed_running_chat,
 )
+from tests.assistant_fakes import wipe_chat
 from tests.paths import REPO_ROOT
 from tests.reconcile_world import World, _build_world
 
@@ -177,6 +178,14 @@ async def async_session(engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
 @pytest.fixture
 def maker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker(engine, expire_on_commit=False)
+
+
+@pytest.fixture
+async def clean_chat(maker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
+    """Chat routes and turns commit, and the database outlives the test."""
+    await wipe_chat(maker)
+    yield
+    await wipe_chat(maker)
 
 
 @pytest.fixture

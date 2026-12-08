@@ -11,12 +11,8 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.db.models import CostSource, Event, Organization, TicketStatus
-from orchestrator.events.read_models import (
-    USAGE_WEEKS,
-    period_figures,
-    project_spend,
-    projects_usage,
-)
+from orchestrator.events.analytics import USAGE_WEEKS, period_figures, projects_usage
+from orchestrator.events.read_models import project_spend
 from orchestrator.events.types import EventType
 from tests.api_harness import make_run, seed_project, seed_ticket
 

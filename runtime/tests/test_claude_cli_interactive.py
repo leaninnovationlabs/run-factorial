@@ -88,7 +88,8 @@ from runtime.adapters.claude_cli.cli import (
     MCP_CONFIG_FILE,
     PINNED_VERSION,
 )
-from runtime.adapters.claude_cli.environment import _tui_credential, _tui_environment
+from runtime.adapters.claude_cli.environment import tui_credential
+from runtime.adapters.claude_cli.environment import tui_environment as host_tui_environment
 from runtime.adapters.claude_cli.stream import NO_TURN
 from runtime.adapters.claude_cli.transcript import TRANSCRIPT_VERSION
 from runtime.adapters.claude_cli.tui import seed_files
@@ -141,13 +142,13 @@ PARENT_SESSION = (
 def tui_environment(
     secrets: dict[str, str], *, auth_mode: str = AUTH_MODE_API_KEY, credential_less: bool = False
 ) -> dict[str, str]:
-    return _tui_environment(
+    return host_tui_environment(
         secrets,
         config_dir=CONFIG,
         home=CONFIG / "home",
         signals_path=SIGNALS,
         auth_mode=auth_mode,
-        credential=_tui_credential(secrets, auth_mode),
+        credential=tui_credential(secrets, auth_mode),
         credential_less=credential_less,
         config_sha=SHA,
         bot_login=BOT,
@@ -273,7 +274,7 @@ def test_the_key_the_tui_sees_is_the_one_its_seed_approves(
     fires behind a dialog: the session would sit RUNNING for ever."""
     monkeypatch.setenv(ENV_API_KEY, HOST_KEY)
     secrets = {ENV_API_KEY: API_KEY}
-    credential = _tui_credential(secrets, AUTH_MODE_API_KEY)
+    credential = tui_credential(secrets, AUTH_MODE_API_KEY)
 
     env = tui_environment(secrets)
     seeds = seed_files(

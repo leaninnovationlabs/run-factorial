@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { OverviewTicket, TicketListItem } from "../../api/types";
+import type { OverviewTicket, TicketListItem } from "../../api/types/tickets";
 import { laneOf, toBoard } from "../factory-board";
 import { laneOfTicket } from "./lane";
 

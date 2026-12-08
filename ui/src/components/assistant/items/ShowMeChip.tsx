@@ -4,7 +4,7 @@
  * navigation.
  */
 
-import type { ShowMePayload } from "../../../api/types";
+import type { ShowMePayload } from "../../../api/types/assistant";
 import { legacyTabHref } from "../../project/place";
 import { Button } from "../../ui";
 import { isDashboardPath, useAssistant } from "../AssistantProvider";

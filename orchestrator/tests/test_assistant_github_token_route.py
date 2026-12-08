@@ -25,16 +25,12 @@ from orchestrator.api.deps import (
 )
 from orchestrator.api.routes import assistant as assistant_routes
 from orchestrator.api.sessions import SESSION_COOKIE, mint_session
-from orchestrator.db.models import Organization, Project, TicketSource, TicketSourceKind
+from orchestrator.db.models import Project, TicketSource, TicketSourceKind
 from orchestrator.github import client as github_client_module
-from orchestrator.github.client import (
-    GITHUB_API_URL,
-    GitHubClient,
-    ReadToken,
-    TokenScopeNotGranted,
-)
+from orchestrator.github.client import GITHUB_API_URL, GitHubClient, ReadToken
 from orchestrator.github.connection import GitHubConnection
 from orchestrator.github.contents import RepoContents
+from orchestrator.github.errors import TokenScopeNotGranted
 from orchestrator.github.pool import pool
 from orchestrator.gitlab.project_client import TOKEN_SECRET as GITLAB_TOKEN
 from orchestrator.secrets import store
@@ -46,7 +42,7 @@ from tests.api_harness import (
     seed_connected,
     seed_project,
 )
-from tests.members import ensure_member
+from tests.members import ensure_member, new_organization
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
 
@@ -120,13 +116,6 @@ def _app(
     return app
 
 
-async def _organization(session: AsyncSession) -> Organization:
-    organization = Organization(slug=f"org-{uuid4().hex[:12]}", name="Acme", updated_by="test")
-    session.add(organization)
-    await session.flush()
-    return organization
-
-
 async def _seed(session: AsyncSession) -> None:
     own = await seed_project(session, "acme/route-own")
     session.add(
@@ -165,7 +154,7 @@ async def test_projects_on_one_app_and_owner_share_one_token_and_owners_mint_at_
 ) -> None:
     """A mint covers one installation, so one owner. Projects on one App under one owner get
     one token over all their repos, and the owners' mints are in flight together."""
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     split = await seed_project(async_session, "acme/split", organization_id=organization.id)
     async_session.add(
         TicketSource(project_id=split.id, kind=TicketSourceKind.GITHUB, external_ref="other/intake")
@@ -191,7 +180,7 @@ async def test_projects_on_one_app_and_owner_share_one_token_and_owners_mint_at_
 
 
 async def test_projects_on_different_apps_mint_apart(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     first = await seed_project(async_session, "acme/first-app", organization_id=organization.id)
     await seed_project(async_session, "acme/second-app", organization_id=organization.id)
     mint = FakeMint()
@@ -219,7 +208,7 @@ async def test_projects_on_different_apps_mint_apart(async_session: AsyncSession
 async def test_one_refused_group_costs_only_its_own_entries(
     async_session: AsyncSession, caplog: pytest.LogCaptureFixture
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     split = await seed_project(async_session, "acme/refused", organization_id=organization.id)
     async_session.add(
         TicketSource(project_id=split.id, kind=TicketSourceKind.GITHUB, external_ref="other/kept")
@@ -243,7 +232,7 @@ async def test_one_refused_group_costs_only_its_own_entries(
 
 
 async def test_a_token_project_s_entry_points_at_the_proxy(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     by_token = await seed_project(async_session, "acme/by-token", organization_id=organization.id)
     await seed_project(async_session, "acme/by-app", organization_id=organization.id)
     mint = FakeMint()
@@ -271,7 +260,7 @@ async def test_a_gitlab_project_s_entry_is_the_gitlab_read_proxy(
 ) -> None:
     """The assistant's process cannot open a GitLab token, so the API reads for it, and names
     the bot login the tools read, which that process has no other way to learn."""
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     tag = uuid4().hex[:8]
     connected = await seed_project(
         async_session, f"group/gl-{tag}", organization_id=organization.id
@@ -328,7 +317,7 @@ async def test_a_project_on_gitlab_with_no_ticket_source_is_read_on_gitlab_alone
 ) -> None:
     """The Git source names the host before any ticket source exists. No GitHub token is minted
     for the same path on github.com."""
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     project = await seed_project(
         async_session, f"group/gl-{uuid4().hex[:8]}", organization_id=organization.id
     )
@@ -351,7 +340,7 @@ async def test_a_project_on_gitlab_with_no_ticket_source_is_read_on_gitlab_alone
 async def test_a_gitlab_only_refusal_does_not_blame_github(
     async_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     project = await seed_project(
         async_session, f"group/gl-{uuid4().hex[:8]}", organization_id=organization.id
     )
@@ -398,7 +387,7 @@ async def test_only_the_api_bearer_gets_a_token(async_session: AsyncSession) -> 
 
 
 async def test_a_project_without_github_gets_no_entry(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     await seed_project(async_session, "acme/dark", organization_id=organization.id)
     mint = FakeMint()
     async with client_for(_app(async_session, mint, lambda _: None)) as client:
@@ -429,7 +418,7 @@ async def test_a_refused_mint_answers_503_with_the_reason(
 async def test_one_project_whose_connection_cannot_be_read_costs_only_its_own_entries(
     async_session: AsyncSession,
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     broken = await seed_project(async_session, "acme/broken", organization_id=organization.id)
     await seed_project(async_session, "acme/fine", organization_id=organization.id)
     mint = FakeMint()
@@ -645,7 +634,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Request]]:
 async def test_token_mode_never_calls_app_only_endpoints(
     async_session: AsyncSession, recorded: list[httpx.Request]
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     project = await seed_connected(
         async_session, f"acme/token-{uuid4().hex[:8]}", organization_id=organization.id
     )

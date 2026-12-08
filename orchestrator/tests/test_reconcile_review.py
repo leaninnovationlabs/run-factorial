@@ -22,7 +22,8 @@ from orchestrator.api.services.errors import Conflict
 from orchestrator.api.services.results import RequestResult
 from orchestrator.db.models import Event, StepRun, StepRunStatus
 from orchestrator.events import EventType
-from orchestrator.github import LABEL_WAITING, BranchState, TreeEntry
+from orchestrator.forge.contents import TreeEntry
+from orchestrator.github import LABEL_WAITING, BranchState
 from runtime.contract import AgentRuntimeError, IdleReason, ParkReason, RunResult, RunStatus
 from tests.api_harness import build_app, client_for, make_settings
 from tests.reconcile_world import (

@@ -4,9 +4,9 @@
  */
 
 import { Link } from "react-router-dom";
-import type { RuntimeType } from "../../api/types";
+import type { RuntimeType } from "../../api/types/runtimes";
 import { RUNTIME_TYPE_LABELS } from "../runtimes/runtimes";
-import type { Spawn } from "./activity";
+import type { Spawn } from "./runs";
 
 function typeLabel(type: string): string {
   return Object.hasOwn(RUNTIME_TYPE_LABELS, type) ? RUNTIME_TYPE_LABELS[type as RuntimeType] : type;

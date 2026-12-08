@@ -26,9 +26,9 @@ from fastapi.responses import JSONResponse
 from orchestrator.access import Permission
 from orchestrator.api.access import needs, require_dashboard_origin
 from orchestrator.api.auth import PrincipalDep
-from orchestrator.api.deps import OrganizationDep, SessionDep, SettingsDep
+from orchestrator.api.deps import NO_STORE, OrganizationDep, SessionDep, SettingsDep
 from orchestrator.api.guards import NoEchoRoute
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.assistant import (
     AssistantBackendOut,
     AssistantCredentialIn,
     AssistantCredentialOut,
@@ -54,7 +54,6 @@ __all__ = ["router"]
 
 router = APIRouter(tags=["settings"], route_class=NoEchoRoute)
 
-_NO_STORE: Final = {"Cache-Control": "no-store"}
 _TEST_TITLE: Final = "Connection test"
 _TEST_PROMPT: Final = "Reply with the single word OK."
 _SETTINGS_CHANGED: Final = (
@@ -78,7 +77,7 @@ _DashboardOnly = Depends(_from_dashboard)
 async def get_assistant_ready(
     session: SessionDep, response: Response, organization: OrganizationDep, settings: SettingsDep
 ) -> AssistantReadyOut:
-    response.headers.update(_NO_STORE)
+    response.headers.update(NO_STORE)
     current = await svc.load_assistant_settings(
         session, organization.id, offers=settings.assistant_offers, managed_key=_lent(settings)
     )
@@ -107,7 +106,7 @@ async def get_assistant_ready(
 async def get_assistant(
     session: SessionDep, response: Response, organization: OrganizationDep, settings: SettingsDep
 ) -> AssistantSettingsOut:
-    response.headers.update(_NO_STORE)
+    response.headers.update(NO_STORE)
     offers = settings.assistant_offers
     current = await svc.load_assistant_settings(
         session, organization.id, offers=offers, managed_key=_lent(settings)
@@ -157,7 +156,7 @@ async def put_assistant(
     organization: OrganizationDep,
     settings: SettingsDep,
 ) -> AssistantSettings:
-    response.headers.update(_NO_STORE)
+    response.headers.update(NO_STORE)
     if svc.host_bedrock_refused(body, multi_org=settings.multi_org.enabled):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, svc.HOST_BEDROCK_REFUSED)
     offers = settings.assistant_offers
@@ -212,13 +211,13 @@ async def put_credential(
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={"code": "settings_changed", "detail": _SETTINGS_CHANGED},
-            headers=_NO_STORE,
+            headers=NO_STORE,
         )
     await svc.set_assistant_credential(
         session, organization.id, backend, auth_mode, body.value, by=principal
     )
     await session.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=_NO_STORE)
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=NO_STORE)
 
 
 @router.delete(
@@ -232,7 +231,7 @@ async def delete_credential(
 ) -> Response:
     await svc.clear_assistant_credential(session, organization.id, backend, auth_mode)
     await session.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=_NO_STORE)
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=NO_STORE)
 
 
 @router.post(
@@ -277,7 +276,7 @@ async def test_assistant(
         return JSONResponse(
             status_code=refusal.status,
             content={"code": refusal.code, "detail": refusal.detail},
-            headers=_NO_STORE,
+            headers=NO_STORE,
         )
     await session.commit()
-    return JSONResponse({"conversation_id": conversation.id}, headers=_NO_STORE)
+    return JSONResponse({"conversation_id": conversation.id}, headers=NO_STORE)

@@ -10,7 +10,6 @@ afresh each pass, and one per host adapter's `local_root`.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
@@ -18,6 +17,7 @@ from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.aio import pause
 from orchestrator.db.session import SessionScope
 from orchestrator.events.workspaces import kept_workspaces
 from runtime.contract import WorkspaceReaper
@@ -74,5 +74,4 @@ async def reap_forever(
         except Exception:
             # A missed pass only delays cleanup; the next one reads the same state.
             logger.exception("the workspace reaper's pass failed")
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(stopping.wait(), interval.total_seconds())
+        await pause(stopping, interval.total_seconds())

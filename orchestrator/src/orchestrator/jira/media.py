@@ -13,18 +13,15 @@ images a run may receive (`worker/attachments.py`); this module fetches what it 
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections.abc import Sequence
 from typing import Final
-from urllib.parse import quote, urljoin
+from urllib.parse import quote
 
 import httpx
 
-from orchestrator.forge.hosts import HostLookupFailed, HostRefused, check_fetch_url
-from orchestrator.github.media import (
+from orchestrator.forge.media import (
     NOT_AN_IMAGE,
-    UNEXPECTED_REDIRECT,
     Fetched,
     ItemRef,
     MediaLimits,
@@ -32,7 +29,9 @@ from orchestrator.github.media import (
     MediaTransient,
     Unavailable,
     bare,
-    sniff,
+    fetch_checked,
+    image_outcome,
+    too_large,
 )
 from orchestrator.jira.client import JiraClient, JiraError, untrusted_certificate
 from orchestrator.jira.wiki import ImageUrl
@@ -47,7 +46,6 @@ _ID: Final = re.compile(r"[0-9]{1,20}")
 _FILE: Final = re.compile(r"[^/?#\\\s]+")
 #: A Markdown image's destination; the alt may hold escaped brackets, as the reader writes them.
 _MARKDOWN_IMAGE: Final = re.compile(r"!\[(?:[^\]\\]|\\.){0,1024}\]\(\s*<?([^)\s>]{1,4096})")
-_MAX_REDIRECTS: Final = 5
 _NOT_ACCESSIBLE: Final = "not accessible"
 
 
@@ -160,13 +158,13 @@ class JiraMedia:
             content = await self._client.get_bytes(path, max_bytes=self._limits.image_bytes)
         except JiraError as exc:
             if exc.status == 413:
-                return self._too_large(ref)
+                return too_large(ref, self._limits)
             if exc.status in {401, 403}:
                 return Unavailable(ref, _NOT_ACCESSIBLE)
             if exc.status == 404:
                 return Unavailable(ref, NOT_AN_IMAGE)
             raise MediaTransient(f"downloading Jira attachment {number} failed: {exc}") from None
-        return self._image(ref, content)
+        return image_outcome(ref, content, self._limits)
 
     def _content_path(self, metadata: object, number: str) -> str | None:
         """The path of the attachment's file, when Jira names one under this attachment's own
@@ -179,47 +177,13 @@ class JiraMedia:
         return f"{_ATTACHMENTS}{number}/{name}" if _is_file(name) else None
 
     async def _external(self, http: httpx.AsyncClient, ref: MediaRef) -> Fetched | Unavailable:
-        target = ref.origin
         # Never with the connection's credential, which an author's link must not be able to
         # send anywhere; redirects are followed here so that each hop is checked.
-        for _hop in range(_MAX_REDIRECTS + 1):
-            try:
-                await check_fetch_url(target)
-            except HostRefused:
-                return Unavailable(ref, _NOT_ACCESSIBLE)
-            except HostLookupFailed as exc:
-                raise MediaTransient(f"looking up {bare(target)} failed: {exc}") from None
-            try:
-                response = await http.get(target)
-            except httpx.TransportError as exc:
-                if untrusted_certificate(exc):
-                    return Unavailable(ref, _NOT_ACCESSIBLE)
-                raise MediaTransient(
-                    f"downloading {bare(target)} failed: {type(exc).__name__}"
-                ) from None
-            location = response.headers.get("location")
-            if not (response.is_redirect and location):
-                break
-            target = urljoin(target, location)
-        else:
-            return Unavailable(ref, UNEXPECTED_REDIRECT)
-        if response.status_code in {401, 403, 404}:
-            reason = NOT_AN_IMAGE if response.status_code == 404 else _NOT_ACCESSIBLE
-            return Unavailable(ref, reason)
-        if response.status_code >= 400:
-            raise MediaTransient(f"downloading {bare(target)} failed: HTTP {response.status_code}")
-        if len(response.content) > self._limits.image_bytes:
-            return self._too_large(ref)
-        return self._image(ref, response.content)
-
-    def _too_large(self, ref: MediaRef) -> Unavailable:
-        return Unavailable(
-            ref, f"over the {self._limits.image_bytes // (1024 * 1024)} MB image limit"
+        return await fetch_checked(
+            http,
+            ref,
+            ref.origin,
+            limits=self._limits,
+            headers_for=lambda _url: {},
+            refused_transport=untrusted_certificate,
         )
-
-    @staticmethod
-    def _image(ref: MediaRef, content: bytes) -> Fetched | Unavailable:
-        media_type = sniff(content)
-        if media_type is None:
-            return Unavailable(ref, NOT_AN_IMAGE)
-        return Fetched(ref, media_type, content, hashlib.sha256(content).hexdigest())

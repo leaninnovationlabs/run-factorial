@@ -46,6 +46,8 @@ from orchestrator.factorial import (
     ResolvedMcpServer,
     ResolvedSkill,
 )
+from orchestrator.forge.contents import ComparedFile, Comparison, TreeEntry
+from orchestrator.forge.media import Fetched, ItemRef, MediaRef, Unavailable
 from orchestrator.github import (
     BLOCKED_LABELS,
     LABEL_EXIT,
@@ -57,12 +59,11 @@ from orchestrator.github import (
     PullRequestState,
     SnapshotState,
     StateSource,
-    TreeEntry,
 )
 from orchestrator.github.client import GitHubClient, RunToken
-from orchestrator.github.contents import ComparedFile, Comparison, RepoContents
+from orchestrator.github.contents import RepoContents
 from orchestrator.github.host import GitHubTracker
-from orchestrator.github.media import Fetched, ItemRef, MediaRef, Unavailable, media_refs
+from orchestrator.github.media import media_refs
 from orchestrator.github.state import (
     CommentState,
     Mergeability,
@@ -334,7 +335,7 @@ def _process_with_a_branch_guard(name: str) -> ProcessConfig:
 def _process_with_a_slug_precondition(name: str) -> ProcessConfig:
     """`_process()`, with `spec_gate.next` sent to a third agent step (`confirm`) whose OWN
     `preconditions` reference `{slug}` directly — `branch_exists("spec/{ticket}-{slug}")` —
-    rather than the canonical `*`-globbed form. Exists only to prove that once `_resolve_slug`
+    rather than the canonical `*`-globbed form. Exists only to prove that once `resolve_slug`
     puts a concrete `slug` in `tick.values`, `predicates.evaluator.
     _evaluate_call`'s existing `expand(arg, ctx.values)` substitutes it into ANY predicate
     argument, not just `workspace.branch` — so a predicate written this way evaluates CONCRETELY
@@ -368,7 +369,7 @@ def _process_with_a_build_step(name: str) -> ProcessConfig:
     `{slug}`), exactly like the real sample: build accepts WHATEVER slug its own agent picked,
     independent of any earlier step's. `build.onSuccess.comment` carries `{pr_url}`, rendered
     once and permanently by `_apply_outcome` on the same tick `_accept` advances — the exact
-    human-visible surface a regression proved: `_glob` must never consume the ticket-level
+    human-visible surface a regression proved: `glob_template` must never consume the ticket-level
     resolved slug when it looks up which PR `{pr_url}` means, because build's agent is free to
     choose a slug that disagrees with `plan`'s."""
     cfg = _process(name).model_dump(mode="json", by_alias=True)

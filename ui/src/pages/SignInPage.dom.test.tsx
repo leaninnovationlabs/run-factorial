@@ -2,7 +2,8 @@
 import { act } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "../api/client";
+import { api } from "../api/client";
+import { ApiError } from "../api/http";
 import { AuthProvider } from "../auth";
 import { type Mounted, mount, settle } from "../testDom";
 import { PROVIDERS_RETRY_MS, SignInPage } from "./SignInPage";

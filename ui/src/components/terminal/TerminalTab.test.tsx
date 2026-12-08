@@ -10,7 +10,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { ADMIN_PERMISSIONS, holding, MEMBER_PERMISSIONS } from "../../api/organization.fixture";
 import {
   TERMINAL_STARTING_MS,
@@ -20,7 +21,7 @@ import {
   trackUnsettled,
   UNSETTLED_FOR_MS,
 } from "../../api/queries";
-import type { StepRun, TerminalInfo } from "../../api/types";
+import type { StepRun, TerminalInfo } from "../../api/types/tickets";
 import { AuthProvider, useAuth } from "../../auth";
 import { formatAbsolute } from "../../format";
 import { run } from "../../pages/TicketPage.fixture";

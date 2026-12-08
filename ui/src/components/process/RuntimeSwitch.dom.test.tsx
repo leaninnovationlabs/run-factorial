@@ -2,7 +2,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
-import type { ConfigCommitResult, Runtime } from "../../api/types";
+import type { ConfigCommitResult } from "../../api/types/config";
+import type { Runtime } from "../../api/types/runtimes";
 import { byText, choose, click, type Mounted, mount, settle } from "../../testDom";
 import { RuntimeSwitch } from "./RuntimeSwitch";
 

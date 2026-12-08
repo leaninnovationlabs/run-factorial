@@ -40,6 +40,7 @@ __all__ = [
     "redeem_reset",
     "redeem_verify",
     "reset_message",
+    "token_digest",
     "verify_message",
 ]
 
@@ -63,7 +64,7 @@ class TooSoon(Exception):
         self.retry_after = retry_after
 
 
-def _digest(token: str) -> bytes:
+def token_digest(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
 
 
@@ -126,7 +127,7 @@ async def issue(
             user_id=user.id,
             email=user.email,
             purpose=purpose,
-            token_hash=_digest(token),
+            token_hash=token_digest(token),
             created_at=now,
             expires_at=now + TTL[purpose],
         )
@@ -142,7 +143,7 @@ async def _consume(
     one finds nothing. The account row is locked first, as `issue` locks it, so a redemption
     and a resend at once wait for each other instead of deadlocking."""
     owner = await session.scalar(
-        select(EmailVerification.user_id).where(EmailVerification.token_hash == _digest(token))
+        select(EmailVerification.user_id).where(EmailVerification.token_hash == token_digest(token))
     )
     if owner is None:
         raise InvalidToken
@@ -152,7 +153,7 @@ async def _consume(
     user_id = await session.scalar(
         update(EmailVerification)
         .where(
-            EmailVerification.token_hash == _digest(token),
+            EmailVerification.token_hash == token_digest(token),
             EmailVerification.purpose == purpose,
             EmailVerification.consumed_at.is_(None),
             EmailVerification.expires_at > now,
@@ -174,7 +175,7 @@ async def _live_owner(
         select(AppUser.email)
         .join(EmailVerification, EmailVerification.user_id == AppUser.id)
         .where(
-            EmailVerification.token_hash == _digest(token),
+            EmailVerification.token_hash == token_digest(token),
             EmailVerification.purpose == purpose,
             EmailVerification.consumed_at.is_(None),
             EmailVerification.expires_at > now,

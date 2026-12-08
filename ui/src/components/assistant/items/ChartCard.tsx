@@ -5,7 +5,7 @@
  */
 
 import { useState } from "react";
-import type { ChartPayload } from "../../../api/types";
+import type { ChartPayload } from "../../../api/types/assistant";
 import { BarChart } from "../../charts/BarChart";
 import { ChartFrame } from "../../charts/ChartFrame";
 import { LineChart } from "../../charts/LineChart";

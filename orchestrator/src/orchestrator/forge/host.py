@@ -20,6 +20,8 @@ from orchestrator.settings import get_settings, normalized_origin
 # `orchestrator.adapters` is imported where it is used: it imports the GitHub client, which imports
 # this module, and the settings import that chain while they load.
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from orchestrator.adapters.display import HostDisplay
 
 __all__ = [
@@ -30,6 +32,7 @@ __all__ = [
     "forge_host_for_settings",
     "github_host",
     "github_origin",
+    "ssl_context_for",
     "tls_verify",
 ]
 
@@ -106,10 +109,18 @@ def github_host(settings: object) -> ForgeHost:
 def tls_verify(host: ForgeHost) -> ssl.SSLContext | bool:
     """System CAs plus the host's pasted PEM. Not for GitLab, whose CA also comes from a
     project secret and the operator's file (`gitlab.client.tls_verify`)."""
-    if not host.ca_pem:
+    return ssl_context_for(host.ca_pem or "")
+
+
+def ssl_context_for(pem: str, cafile: Path | None = None) -> ssl.SSLContext | bool:
+    """System CAs plus `pem` and `cafile`; True when there is neither."""
+    if not pem and cafile is None:
         return True
     ctx = ssl.create_default_context()
-    ctx.load_verify_locations(cadata=host.ca_pem)
+    if pem:
+        ctx.load_verify_locations(cadata=pem)
+    if cafile is not None:
+        ctx.load_verify_locations(cafile=str(cafile.expanduser()))
     return ctx
 
 

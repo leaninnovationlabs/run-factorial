@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from orchestrator.api.services.organizations import default_organization_id
 from orchestrator.db.models import Runtime, RuntimeType
 from orchestrator.factorial import RepoConfigSource
-from orchestrator.github import ContentsNotFound, DirEntry, MergeProvenance, RepoContents
+from orchestrator.forge.contents import ContentsNotFound, DirEntry, MergeProvenance
+from orchestrator.github import RepoContents
 from tests.paths import SAMPLE
 from tests.repo_source_fakes import sample_files
 

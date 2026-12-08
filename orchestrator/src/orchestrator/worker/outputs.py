@@ -35,8 +35,7 @@ from orchestrator.db.models import Event, StepRun, current_runs
 from orchestrator.events import EventType
 from orchestrator.events.outputs import chosen_record, spawn_heads
 from orchestrator.events.read_models import latest_run_event
-from orchestrator.github import TreeEntry
-from orchestrator.github.contents import ComparedFile, ContentsNotFound, TreeTruncated
+from orchestrator.forge.contents import ComparedFile, ContentsNotFound, TreeEntry, TreeTruncated
 from orchestrator.predicates.globs import matches_file_pattern
 from orchestrator.predicates.words import ref
 from orchestrator.worker.branches import (
@@ -47,7 +46,7 @@ from orchestrator.worker.branches import (
     run_slug,
     unrecorded_runs,
 )
-from orchestrator.worker.templates import _glob, _slug_between, _slug_shape
+from orchestrator.worker.templates import _slug_between, _slug_shape, glob_template
 from orchestrator.worker.tick_context import _Tick
 
 logger = logging.getLogger(__name__)
@@ -199,7 +198,7 @@ async def _look_up(tick: _Tick, step: AgentStep, run: StepRun) -> dict[str, Any]
 
     found = named_branches(branches, step.workspace.branch, tick.values, slug)
     if not found:
-        return {"status": "no_branch", "branch": _glob(step.workspace.branch, tick.values)}
+        return {"status": "no_branch", "branch": glob_template(step.workspace.branch, tick.values)}
     if len(found) > 1:
         return {"status": "ambiguous", "matches": sorted(branch.name for branch in found)}
     (branch,) = found
@@ -213,7 +212,7 @@ async def _look_up(tick: _Tick, step: AgentStep, run: StepRun) -> dict[str, Any]
     if start is None:
         bases = named_branches(branches, step.workspace.base, tick.values, tick.values.get("slug"))
         if len(bases) != 1:
-            base = ref(_glob(step.workspace.base, tick.values))
+            base = ref(glob_template(step.workspace.base, tick.values))
             return {
                 "status": "lookup_failed",
                 "commit": branch.sha,
@@ -248,7 +247,7 @@ async def _look_up(tick: _Tick, step: AgentStep, run: StepRun) -> dict[str, Any]
         if not item.is_pattern and (path := exact(item.path, tick.values, slug)) is not None
     }
     patterns = [
-        exact(item.path, tick.values, slug) or _glob(item.path, tick.values)
+        exact(item.path, tick.values, slug) or glob_template(item.path, tick.values)
         for item in preview.files
         if item.is_pattern
     ]

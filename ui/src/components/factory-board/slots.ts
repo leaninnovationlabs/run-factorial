@@ -16,7 +16,7 @@ import { type BoardLayout, COLS } from "./layout";
 import {
   appearanceOf,
   DEFAULT_THRESHOLDS,
-  EMPTY,
+  EMPTY_MODE,
   type IssueNode,
   type Mode,
   type Thresholds,
@@ -59,7 +59,7 @@ export function slotsOf(
             laneIndex,
             row,
             col,
-            appearance: EMPTY,
+            appearance: EMPTY_MODE,
             node: null,
           };
         }

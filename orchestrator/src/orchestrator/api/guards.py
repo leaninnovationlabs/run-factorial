@@ -16,7 +16,18 @@ from fastapi.routing import APIRoute
 
 from orchestrator.secrets.store import NAME_RE
 
-__all__ = ["BodyTooLarge", "NoEchoRoute", "capped_body", "refuse_bad_name"]
+__all__ = [
+    "MAX_BODY_BYTES",
+    "BodyTooLarge",
+    "NoEchoRoute",
+    "capped_body",
+    "read_capped_body",
+    "refuse_bad_name",
+]
+
+#: No webhook we act on is remotely this big (GitHub's own cap is 25 MB). Enforced before the body
+#: is buffered: the signature needs the whole body, so the cap is all an anonymous sender meets.
+MAX_BODY_BYTES = 2 * 1024 * 1024
 
 
 class BodyTooLarge(Exception):
@@ -35,6 +46,16 @@ async def capped_body(request: Request, limit: int) -> bytes:
         if len(body) > limit:
             raise BodyTooLarge
     return bytes(body)
+
+
+async def read_capped_body(request: Request, limit: int = MAX_BODY_BYTES) -> bytes:
+    """`capped_body` as a webhook route answers it: 413 past the cap."""
+    try:
+        return await capped_body(request, limit)
+    except BodyTooLarge:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="payload too large"
+        ) from None
 
 
 def refuse_bad_name(name: str, noun: str) -> None:

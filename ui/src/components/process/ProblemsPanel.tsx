@@ -14,10 +14,12 @@
  */
 
 import { useId, useRef, useState } from "react";
+import { plural } from "../../format";
 import { safeGet, safeSet } from "../../storage";
 import { ActionButton, Button, Code, cx, Icon, Pressable, ServerText } from "../ui";
 import type { Notice } from "./EditorMessages";
 import { PaneResizer } from "./explorer/PaneResizer";
+import { fileName } from "./explorer/tree";
 import { ofTone, type Problem, type ProblemTone } from "./problems";
 
 const HEIGHT_KEY = "sf.problemsHeight";
@@ -57,9 +59,6 @@ const TONE_ICON: Record<ProblemTone, { glyph: "status-error" | "status-warning";
   error: { glyph: "status-error", ink: "text-icon-danger" },
   warning: { glyph: "status-warning", ink: "text-icon-warning" },
 };
-
-const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
-const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
 export function ProblemsPanel({
   problems,

@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from orchestrator.api.deps import ApiGitHub, github_for_dependency, read_token_minter_dependency
 from orchestrator.assistant.github_token import Fetch, OrganizationTokens, ReadEntry
 from orchestrator.assistant.toolbox import TurnToolbox
-from orchestrator.db.models import Organization, Project
+from orchestrator.db.models import Project
 from orchestrator.github.client import GitHubClient, ReadToken
 from orchestrator.github.connection import GitHubConnection
 from orchestrator.github.contents import RepoContents
@@ -39,22 +39,16 @@ from tests.api_harness import (
     seed_project,
     seed_ticket,
 )
+from tests.members import new_organization
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
-
-
-async def _organization(session: AsyncSession) -> Organization:
-    organization = Organization(slug=f"org-{uuid4().hex[:12]}", name="Acme", updated_by="test")
-    session.add(organization)
-    await session.flush()
-    return organization
 
 
 async def test_a_token_sees_its_own_organization_and_nothing_else(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
     async with maker() as session:
-        theirs = await _organization(session)
+        theirs = await new_organization(session)
         _, token = await seed_mcp_token(session, organization_id=theirs.id)
         their_project = await seed_project(session, organization_id=theirs.id)
         their_ticket = await seed_ticket(session, their_project, external_key="7")
@@ -105,7 +99,7 @@ async def test_an_assistant_turn_reads_its_conversations_organization(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
     async with maker() as session:
-        theirs = await _organization(session)
+        theirs = await new_organization(session)
         their_project = await seed_project(session, organization_id=theirs.id)
         our_project = await seed_project(session)
         await session.commit()
@@ -132,7 +126,7 @@ class _FakeMint:
 async def test_the_assistants_github_token_covers_one_organizations_repos(
     async_session: AsyncSession,
 ) -> None:
-    theirs = await _organization(async_session)
+    theirs = await new_organization(async_session)
     their_repo = f"acme/{uuid4().hex[:8]}"
     our_repo = f"ours/{uuid4().hex[:8]}"
     await seed_project(async_session, their_repo, organization_id=theirs.id)

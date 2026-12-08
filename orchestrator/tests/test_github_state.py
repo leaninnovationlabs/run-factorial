@@ -19,9 +19,9 @@ from githubkit.response import Response
 from orchestrator.github.client import GitHubClient
 from orchestrator.github.observer import (
     GitHubStateSource,
-    _issue_from_raw,
     _Review,
     _verdicts_from_reviews,
+    issue_from_raw,
 )
 from orchestrator.github.projector import (
     BLOCKED_LABELS,
@@ -135,7 +135,7 @@ async def test_a_repository_source_refuses_an_issue_comment_read() -> None:
 
 
 def test_a_listed_issue_carries_its_number_as_text() -> None:
-    issue = _issue_from_raw(
+    issue = issue_from_raw(
         {"number": 42, "title": "t", "body": None, "state": "open", "labels": [], "assignees": []},
         repo="acme/app",
         listing="test",
@@ -792,25 +792,27 @@ def test_exactly_one_step_label_results() -> None:
 
 
 def test_blocked_and_done_are_additive_status_labels() -> None:
-    blocked = desired_status_labels({"bug"}, step="develop", blocked=True)
+    blocked = desired_status_labels({"bug"}, step="develop", status=LABEL_BLOCKED)
     assert blocked == {"bug", "factorial:develop", LABEL_BLOCKED}
 
-    terminal = desired_status_labels({"adlc:code_gate", "bug"}, done=True)
+    terminal = desired_status_labels({"adlc:code_gate", "bug"}, status=LABEL_DONE)
     assert terminal == {"bug", LABEL_DONE}
 
 
 def test_exit_is_an_additive_status_label_beside_the_step() -> None:
     """`adlc:exit` sits beside `adlc:<step>` the way `blocked` does, so an exited ticket still
     says where it left (decision 29). Any stale status label is dropped like every other."""
-    exited = desired_status_labels({"bug", "adlc:plan", "adlc:blocked"}, step="plan", exited=True)
+    exited = desired_status_labels(
+        {"bug", "adlc:plan", "adlc:blocked"}, step="plan", status=LABEL_EXIT
+    )
     assert exited == {"bug", "factorial:plan", LABEL_EXIT}
 
 
 def test_waiting_is_an_additive_status_label_beside_the_step() -> None:
-    """Without the flag the only route is the generic prefix branch, which reads "waiting" as a
+    """Without the status the only route is the generic prefix branch, which reads "waiting" as a
     step NAME and writes `factorial:waiting` INSTEAD of `factorial:build`: an idle-parked ticket
     would stop saying where it stopped."""
-    waiting = desired_status_labels({"bug", "factorial:build"}, step="build", waiting=True)
+    waiting = desired_status_labels({"bug", "factorial:build"}, step="build", status=LABEL_WAITING)
     assert waiting == {"bug", "factorial:build", LABEL_WAITING}
 
 

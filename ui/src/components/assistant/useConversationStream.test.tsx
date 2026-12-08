@@ -3,7 +3,8 @@
 
 import { act } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { type Mounted, mount, settle } from "../../testDom";
 import { chatItem, chatTurn, type SseBody, sseBody } from "./testFakes";
 import { useConversationStream } from "./useConversationStream";

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { newIdempotencyKey } from "../../api/idempotency";
 import { useRequestConflictFix } from "../../api/queries";
-import type { StepRun } from "../../api/types";
+import type { StepRun } from "../../api/types/tickets";
 import { type ForgeHost, inForgeTerms, pullName } from "../../forge";
 import { CONFLICT_FIX_REFUSALS } from "../activity/words";
 import { Button, ErrorMessage, Lozenge } from "../ui";

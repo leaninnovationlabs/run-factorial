@@ -39,7 +39,8 @@ import { api } from "../../api/client";
 import { keys } from "../../api/keys";
 import { useCan, useOrganizationDetail } from "../../api/organizationQueries";
 import { useRunActivity } from "../../api/queries";
-import type { StepRun, TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
+import type { StepRun } from "../../api/types/tickets";
 import type { ForgeHost } from "../../forge";
 import { runShown } from "../../status";
 import { TerminalTab, TerminalUnavailable } from "../terminal/TerminalTab";
@@ -58,13 +59,15 @@ import {
   Toggle,
 } from "../ui";
 import { useIsPhone } from "../ui/media";
-import type { ActivitySegment, LongContent, Spawn } from "./activity";
 import { EventRow } from "./EventRow";
+import type { LongContent } from "./eventFacts/shared";
 import { ChangeRequestForm, PreviewPane } from "./PreviewPane";
 import { ReviewApproval } from "./ReviewApproval";
 import { RunRuntime } from "./RunRuntime";
 import { useReviewOffer } from "./review";
-import { isLive } from "./runs";
+import type { Spawn } from "./runs";
+import { isRunLive } from "./runs";
+import type { ActivitySegment } from "./segments";
 import { sessionReference, TranscriptBody, transcriptText } from "./Transcript";
 import { outcomeWords } from "./words";
 
@@ -166,7 +169,7 @@ export function OutputDrawer({
   useEffect(() => {
     if (run.id === shownRun.current) return;
     shownRun.current = run.id;
-    if (run.kind === "agent" && isLive(run)) {
+    if (run.kind === "agent" && isRunLive(run)) {
       setOpen((before) =>
         phone ? ["terminal"] : before.includes("terminal") ? before : [...before, "terminal"],
       );
@@ -197,7 +200,7 @@ export function OutputDrawer({
   const { state: approveState } = useReviewOffer(run, approve === "footer", { current });
 
   const runId = run.runtime_run_id;
-  const activity = useRunActivity(run.id, Boolean(runId), isLive(run));
+  const activity = useRunActivity(run.id, Boolean(runId), isRunLive(run));
   const data = activity.data;
   // A run that just finished stops polling: read its turns and outcome once more.
   const { refetch } = activity;
@@ -313,7 +316,7 @@ export function OutputDrawer({
                     <div className="px-5 py-3">
                       <TerminalUnavailable
                         why={
-                          isLive(run)
+                          isRunLive(run)
                             ? "this run has no terminal. Its transcript is under the Transcript switch"
                             : "This step has no terminal."
                         }

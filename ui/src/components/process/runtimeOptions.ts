@@ -1,4 +1,4 @@
-import type { Runtime } from "../../api/types";
+import type { Runtime } from "../../api/types/runtimes";
 
 export function runtimeLabel(runtime: Runtime): string {
   return runtime.name === runtime.slug ? runtime.slug : `${runtime.name} · ${runtime.slug}`;

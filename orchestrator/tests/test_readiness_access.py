@@ -12,10 +12,11 @@ from pydantic import SecretStr
 
 from orchestrator.api.deps import AccessReader, access_reader_for
 from orchestrator.api.readiness import access_item, behind_access
-from orchestrator.api.schemas import ReadinessItem
+from orchestrator.api.schemas.admin import ReadinessItem
 from orchestrator.db.models import Project
-from orchestrator.github.client import AppNotInstalled, GitHubClient, InstallationAccess
+from orchestrator.github.client import GitHubClient, InstallationAccess
 from orchestrator.github.connection import GitHubConnection
+from orchestrator.github.errors import AppNotInstalled
 
 PROJECT = Project(name="p", github_repo="acme/api")
 LABELS = ReadinessItem(key="labels", state="ok", summary="all present")

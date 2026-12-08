@@ -10,7 +10,7 @@
  */
 
 import { type RefObject, useEffect, useId, useRef, useState } from "react";
-import type { ChatConversation } from "../../api/types";
+import type { ChatConversation } from "../../api/types/assistant";
 import { formatRelative } from "../../format";
 import { Button, Icon, IconButton, Popup, Pressable, TextField } from "../ui";
 

@@ -4,12 +4,8 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { holding, MEMBER_PERMISSIONS } from "../../api/organization.fixture";
 import { keys } from "../../api/queries";
-import type {
-  Organization,
-  OrganizationDetail,
-  ProjectListItem,
-  TicketDetail,
-} from "../../api/types";
+import type { Organization, OrganizationDetail, ProjectListItem } from "../../api/types/projects";
+import type { TicketDetail } from "../../api/types/tickets";
 import { PROJECT_ID, project, readyRows } from "../../pages/project.fixture";
 import { byText, click, type Mounted, mount, press } from "../../testDom";
 import { ThemeProvider } from "../../theme";

@@ -33,7 +33,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import logoUrl from "../../../logo.svg";
-import { ApiError } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { useCan } from "../../api/organizationQueries";
 import {
   useAssistantReady,
@@ -44,7 +44,7 @@ import {
   useRenameConversation,
   useSendMessage,
 } from "../../api/queries";
-import type { ChatPointed } from "../../api/types";
+import type { ChatPointed } from "../../api/types/assistant";
 import { Drawer, ErrorMessage, IconButton, SectionMessage } from "../ui";
 import { useIsPhone } from "../ui/media";
 import { AskingAbout, useProjectIdOf } from "./AskingAbout";
@@ -58,7 +58,7 @@ import { TextStepContext } from "./frames";
 import { ItemStream } from "./ItemStream";
 import { ChatProject } from "./items/AssistantText";
 import { MiniWindow } from "./MiniWindow";
-import { isBlank, isLive } from "./useConversationStream";
+import { isBlank, isTurnLive } from "./useConversationStream";
 import { useFileDrop } from "./useFileDrop";
 import { ViewOptions } from "./ViewOptions";
 
@@ -160,7 +160,7 @@ export function AssistantChat({
     refusedAt.conversation === conversationId &&
     (stream.turn?.id ?? 0) <= refusedAt.turn;
   /** The composer's own test: while it holds, the paperclip is unavailable too. */
-  const busy = isLive(stream.turn) || blocked;
+  const busy = isTurnLive(stream.turn) || blocked;
   const isOver = useFileDrop(zone, {
     enabled: !notSetUp && !busy,
     onFiles: (files) => attach.current?.(files),
@@ -168,7 +168,7 @@ export function AssistantChat({
   const overlay = isOver && <DropOverlay />;
   /** A refused Stop is true only while the turn it was for still runs. */
   const stopError =
-    isLive(stream.turn) && cancel.variables === stream.turn.id ? cancel.error : null;
+    isTurnLive(stream.turn) && cancel.variables === stream.turn.id ? cancel.error : null;
 
   function open(id: number | null) {
     scrollTop.current = null;

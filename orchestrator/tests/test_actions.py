@@ -115,11 +115,11 @@ def test_action_registry_is_the_closed_library() -> None:
 
 def test_action_registry_guard_fires_on_disagreement(monkeypatch: pytest.MonkeyPatch) -> None:
     """Mirrors `predicates/library.py`'s own import-time assert: a name declared
-    (`config.models.ACTION_NAMES`) but not implemented (`actions.registry.ACTIONS`) must fail at
-    import, not at dispatch. Proven by actually reloading the module under a patched declaration
-    table, the same drift the two-table discipline exists to catch."""
+    (`config.models.process.ACTION_NAMES`) but not implemented (`actions.registry.ACTIONS`) must
+    fail at import, not at dispatch. Proven by actually reloading the module under a patched
+    declaration table, the same drift the two-table discipline exists to catch."""
     from orchestrator.actions import registry as actions_registry
-    from orchestrator.config import models as config_models
+    from orchestrator.config.models import process as config_models
 
     monkeypatch.setattr(
         config_models, "ACTION_NAMES", frozenset({"fix_the_contract", "ghost_action"})

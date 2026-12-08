@@ -1,7 +1,8 @@
 /** The commit button's gate, and which agents a commit left as stubs: pure, so each clause is
  *  tested against literal inputs. */
 
-import type { Runtime, SelectedFile } from "../../api/types";
+import type { SelectedFile } from "../../api/types/config";
+import type { Runtime } from "../../api/types/runtimes";
 import { isolationOf } from "../runtimes/runtimes";
 
 /**

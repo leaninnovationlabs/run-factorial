@@ -8,26 +8,21 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.db.models import Event, Ticket
-from tests.api_harness import build_app, client_for, make_settings, seed_project, seed_ticket
+from orchestrator.db.models import Ticket
+from tests.api_harness import (
+    build_app,
+    client_for,
+    make_settings,
+    seed_project,
+    seed_ticket,
+    ticket_events,
+)
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
 
 
 async def _reload(session: AsyncSession, ticket_id: int) -> Ticket:
     return (await session.execute(select(Ticket).where(Ticket.id == ticket_id))).scalar_one()
-
-
-async def _events(session: AsyncSession, ticket_id: int) -> list[Event]:
-    return list(
-        (
-            await session.execute(
-                select(Event).where(Event.ticket_id == ticket_id).order_by(Event.id)
-            )
-        )
-        .scalars()
-        .all()
-    )
 
 
 async def _quarantine(session: AsyncSession, ticket: Ticket, *, failures: int = 5) -> None:
@@ -70,7 +65,7 @@ async def test_requeue_records_the_recovery(
         response = await client.post(f"/api/tickets/{ticket.id}/requeue", headers=auth)
 
     assert response.status_code == 202
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert event.type == "ticket_requeued"
     assert event.details == {
         "requested_by": "api-token",
@@ -93,7 +88,7 @@ async def test_requeue_is_refused_unless_the_ticket_is_quarantined(
     reloaded = await _reload(async_session, ticket.id)
     assert reloaded.quarantined_at is None
     assert reloaded.consecutive_failures == 0
-    assert await _events(async_session, ticket.id) == [], "a refusal is not a recovery"
+    assert await ticket_events(async_session, ticket.id) == [], "a refusal is not a recovery"
 
 
 async def test_requeue_404s_an_unknown_ticket(

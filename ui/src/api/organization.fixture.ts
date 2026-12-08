@@ -1,6 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { keys } from "./keys";
-import type { OrganizationDetail } from "./types";
+import type { OrganizationDetail } from "./types/projects";
 
 /** What the built-in roles hold after revision 0037, with 0038's `projects:read`; the API's
  *  `GET /api/roles` is the source. */

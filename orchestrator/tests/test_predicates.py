@@ -21,7 +21,7 @@ from orchestrator.config.conditions import (
     Not,
     PredicateCall,
 )
-from orchestrator.config.models import AgentStep
+from orchestrator.config.models.process import AgentStep
 from orchestrator.github import CHANGE_REQUEST_MARKER
 from orchestrator.github.state import (
     BranchState,

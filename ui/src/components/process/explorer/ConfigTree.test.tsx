@@ -9,7 +9,8 @@
 
 import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { ConfigFile, FileProposal } from "../../../api/types";
+import type { FileProposal } from "../../../api/types/config";
+import type { ConfigFile } from "../../../api/types/requests";
 import { click, hover, mount, settle } from "../../../testDom";
 import type { Problem } from "../problems";
 import { ConfigTree } from "./ConfigTree";

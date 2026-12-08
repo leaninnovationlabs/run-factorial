@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import { click, type Mounted, mount } from "../../../testDom";
-import { FilePane } from "./FilePane";
+import { ConfigFilePane } from "./FilePane";
 
 let view: Mounted | null = null;
 afterEach(async () => {
@@ -17,10 +17,10 @@ afterEach(async () => {
 const button = (name: string) =>
   [...document.querySelectorAll("button")].find((b) => b.textContent === name);
 
-describe("FilePane changes toggle", () => {
+describe("ConfigFilePane changes toggle", () => {
   it("draws the draft as added and removed rows", async () => {
     view = await mount(
-      <FilePane
+      <ConfigFilePane
         file={{ path: ".factorial/agents/a/instructions.md" }}
         body={"one\nTWO\n"}
         original={"one\ntwo\n"}
@@ -37,7 +37,9 @@ describe("FilePane changes toggle", () => {
   });
 
   it("offers no toggle when nothing changed", async () => {
-    view = await mount(<FilePane file={{ path: "x" }} body="same" original="same" stale={false} />);
+    view = await mount(
+      <ConfigFilePane file={{ path: "x" }} body="same" original="same" stale={false} />,
+    );
     expect(button("Changes")).toBeUndefined();
   });
 });

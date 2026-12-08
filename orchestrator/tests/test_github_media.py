@@ -13,24 +13,26 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from orchestrator.github.client import GitHubClient
-from orchestrator.github.media import (
-    NOT_ACCESSIBLE,
+from orchestrator.forge.media import (
     NOT_AN_IMAGE,
-    REMOVED,
     UNEXPECTED_REDIRECT,
     Fetched,
-    GitHubMedia,
     ItemRef,
     MediaLimits,
     MediaRef,
     MediaTransient,
-    SignedUrl,
     Unavailable,
     bare,
+    sniff,
+)
+from orchestrator.github.client import GitHubClient
+from orchestrator.github.media import (
+    NOT_ACCESSIBLE,
+    REMOVED,
+    GitHubMedia,
+    SignedUrl,
     embedded_media,
     media_refs,
-    sniff,
 )
 
 UUID = "1b92ad15-13e5-4ffe-ac3a-b0c19487acfa"

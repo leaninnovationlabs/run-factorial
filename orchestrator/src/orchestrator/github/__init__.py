@@ -1,41 +1,34 @@
-"""GitHub adapter: observe by polling, project state back (design.md §2 decision 1, §3.1)."""
+"""GitHub adapter: observe by polling, project state back (design.md §2 decision 1, §3.1).
+
+- `app_owner`: the account that owns the deployment's GitHub App.
+- `client`: the githubkit client per connection, and the per-run token mint.
+- `connection`: a project's own GitHub credentials and their settings.
+- `contents`: a repository's files read at a pinned commit.
+- `contract`: the contract operations gate 1 runs, on githubkit.
+- `errors`: the refusals of a connection, an App credential or a minted token.
+- `files_pr`: seeding the config branch and committing builder changes to it.
+- `host`: GitHub as a tracker and as a forge, for the registry.
+- `issues`: opening an issue as the App.
+- `media`: images in issue and pull-request text, fetched for a run.
+- `observer`: the polling state source.
+- `pool`: one client per set of GitHub credentials.
+- `private_key`: whether a typed App private key loads quickly.
+- `projector`: writing orchestrator state back to GitHub.
+- `read_token`: the assistant's read-only token.
+- `scopes`: the permission profiles and the granted-equals-requested check.
+- `state`: the observed snapshot types.
+"""
 
 from __future__ import annotations
 
-from orchestrator.github.client import (
-    APP_PERMISSIONS,
-    GH_TOKEN_KEY,
-    PERMISSION_LEVEL_RANK,
-    GitHubClient,
-    InstallationAccess,
-    TokenScopeNotGranted,
-    check_granted,
-    refusal_reason,
-    split_repo,
-)
-from orchestrator.github.contents import (
-    ComparedCommit,
-    ComparedFile,
-    Comparison,
-    ContentsNotFound,
-    DirEntry,
-    MergeProvenance,
-    RepoContents,
-    RepoNotVisible,
-    TreeEntry,
-    TreeTruncated,
-)
+from orchestrator.github.client import GH_TOKEN_KEY, GitHubClient, InstallationAccess
+from orchestrator.github.contents import RepoContents, RepoNotVisible
 from orchestrator.github.contract import GitHubContractOps
-from orchestrator.github.files_pr import (
-    ConfigBranchExists,
-    ConfigBranchMoved,
-    commit_config_files,
-    seed_config_branch,
-)
-from orchestrator.github.media import GitHubMedia, MediaTransient
+from orchestrator.github.errors import TokenScopeNotGranted, refusal_reason, split_repo
+from orchestrator.github.files_pr import commit_config_files, seed_config_branch
+from orchestrator.github.media import GitHubMedia
 from orchestrator.github.observer import (
     BranchProtection,
-    ConfigBranchRules,
     GitHubStateSource,
     config_branch_rules,
     create_repo_label,
@@ -64,6 +57,7 @@ from orchestrator.github.projector import (
     step_from_label,
     step_label,
 )
+from orchestrator.github.scopes import APP_PERMISSIONS, PERMISSION_LEVEL_RANK, check_granted
 from orchestrator.github.state import (
     BranchState,
     CheckRunState,
@@ -95,14 +89,6 @@ __all__ = [
     "BranchProtection",
     "BranchState",
     "CheckRunState",
-    "ComparedCommit",
-    "ComparedFile",
-    "Comparison",
-    "ConfigBranchExists",
-    "ConfigBranchMoved",
-    "ConfigBranchRules",
-    "ContentsNotFound",
-    "DirEntry",
     "GitHubClient",
     "GitHubContractOps",
     "GitHubMedia",
@@ -110,8 +96,6 @@ __all__ = [
     "GitHubStateSource",
     "InstallationAccess",
     "IssueState",
-    "MediaTransient",
-    "MergeProvenance",
     "MergeRefused",
     "PullRequestState",
     "RepoContents",
@@ -120,8 +104,6 @@ __all__ = [
     "SnapshotState",
     "StateSource",
     "TokenScopeNotGranted",
-    "TreeEntry",
-    "TreeTruncated",
     "check_granted",
     "commit_config_files",
     "config_branch_rules",

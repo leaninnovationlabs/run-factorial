@@ -27,7 +27,8 @@ from orchestrator.adapters.registry import (
 from orchestrator.adapters.state import IssueState, Mergeability
 from orchestrator.adapters.webhooks import TrackerWake
 from orchestrator.db.models import Project
-from orchestrator.github.contents import RepoContents, TreeEntry
+from orchestrator.forge.contents import TreeEntry
+from orchestrator.github.contents import RepoContents
 from orchestrator.github.host import GitHubTracker
 from orchestrator.gitlab.client import GitLabError
 from orchestrator.gitlab.host import GitLabForge, GitLabTracker

@@ -55,7 +55,11 @@ from _smoke_common import (
     SCRATCH,
     ScratchRedirect,
     build_scratch,
+    check,
     read_env_key,
+    run_path,
+    squeezed,
+    state_of,
 )
 from pydantic import SecretStr
 
@@ -115,11 +119,6 @@ def adapter() -> ClaudeCliAdapter:
     return ClaudeCliAdapter(local_root=ROOT / "root", cli=_SmokeCli())
 
 
-def check(label: str, ok: bool) -> bool:
-    print(f"{'PASS' if ok else 'FAIL'}  {label}", flush=True)
-    return ok
-
-
 # ------------------------------------------------------------------ mode 3: a session
 
 #: Seconds a turn of the real model may take to reach the prompt again.
@@ -129,14 +128,6 @@ HUMAN_TURN = "Reply with the word ping."
 
 def session_spec(instructions: str, **update: object) -> RunSpec:
     return spec(instructions).model_copy(update={"max_turns": 20, **update})
-
-
-def run_path(run_id: str) -> Path:
-    return ROOT / "root" / "runs" / run_id
-
-
-def state_of(run_id: str) -> dict:
-    return json.loads((run_path(run_id) / "state.json").read_text())
 
 
 def server(a: ClaudeCliAdapter, run_id: str) -> tmux.TmuxServer:
@@ -172,10 +163,6 @@ async def at_prompt(
                 return idle
         await asyncio.sleep(1)
     return None
-
-
-def squeezed(text: str) -> str:
-    return "".join(text.split())
 
 
 async def say(a: ClaudeCliAdapter, run_id: str, text: str) -> None:

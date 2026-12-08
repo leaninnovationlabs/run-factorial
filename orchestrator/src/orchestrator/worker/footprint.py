@@ -15,7 +15,7 @@ from orchestrator.config import AgentStep, GateStep, ProcessConfig
 from orchestrator.config.conditions import iter_calls
 from orchestrator.github.state import BranchState, PullRequestState
 from orchestrator.predicates.globs import matches_ref
-from orchestrator.worker.templates import _glob
+from orchestrator.worker.templates import glob_template
 from orchestrator.worker.tick_context import _Tick
 
 __all__ = ["Footprint", "footprint", "footprint_lines", "remove_footprint"]
@@ -84,13 +84,15 @@ def footprint(
 
     `steps` scopes it to a redo's discard set: a ref the other steps' globs also match stays."""
     discard = [
-        _glob(template, values) for template in _templates(config, steps) if "{ticket}" in template
+        glob_template(template, values)
+        for template in _templates(config, steps)
+        if "{ticket}" in template
     ]
     # Every kept template counts, `{ticket}` or not: it can only keep more, never delete a kept
     # step's branch that a discarded step's `{ticket}` glob also matches.
     keep = (
         [
-            _glob(template, values)
+            glob_template(template, values)
             for template in _templates(config, set(config.step_names) - set(steps))
         ]
         if steps is not None

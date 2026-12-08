@@ -1,7 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { ApiError, api } from "../api/client";
+import { api } from "../api/client";
+import { ApiError } from "../api/http";
 import { keys } from "../api/queries";
 import {
   GITLAB_WEBHOOK_SECRET,

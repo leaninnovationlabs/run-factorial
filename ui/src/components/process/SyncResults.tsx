@@ -1,4 +1,4 @@
-import type { ProcessSync, ProcessSyncResult } from "../../api/types";
+import type { ProcessSync, ProcessSyncResult } from "../../api/types/projects";
 import { shortSha } from "../../format";
 import { Code, Lozenge, SectionMessage } from "../ui";
 

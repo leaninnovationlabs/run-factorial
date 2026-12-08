@@ -28,7 +28,7 @@ export interface BoardPrefs {
   density: number;
 }
 
-export const DEFAULT_PREFS: BoardPrefs = {
+export const DEFAULT_BOARD_PREFS: BoardPrefs = {
   thresholds: DEFAULT_THRESHOLDS,
   density: DEFAULT_DENSITY,
 };
@@ -41,15 +41,15 @@ export const DEFAULT_PREFS: BoardPrefs = {
  * the sizes were renumbered, someone typed one — should cost the reader their node size and not
  * their thresholds.
  */
-export function parsePrefs(raw: string | null | undefined): BoardPrefs {
-  if (!raw) return DEFAULT_PREFS;
+export function parseBoardPrefs(raw: string | null | undefined): BoardPrefs {
+  if (!raw) return DEFAULT_BOARD_PREFS;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return DEFAULT_PREFS;
+    return DEFAULT_BOARD_PREFS;
   }
-  if (typeof parsed !== "object" || parsed === null) return DEFAULT_PREFS;
+  if (typeof parsed !== "object" || parsed === null) return DEFAULT_BOARD_PREFS;
   const stored = parsed as { thresholds?: unknown; density?: unknown };
   return {
     thresholds: parseThresholds(stored.thresholds),
@@ -93,7 +93,7 @@ export function useBoardPrefs(): {
   setThresholds: (next: Thresholds) => void;
   setDensity: (next: number) => void;
 } {
-  const [prefs, setPrefs] = usePersistentState(PREFS_STORAGE_KEY, parsePrefs, serializePrefs);
+  const [prefs, setPrefs] = usePersistentState(PREFS_STORAGE_KEY, parseBoardPrefs, serializePrefs);
   return {
     prefs,
     setThresholds: useCallback(

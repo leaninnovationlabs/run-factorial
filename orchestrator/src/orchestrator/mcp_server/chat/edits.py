@@ -31,7 +31,7 @@ from orchestrator.api.services.refs import resolve_project
 from orchestrator.assistant.proposals import decidable, redraw
 from orchestrator.db.base import JsonDict
 from orchestrator.db.models import ChatConversation, ChatProposal, ChatProposalStatus
-from orchestrator.github.contents import ContentsNotFound
+from orchestrator.forge.contents import ContentsNotFound
 from orchestrator.mcp_server.chat.twins import PRECHECKS, Checked
 from orchestrator.mcp_server.context import ToolContext
 from orchestrator.mcp_server.tools import ALL_TOOLS

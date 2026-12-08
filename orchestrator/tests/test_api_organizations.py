@@ -20,7 +20,6 @@ from orchestrator.api.services.organizations import DEFAULT_ORGANIZATION
 from orchestrator.db.models import (
     ChatConversation,
     McpToken,
-    Organization,
     Runtime,
     RuntimeCredential,
 )
@@ -35,15 +34,9 @@ from tests.api_harness import (
     seed_project,
     seed_ticket,
 )
+from tests.members import new_organization
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
-
-
-async def _organization(session: AsyncSession) -> Organization:
-    organization = Organization(slug=f"org-{uuid4().hex[:12]}", name="Acme", updated_by="test")
-    session.add(organization)
-    await session.commit()
-    return organization
 
 
 def _names(response_json: list[dict[str, object]]) -> set[object]:
@@ -83,7 +76,7 @@ async def test_an_unknown_organization_is_refused_never_defaulted(
 async def test_a_rename_keeps_the_slug_and_records_who_made_it(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session, commit=True)
     renamed = await client.patch(
         f"/api/orgs/{organization.slug}", headers=auth, json={"name": "Acme Corp"}
     )
@@ -104,7 +97,7 @@ async def test_a_project_waits_for_a_runtime_with_a_connected_credential(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
     """Onboarding asks for a runtime first: a project made before one has nothing to run on."""
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session, commit=True)
 
     async def create() -> int:
         response = await client.post(
@@ -136,7 +129,7 @@ async def test_a_project_waits_for_a_runtime_with_a_connected_credential(
 async def test_projects_are_listed_and_created_within_their_organization(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session, commit=True)
     await ensure_ready_runtime(async_session, organization_id=organization.id)
     await ensure_ready_runtime(async_session)
     name = f"web-{uuid4().hex[:8]}"
@@ -193,7 +186,7 @@ async def test_a_collection_has_no_path_without_its_organization(
 async def test_runtimes_are_listed_and_created_within_their_organization(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session, commit=True)
     slug = f"rt-{uuid4().hex[:8]}"
     body = {"slug": slug, "name": "Codex", "type": "codex_api"}
     theirs = await client.post(f"/api/orgs/{organization.slug}/runtimes", headers=auth, json=body)
@@ -211,7 +204,7 @@ async def test_runtimes_are_listed_and_created_within_their_organization(
 async def test_the_factory_board_shows_its_own_organizations_tickets(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session, commit=True)
     theirs = await seed_ticket(
         async_session, await seed_project(async_session, organization_id=organization.id)
     )
@@ -229,7 +222,7 @@ async def test_the_factory_board_shows_its_own_organizations_tickets(
 async def test_mcp_tokens_are_listed_within_their_organization(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session, commit=True)
     label = f"theirs-{uuid4().hex[:8]}"
     async_session.add(
         McpToken(
@@ -259,7 +252,7 @@ async def test_mcp_tokens_are_listed_within_their_organization(
 async def test_conversations_are_listed_within_their_organization(
     client: AsyncClient, auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session, commit=True)
     title = f"theirs-{uuid4().hex[:8]}"
     created = await client.post(
         f"/api/orgs/{organization.slug}/assistant/conversations",
@@ -283,7 +276,7 @@ async def test_conversations_are_listed_within_their_organization(
 async def test_assistant_settings_are_each_organizations_own(
     auth: dict[str, str], async_session: AsyncSession
 ) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session, commit=True)
     url = f"/api/orgs/{organization.slug}/settings/assistant"
     # A settings write must come from the dashboard's origin, as `test_settings_routes` sets it.
     settings = make_settings(auth=AuthSettings(external_url=MCP_BASE))

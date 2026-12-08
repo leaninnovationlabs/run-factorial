@@ -43,7 +43,7 @@ from orchestrator.api.deps import (
     ProtectionReader,
     WorkflowsReader,
 )
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.admin import (
     ProcessSummary,
     ProcessVersionOut,
     ReadinessCheck,
@@ -93,14 +93,11 @@ from orchestrator.factorial.runtimes import (
     template_of,
 )
 from orchestrator.factorial.sandbox_team import managed_gap, sandbox_team
-from orchestrator.github import GH_TOKEN_KEY, BranchProtection, ConfigBranchRules
-from orchestrator.github.client import (
-    AppNotInstalled,
-    InstallationAccess,
-    NotTheAppOwners,
-    RepositoryNotProven,
-)
+from orchestrator.forge.config_branch import ConfigBranchRules
+from orchestrator.github import GH_TOKEN_KEY, BranchProtection
+from orchestrator.github.client import InstallationAccess
 from orchestrator.github.connection import github_bag, has_connection, shared_app_missing
+from orchestrator.github.errors import AppNotInstalled, NotTheAppOwners, RepositoryNotProven
 from orchestrator.github.state import AsyncKeyedMemo
 from orchestrator.predicates.globs import matches_ref
 from orchestrator.secrets import store

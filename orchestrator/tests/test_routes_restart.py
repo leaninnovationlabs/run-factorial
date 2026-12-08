@@ -12,13 +12,11 @@ import pytest
 from fastapi import FastAPI
 from githubkit.exception import RequestFailed
 from githubkit.response import Response
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.api import deps
 from orchestrator.api.sessions import SESSION_COOKIE, mint_session
 from orchestrator.db.models import (
-    Event,
     ProcessVersion,
     Project,
     StepKind,
@@ -47,6 +45,7 @@ from tests.api_harness import (
     seed_lane_head,
     seed_project,
     seed_ticket,
+    ticket_events,
 )
 from tests.members import ensure_member
 from tests.reconcile_world import _process
@@ -88,18 +87,6 @@ async def _retire(session: AsyncSession, ticket: Ticket) -> None:
     await session.flush()
 
 
-async def _events(session: AsyncSession, ticket_id: int) -> list[Event]:
-    return list(
-        (
-            await session.execute(
-                select(Event).where(Event.ticket_id == ticket_id).order_by(Event.id)
-            )
-        )
-        .scalars()
-        .all()
-    )
-
-
 def _add_run(session: AsyncSession, ticket: Ticket, attempt: int, status: str) -> None:
     session.add(
         StepRun(
@@ -134,7 +121,7 @@ async def test_restart_is_a_request_naming_the_lane_head(
     assert response.status_code == 202
     # No worker behind this API, so the pass the request woke never lands.
     assert response.json() == {"status": "requested", "landed": False}
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert event.type == "restart_requested"
     assert event.step_run_id is None
     assert event.details == {
@@ -164,7 +151,7 @@ async def test_a_signed_in_person_restarts_with_no_body_as_themselves(
         )
 
     assert response.status_code == 202
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert (event.details["requested_by"], event.details["requested_via"]) == (EMAIL, "dashboard")
     assert event.details["target_process_version_id"] == head.id
 
@@ -181,7 +168,7 @@ async def test_a_second_request_while_one_is_unanswered_records_nothing(
     assert (first.status_code, second.status_code) == (202, 202)
     assert first.json()["status"] == "requested"
     assert second.json() == {"status": "pending", "landed": False}
-    assert [event.type for event in await _events(async_session, ticket.id)] == [
+    assert [event.type for event in await ticket_events(async_session, ticket.id)] == [
         "restart_requested"
     ]
 
@@ -198,7 +185,7 @@ async def test_allow_current_pin_restarts_a_ticket_already_on_the_head(
         )
 
     assert response.status_code == 202
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert event.details["target_process_version_id"] == ticket.process_version_id
     assert event.details["target_sha"] == PINNED_SHA
     assert event.details["allow_current_pin"] is True
@@ -216,7 +203,7 @@ async def test_a_request_that_accepts_merged_work_says_so(
         )
 
     assert response.status_code == 202
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert event.details["allow_merged"] is True
 
 
@@ -231,7 +218,7 @@ async def test_allow_current_pin_changes_nothing_on_a_ticket_that_is_behind(
         )
 
     assert response.status_code == 202
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert event.details["target_process_version_id"] == head.id
 
 
@@ -290,7 +277,7 @@ async def test_restart_is_refused_where_it_cannot_be_honoured(
     assert response.status_code == 409
     assert response.json()["code"] == code
     assert says in response.json()["detail"]
-    assert await _events(async_session, ticket.id) == []
+    assert await ticket_events(async_session, ticket.id) == []
 
 
 # --------------------------------------------------------------------------------- the preview

@@ -13,7 +13,7 @@
  */
 
 import { useBoard, usePendingIssues, useTickets } from "../api/queries";
-import type { TicketStatus } from "../api/types";
+import type { TicketStatus } from "../api/types/tickets";
 import { LayoutToggle, useLayout } from "../components/LayoutToggle";
 import { ProjectPageState, useProjectRoute } from "../components/project";
 import { AdmissionTable } from "../components/tickets/AdmissionTable";

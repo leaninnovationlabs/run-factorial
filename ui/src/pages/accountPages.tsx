@@ -8,12 +8,13 @@
  * basename and fixed for a page's life (`org.tsx`).
  */
 
-import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useState } from "react";
 import { useLocation, useParams } from "react-router-dom";
-import { ApiError, api } from "../api/client";
+import { api } from "../api/client";
+import { ApiError } from "../api/http";
 import {
   useAuthProviders,
+  useInvitePreview,
   useMultiOrg,
   useOrganizations,
   useRoles,
@@ -425,11 +426,7 @@ export function JoinPage() {
 export function InvitePage() {
   const { token = "" } = useParams();
   const { sessionEmail, signOut } = useAuth();
-  const preview = useQuery({
-    queryKey: ["invite", token],
-    queryFn: () => api.previewInvite(token),
-    retry: false,
-  });
+  const preview = useInvitePreview(token);
   const roles = useRoles();
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);

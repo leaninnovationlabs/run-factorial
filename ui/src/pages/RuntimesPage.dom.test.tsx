@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import { holding } from "../api/organization.fixture";
 import { keys } from "../api/queries";
-import type { Runtime } from "../api/types";
+import type { Runtime } from "../api/types/runtimes";
 import { RuntimeActions } from "../components/runtimes/RuntimeDetail";
 import { byText, click, type Mounted, mount, settle } from "../testDom";
 import { RuntimePage } from "./RuntimePage";

@@ -27,7 +27,7 @@ import {
   useRevokeInvite,
   useRoles,
 } from "../api/organizationQueries";
-import type { Invite, Member, Permission, Role } from "../api/types";
+import type { Invite, Member, Permission, Role } from "../api/types/projects";
 import { useAuth } from "../auth";
 import { InviteLink } from "../components/account/InviteLink";
 import {

@@ -7,7 +7,7 @@
 import { Navigate, useSearchParams } from "react-router-dom";
 import { useCan } from "../api/organizationQueries";
 import { useBoard } from "../api/queries";
-import type { ProjectSpend } from "../api/types";
+import type { ProjectSpend } from "../api/types/tickets";
 import { AdmissionLozenge } from "../components/configuration/AdmissionLozenge";
 import { RepoLink } from "../components/configuration/RepoLink";
 import { blockingRows, ROW_TITLES } from "../components/configuration/readiness";

@@ -57,6 +57,7 @@ from orchestrator.api import chat_stream
 from orchestrator.api.access import Grant, GrantDep, needs, require_dashboard_origin
 from orchestrator.api.auth import PrincipalDep, require_bearer
 from orchestrator.api.deps import (
+    NO_STORE,
     GitHubForDep,
     GitHubProxyHttpDep,
     GitLabProxyHttpDep,
@@ -65,7 +66,7 @@ from orchestrator.api.deps import (
     SessionDep,
     SettingsDep,
 )
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.assistant import (
     ChatConversationIn,
     ChatConversationOut,
     ChatConversationPatch,
@@ -110,12 +111,10 @@ from orchestrator.db.models import (
     intake_repo,
 )
 from orchestrator.db.session import SessionScope, session_scope
-from orchestrator.github.client import (
-    MAX_TOKEN_REPOS,
-    GitHubClient,
-    split_repo,
-)
+from orchestrator.github.client import GitHubClient
 from orchestrator.github.connection import connection_for_project, github_repos
+from orchestrator.github.errors import split_repo
+from orchestrator.github.scopes import MAX_TOKEN_REPOS
 from orchestrator.gitlab.project_client import settings_for_project
 from orchestrator.mcp_server.chat import edits
 from orchestrator.mcp_server.chat.twins import ProposalOut
@@ -557,7 +556,7 @@ async def turn_credential(
     """The organization's stored credential for the backend and auth mode a turn will run, or
     the deployment's lent Claude key for the managed mode. Settings switched since the turn read
     them answer 409, so a credential stored for one mode never runs another."""
-    response.headers["Cache-Control"] = "no-store"
+    response.headers.update(NO_STORE)
     lent = settings.model.managed.anthropic_api_key
     assistant = await svc.load_assistant_settings(
         session, organization.id, managed_key=lent is not None
@@ -633,7 +632,7 @@ async def github_token(
     and owner, over every repo a chat tool in it may read and none of another organization's.
     One App and owner's refusal costs only that group's entries, one project's unreadable
     connection only that project's."""
-    response.headers["Cache-Control"] = "no-store"
+    response.headers.update(NO_STORE)
     entries: list[GitHubTokenOut] = []
     refusals: list[str] = []
     # (the pooled client, so one App's credentials; owner) -> lower-cased repo -> repo, and the

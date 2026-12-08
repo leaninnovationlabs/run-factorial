@@ -9,7 +9,7 @@
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import type { TicketStepCosts } from "../../api/types";
+import type { TicketStepCosts } from "../../api/types/tickets";
 import { dashboard } from "./dashboard.fixture";
 import { partsOf, StepCosts } from "./StepCosts";
 

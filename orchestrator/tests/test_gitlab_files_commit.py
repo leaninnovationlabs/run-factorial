@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from orchestrator.github.files_pr import ConfigBranchExists
+from orchestrator.forge.config_branch import ConfigBranchExists
 from orchestrator.gitlab.files_commit import (
     _EMPTY_README,
     commit_config_files,

@@ -1,5 +1,5 @@
 """Template values: a ticket's own, then against observed state `{slug}` carry-forward,
-predicate-derived expected artifacts, and the globbed matchers (`_glob`, `_find_pr`,
+predicate-derived expected artifacts, and the globbed matchers (`glob_template`, `find_pr`,
 `_pr_values`) the orchestrator's own lookups use. See reconcile.py's module docstring for the
 tick's rules."""
 
@@ -33,9 +33,7 @@ from orchestrator.db.models import (
     Ticket,
     current_runs,
 )
-from orchestrator.github import (
-    PullRequestState,
-)
+from orchestrator.github import PullRequestState
 from orchestrator.predicates.globs import matches_ref
 from orchestrator.worker.tick_context import _observed, _Tick
 from runtime.contract import (
@@ -117,7 +115,7 @@ def _slug_between(name: str, shape: tuple[str, str]) -> str | None:
     return name[len(prefix) : end] or None
 
 
-async def _resolve_slug(
+async def resolve_slug(
     session: AsyncSession, ticket: Ticket, config: ProcessConfig, values: Mapping[str, str]
 ) -> str | None:
     """The observed slug as a template value — read per tick from durable rows, never cached
@@ -281,7 +279,7 @@ def _derive_selector(call: PredicateCall, values: Mapping[str, str]) -> dict[str
             return None
 
 
-def _glob(template: str, values: Mapping[str, str]) -> str:
+def glob_template(template: str, values: Mapping[str, str]) -> str:
     """Expand a template into a MATCHER: `{slug}` becomes `*`, and stays `*` even once a slug has
     been resolved.
 
@@ -295,7 +293,7 @@ def _glob(template: str, values: Mapping[str, str]) -> str:
     return expand(template, _without_slug(values)).replace("{slug}", "*")
 
 
-def _find_pr(
+def find_pr(
     pull_requests: Sequence[PullRequestState], head: str, base: str
 ) -> PullRequestState | None:
     matches = [
@@ -310,10 +308,10 @@ def _find_pr(
 
 
 async def _pr_for(tick: _Tick, ref: PrRef, *, what: str) -> PullRequestState | None:
-    return _find_pr(
+    return find_pr(
         await _observed(tick.source.pull_requests(), what=what),
-        _glob(ref.head, tick.values),
-        _glob(ref.base, tick.values),
+        glob_template(ref.head, tick.values),
+        glob_template(ref.base, tick.values),
     )
 
 
@@ -329,8 +327,8 @@ async def _pr_values(
     listing happens on that path at all.
     """
     if pull_request is None and branch_template is not None:
-        head = _glob(branch_template, tick.values)
-        pull_request = _find_pr(
+        head = glob_template(branch_template, tick.values)
+        pull_request = find_pr(
             await _observed(tick.source.pull_requests(), what="pr_url lookup"), head, "*"
         )
     return {} if pull_request is None else {"pr_url": pull_request.url}

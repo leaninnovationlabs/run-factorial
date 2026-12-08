@@ -5,7 +5,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { App } from "./App";
-import { setOrganization } from "./api/client";
+import { setOrganization } from "./api/http";
 import { AuthProvider, expireSession } from "./auth";
 import { basename, DEFAULT_ORG, enter, OrgProvider, rememberedOrganization } from "./org";
 import { APP_PREFIX } from "./prefix";

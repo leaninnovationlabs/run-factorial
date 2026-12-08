@@ -30,16 +30,9 @@ from typing import Any, Final
 import yaml
 from pydantic import ValidationError
 
-from orchestrator.config.models import (
-    AgentManifest,
-    AgentStep,
-    ConfigLoc,
-    GraphProblems,
-    McpJsonFile,
-    McpRefs,
-    McpServerManifest,
-    ProcessConfig,
-)
+from orchestrator.config.models.agent import AgentManifest
+from orchestrator.config.models.mcp import McpJsonFile, McpRefs, McpServerManifest
+from orchestrator.config.models.process import AgentStep, ConfigLoc, GraphProblems, ProcessConfig
 
 #: The legacy single-process layout. Still read, for ever; never written again.
 PROCESS_FILE = "process.yaml"

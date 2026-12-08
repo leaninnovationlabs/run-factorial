@@ -37,6 +37,7 @@ from orchestrator.secrets import store
 from orchestrator.secrets.crypto import DecryptionError
 from orchestrator.settings import GitHubAppSettings, ManagedSandbox
 from orchestrator.worker import agent_steps as agent_steps_module
+from orchestrator.worker import run_spec as run_spec_module
 from orchestrator.worker import runtime_adapters as runtime_adapters_module
 from orchestrator.worker.context import HOST_REFUSED, SessionPolicy, production_deps
 from orchestrator.worker.inputs import run_secrets
@@ -606,7 +607,7 @@ async def test_an_e2b_key_that_does_not_decrypt_fails_the_attempt_permanently(
     async def undecryptable(*_: object) -> SecretStr:
         raise DecryptionError("the blob did not authenticate")
 
-    monkeypatch.setattr(agent_steps_module, "workspace_key", undecryptable)
+    monkeypatch.setattr(run_spec_module, "workspace_key", undecryptable)
     world, adapter, slug = await _codex_world(maker, rt="codex_api")
     await _on_e2b(world, slug, permit=True, template="factorial-codex-0-159-0:pin")
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useProcessVersionRaw } from "../../api/queries";
-import type { ProjectDetail } from "../../api/types";
+import type { ProjectDetail } from "../../api/types/projects";
 import { clearDraft, readDraft, resolveSeed, writeDraft } from "./processDraft";
 
 /** The editor's text: seeded once from what the lane runs or a surviving draft, and kept as a

@@ -33,7 +33,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.adapters.registry import project_forge
-from orchestrator.api.schemas import RepositorySearchIn, RepositorySearchOut, RepositorySearchRow
+from orchestrator.api.schemas.admin import (
+    RepositorySearchIn,
+    RepositorySearchOut,
+    RepositorySearchRow,
+)
 from orchestrator.api.services.errors import (
     Conflict,
     Invalid,
@@ -51,7 +55,6 @@ from orchestrator.forge.hosts import (
     check_project_github,
     checked_github_host,
 )
-from orchestrator.github.client import check_granted
 from orchestrator.github.connection import (
     GitHubConnection,
     connection_for_project,
@@ -59,6 +62,7 @@ from orchestrator.github.connection import (
     github_bag,
 )
 from orchestrator.github.private_key import private_key_problem
+from orchestrator.github.scopes import check_granted
 from orchestrator.gitlab.client import tls_verify as gitlab_tls_verify
 from orchestrator.gitlab.project_client import gitlab_bag, settings_for_project
 from orchestrator.secrets.crypto import DecryptionError

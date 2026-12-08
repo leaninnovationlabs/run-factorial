@@ -33,7 +33,7 @@ from typing import Any, Literal, get_args
 import yaml
 
 from orchestrator.config.loader import MCP_JSON_EXAMPLE
-from orchestrator.config.models import ProcessConfig
+from orchestrator.config.models.process import ProcessConfig
 from orchestrator.config.scaffold.facts import MARKERS, is_stacked, stub_reason
 
 __all__ = [

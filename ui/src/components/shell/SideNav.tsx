@@ -28,7 +28,7 @@ import logoUrl from "../../../logo.svg";
 import { useOrganizationDetail } from "../../api/organizationQueries";
 import { useVersion } from "../../api/versionQueries";
 import { DOCS } from "../../docs";
-import { usePersistentState } from "../../storage";
+import { parseFlag, serializeFlag, usePersistentState } from "../../storage";
 import { type ThemeChoice, useTheme } from "../../theme";
 import { ASSISTANT_PATH } from "../assistant/AssistantProvider";
 import { ProjectNav, ProjectSwitcher, useProjectPlace } from "../project";
@@ -94,9 +94,6 @@ const THEME_CHOICES: { value: ThemeChoice; label: string; glyph: Glyph }[] = [
 
 export const SETTINGS_OPEN_KEY = "sf-ui:nav-settings-open";
 const SETTINGS_GROUP_ID = "nav-settings-pages";
-// Module-level, so the setter `usePersistentState` returns keeps its identity across renders.
-const parseFlag = (stored: string | null) => stored === "1";
-const serializeFlag = (on: boolean) => (on ? "1" : "0");
 
 /** Whether an item names the page at `pathname`: its own path, or any path under one it claims.
  *  `/projects-archive` is not under `/projects`. */

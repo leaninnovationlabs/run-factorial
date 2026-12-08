@@ -12,10 +12,7 @@ from orchestrator.db.models import (
     ProcessVersion,
     StepRunStatus,
 )
-from orchestrator.github import (
-    BranchState,
-    PullRequestState,
-)
+from orchestrator.github import BranchState, PullRequestState
 from orchestrator.github.state import CommentState, ReviewVerdict
 from runtime.contract import (
     Artifact,
@@ -233,7 +230,7 @@ async def test_plan_rework_reaches_spec_gate_again(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
     """The plan-side loop: `spec_gate` rejects, `plan` reworks (attempt 2, `workspace.branch`
-    CONCRETE via `_resolve_slug` — one candidate on record from attempt 1's own delivered
+    CONCRETE via `resolve_slug` — one candidate on record from attempt 1's own delivered
     branch), re-delivers, and `spec_gate` reopens. `_process()`'s own `plan` precondition
     (`ticket_has_assignee()` only) is the real sample's own shape."""
     world = await _build_world(maker)
@@ -284,7 +281,7 @@ async def test_build_rework_reaches_test_and_code_gate_again(
 ) -> None:
     """With the sample's `not: branch_exists(...)` guard retired, a rejected `code_gate`
     (`onReject.rerunStep: build`) actually reaches `test` and `code_gate` again — build reworks
-    on the SAME concrete branch (`_resolve_slug`), exactly what the agents' Revision sections
+    on the SAME concrete branch (`resolve_slug`), exactly what the agents' Revision sections
     (triggered by the `pr_review_comments` input) already handle.
 
     The rejection is a `request_changes` review, not a dashboard change request (the realistic
@@ -315,7 +312,7 @@ async def test_build_rework_reaches_test_and_code_gate_again(
 
     # build attempt 1: spawns, delivers, advances to "test". `{slug}` is ALREADY concrete here —
     # `plan`'s own delivered artifact ("spec/12-widget") is the ticket's one candidate on record
-    # the moment build's first tick runs (`_resolve_slug` reads across every step, not just
+    # the moment build's first tick runs (`resolve_slug` reads across every step, not just
     # build's own history).
     await run_tick(world)  # build attempt 1 spawns
     assert world.adapter.spawns[-1].workspace.branch == "impl/12-widget"
@@ -440,7 +437,7 @@ async def test_the_worker_never_approves_by_itself(world: World) -> None:
 async def test_gate_reject_inputs_reach_the_rework_attempts_run_spec(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """`GateReject.inputs` (config/models.py:211) declared `pr_review_comments`: the rework
+    """`GateReject.inputs` (config/models/process.py) declared `pr_review_comments`: the rework
     attempt's `RunSpec.inputs` carries the owner's own conversation on the now-rejected PR. This
     scenario (a dashboard change request, no review at all) proves the owner half in isolation;
     the reviewer's own review-body text — the second trust anchor — is proved separately

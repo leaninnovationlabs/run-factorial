@@ -7,7 +7,7 @@
  * two just because it is falsy.
  */
 
-import type { LabelSpec } from "../../api/types";
+import type { LabelSpec } from "../../api/types/requests";
 
 /**
  * `missing` is the default because it is the only view that asks the reader for anything. The

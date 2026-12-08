@@ -1,4 +1,4 @@
-import type { RefreshResult } from "../../api/types";
+import type { RefreshResult } from "../../api/types/tickets";
 import { formatClock } from "../../format";
 
 /**

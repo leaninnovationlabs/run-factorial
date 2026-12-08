@@ -47,6 +47,9 @@ select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "RUF"]
 [tool.ruff.lint.per-file-ignores]
 # A live smoke drives one run and waits on it, so a blocking git or gh call blocks nothing else.
 "scripts/smoke/*.py" = ["ASYNC221"]
+# Wire models subclass `common._Out`, a pydantic model ruff cannot see across modules; pydantic
+# copies each mutable default per instance.
+"orchestrator/src/orchestrator/api/schemas/*.py" = ["RUF012"]
 
 [tool.ruff.lint.flake8-bugbear]
 # A tool's `tc: ToolContext = Depends(tool_context)`: FastMCP resolves it per call, as FastAPI's
@@ -68,10 +71,8 @@ testpaths = ["orchestrator/tests", "runtime/tests"]
 addopts = "--import-mode=importlib -n 4 --dist loadfile"
 # Shared helpers of the runtime tests (`host_session_support.py`), importable by name.
 pythonpath = ["runtime/tests"]
-# `conformance.py` (runtime/tests) is the shared adapter conformance battery: a module of
-# `test_*` functions parametrized over adapters, deliberately not named `test_*.py` itself
-# (it is a battery every adapter's suite runs, not one adapter's own tests) — it still needs
-# collecting explicitly, since pytest's default python_files glob would otherwise skip it.
+# runtime/tests/conformance.py is the battery every adapter suite runs, not one adapter's tests,
+# so it is not test_*.py; collect it by name.
 python_files = ["test_*.py", "conformance.py"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"

@@ -8,9 +8,9 @@
 
 import type { UseQueryResult } from "@tanstack/react-query";
 import { useParams } from "react-router-dom";
-import { isNotFound } from "../../api/client";
+import { isNotFound } from "../../api/http";
 import { useProject } from "../../api/queries";
-import type { ProjectDetail } from "../../api/types";
+import type { ProjectDetail } from "../../api/types/projects";
 import { EmptyState, ErrorMessage, LinkButton, PageHeader } from "../ui";
 
 export function useProjectRoute(): {

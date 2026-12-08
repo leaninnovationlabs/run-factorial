@@ -181,13 +181,24 @@ class StepRunStatus(StrEnum):
     APPROVED = "approved"
     REJECTED = "rejected"
     #: A human stopped this run to redirect it. Deliberately NOT in
-    #: `worker.tick_context._FAILED_STATUSES` (decision 26): a failure is retried, an interrupt
+    #: `FAILED_STATUSES` below (decision 26): a failure is retried, an interrupt
     #: parks its ticket until a human releases it. The run's workspace is kept so the session can be
     #: resumed rather than redone.
     INTERRUPTED = "interrupted"
     #: A session alive at its prompt (decision 56): live like RUNNING, but the worker
     #: decides whether its session is finished or waits for a human.
     IDLE = "idle"
+
+
+#: Agent-run statuses that the retry/escalate path consumes.
+#:
+#: `INTERRUPTED` is deliberately absent. A human who stopped a run to redirect it has not
+#: experienced a failure the step should recover from, and retrying ten minutes later is the
+#: precise opposite of what they asked for (decision 26). An interrupted run parks its ticket
+#: instead, and a human releases it.
+FAILED_STATUSES: Final = frozenset(
+    {StepRunStatus.FAILED, StepRunStatus.TIMEOUT, StepRunStatus.CANCELLED}
+)
 
 
 class CostSource(StrEnum):

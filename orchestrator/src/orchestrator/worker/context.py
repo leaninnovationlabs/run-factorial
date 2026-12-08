@@ -49,6 +49,7 @@ from orchestrator.adapters.registry import (
 from orchestrator.db.models import Project, Runtime, StepRun
 from orchestrator.factorial import AgentPins, RepoConfigSource, ResolvedAgent, resolve_agent
 from orchestrator.factorial.runtimes import row_registry_kind
+from orchestrator.forge.contents import Comparison, TreeEntry
 from orchestrator.github import (
     GitHubClient,
     GitHubContractOps,
@@ -57,10 +58,8 @@ from orchestrator.github import (
     GitHubStateSource,
     RepoContents,
     StateSource,
-    TreeEntry,
 )
 from orchestrator.github.connection import project_bot_login
-from orchestrator.github.contents import Comparison
 from orchestrator.github.observer import RepoListings
 from orchestrator.github.pool import pool
 from orchestrator.github.state import Mergeability
@@ -205,7 +204,7 @@ class _Resolved:
 
 
 @dataclass(slots=True)
-class _Tick:
+class _TickGitHubCache:
     projects: dict[int, _Resolved] = field(default_factory=dict)
     listings: RepoListings = field(default_factory=RepoListings)
     #: Set when the tick ends. A task started inside it, such as a run's supervisor, keeps this
@@ -213,13 +212,13 @@ class _Tick:
     closed: bool = False
 
 
-_this_tick: ContextVar[_Tick | None] = ContextVar("github_this_tick", default=None)
+_this_tick: ContextVar[_TickGitHubCache | None] = ContextVar("github_this_tick", default=None)
 
 
 @contextmanager
 def github_once_per_tick() -> Iterator[None]:
     """Within it, each project's GitHub is resolved once. Tasks started inside share it."""
-    tick = _Tick()
+    tick = _TickGitHubCache()
     token = _this_tick.set(tick)
     try:
         yield

@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.schemas import EgressMenuOut
+from orchestrator.api.schemas.admin import EgressMenuOut
 from orchestrator.db.models import EgressHost
 
 

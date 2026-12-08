@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import type { ActivityTurn } from "../../api/types";
+import type { ActivityTurn } from "../../api/types/requests";
 import { chatCalls, foldTurns, sessionReference, transcriptText } from "./Transcript";
 
 const RUN_ID = "157-plan-agent-ef368a05";

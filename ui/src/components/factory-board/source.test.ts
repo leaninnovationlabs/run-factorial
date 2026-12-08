@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { OverviewResponse } from "../../api/types";
+import type { OverviewResponse } from "../../api/types/tickets";
 import { laneOf } from "./model";
 import { toBoard } from "./source";
 

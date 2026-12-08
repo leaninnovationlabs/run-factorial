@@ -17,7 +17,7 @@
 
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useApproveProposal, useDeclineProposal } from "../../../api/queries";
-import type { ProposalPayload, ProposalStatus } from "../../../api/types";
+import type { ProposalPayload, ProposalStatus } from "../../../api/types/assistant";
 import { useAuth } from "../../../auth";
 import type { Role } from "../../../status";
 import { ActionError, Button, DiffBlock, Lozenge, RelativeTime } from "../../ui";

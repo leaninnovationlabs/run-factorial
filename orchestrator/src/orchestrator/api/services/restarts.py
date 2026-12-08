@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from orchestrator.adapters.keys import KeyGrammar
 from orchestrator.adapters.registry import key_grammar, project_people, tracker_kind_for
 from orchestrator.api.deps import RepoReader
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.tickets import (
     PinOut,
     RestartBlockerOut,
     RestartPreviewOut,

@@ -13,7 +13,7 @@ import pytest
 
 from orchestrator.config import ConfigError, ProcessConfig, parse_process
 from orchestrator.factorial.probe import agent_gaps, resolve_agents
-from orchestrator.github import ContentsNotFound
+from orchestrator.forge.contents import ContentsNotFound
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 

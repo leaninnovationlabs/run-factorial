@@ -28,17 +28,6 @@ export function formatDay(isoDate: string): string {
   return DAY.format(new Date(`${isoDate}T00:00:00Z`));
 }
 
-const TIME_OF_DAY = new Intl.DateTimeFormat(undefined, {
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-});
-
-/** `14:32`, the reader's clock to the minute, for an "as of" beside a figure. */
-export function formatTimeOfDay(iso: string): string {
-  return TIME_OF_DAY.format(new Date(iso));
-}
-
 const UNITS: [limit: number, seconds: number, name: Intl.RelativeTimeFormatUnit][] = [
   [60, 1, "second"],
   [3600, 60, "minute"],
@@ -222,19 +211,24 @@ export function plural(count: number, one: string, many = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
+const WEEKDAY_UTC = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "UTC" });
+const MONTH_DAY_UTC_EN = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+
 /** "Monday, 00:00 UTC": when a week's hours reset. The reset is a UTC midnight, so its day is read
  *  in UTC: in the reader's zone it can be Sunday. Null for anything that is not a time. */
 export function resetText(iso: unknown): string | null {
   if (typeof iso !== "string" || !Number.isFinite(Date.parse(iso))) return null;
-  const day = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "UTC" });
-  return `${day.format(new Date(iso))}, 00:00 UTC`;
+  return `${WEEKDAY_UTC.format(new Date(iso))}, 00:00 UTC`;
 }
 
 /** "Jan 1, 00:00 UTC": when a month's managed credit resets, read in UTC like `resetText`. */
 export function monthResetText(iso: unknown): string | null {
   if (typeof iso !== "string" || !Number.isFinite(Date.parse(iso))) return null;
-  const day = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-  return `${day.format(new Date(iso))}, 00:00 UTC`;
+  return `${MONTH_DAY_UTC_EN.format(new Date(iso))}, 00:00 UTC`;
 }
 
 /** `resetText` with its date, for a record read long after: "Monday, 2026-11-30 00:00 UTC". */

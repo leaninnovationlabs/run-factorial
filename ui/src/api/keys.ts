@@ -6,11 +6,15 @@
  * exception (`processVersion` below).
  */
 
-import { ApiError } from "./client";
-import type { Span, TicketStatus } from "./types";
+import { ApiError } from "./http";
+import type { Span, TicketStatus } from "./types/tickets";
 
 /** Live views. The reconciliation loop ticks every 30s by default. */
 export const LIVE_MS = 10_000;
+
+/** The prefix of every status and openOnly variant of a project's ticket list. */
+const projectTickets = (id: number) => ["projects", id, "tickets"] as const;
+const projectDashboard = (id: number) => ["projects", id, "dashboard"] as const;
 
 export const keys = {
   /** Every organization, for the shell's check of the URL's slug and the name in the top bar. */
@@ -23,6 +27,8 @@ export const keys = {
   permissions: ["permissions"] as const,
   members: ["members"] as const,
   invites: ["invites"] as const,
+  /** Singular on purpose: outside `invites`' prefix. */
+  invitePreview: (token: string) => ["invite", token] as const,
   projects: ["projects"] as const,
   /** The Projects page's sums. Outside the list's key on purpose: the list polls and is
    *  invalidated by every project write, and the sums are read once (`useProjectsUsage`). */
@@ -35,12 +41,14 @@ export const keys = {
   unknownHead: (id: number) => ["projects", id, "unknown-head"] as const,
   projectReadiness: (id: number) => ["projects", id, "readiness"] as const,
   pendingIssues: (id: number) => ["projects", id, "pending"] as const,
+  projectTickets,
   tickets: (id: number, status?: TicketStatus, openOnly?: boolean) =>
-    ["projects", id, "tickets", status ?? "all", openOnly ?? false] as const,
+    [...projectTickets(id), status ?? "all", openOnly ?? false] as const,
   board: (id: number) => ["projects", id, "board"] as const,
   /** By span, so a switch back to one the cache holds draws at once; under the project's prefix,
    *  so activating or syncing the project drops it with the rest. */
-  dashboard: (id: number, span: Span) => ["projects", id, "dashboard", span] as const,
+  projectDashboard,
+  dashboard: (id: number, span: Span) => [...projectDashboard(id), span] as const,
   /** Derived from the pinned config, so a sync that pins a new version changes it — and clears a
    *  cached "no config yet" 409. */
   projectLabels: (id: number) => ["projects", id, "labels"] as const,

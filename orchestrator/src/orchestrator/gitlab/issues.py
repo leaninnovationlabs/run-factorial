@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 
-from orchestrator.adapters.bindings import MarkerUnconfirmed, marker_line
+from orchestrator.adapters.bindings import MarkerUnconfirmed, last_line, marker_line
 from orchestrator.adapters.state import IssueState
 from orchestrator.gitlab.client import GitLabClient, GitLabError, quote_project
 from orchestrator.gitlab.observer import repo_issue
@@ -73,7 +73,7 @@ async def find_marked(
             if not isinstance(row, dict) or "iid" not in row:
                 continue
             body = str(row.get("description") or "")
-            if _last_line(body) == line:
+            if last_line(body) == line:
                 marked.append(
                     IssueState(
                         key=str(int(row["iid"])),
@@ -118,11 +118,6 @@ async def _assignee_ids(client: GitLabClient, repo: str, logins: Sequence[str]) 
         if isinstance(member_id, int):
             ids.append(member_id)
     return ids
-
-
-def _last_line(body: str) -> str | None:
-    lines = body.rstrip().splitlines()
-    return lines[-1] if lines else None
 
 
 def _label_names(raw: object) -> frozenset[str]:

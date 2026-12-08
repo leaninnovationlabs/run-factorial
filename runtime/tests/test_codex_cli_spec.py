@@ -10,14 +10,13 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-from runtime.adapters.claude_cli.spec import build_prompt as claude_build_prompt
+from runtime.adapters._cli.environment import build_prompt
 from runtime.adapters.codex_cli.environment import _credential_free_environment
 from runtime.adapters.codex_cli.spec import (
     _reject_model_alias,
     _reject_unverifiable_expectations,
     bearer_env_var,
     build_config_toml,
-    build_prompt,
 )
 from runtime.contract import (
     AgentPrompts,
@@ -324,20 +323,19 @@ def test_bedrock_provider_block_uses_the_given_region() -> None:
     assert parsed["model_providers"]["bedrock-grok"]["name"] == "Bedrock Grok 4.6"
 
 
-@pytest.mark.parametrize("build", [build_prompt, claude_build_prompt])
-def test_both_adapters_name_the_branches_the_instructions_refer_to(build) -> None:
+def test_both_adapters_name_the_branches_the_instructions_refer_to() -> None:
     # Agent instructions say only "your branch" and "the base branch"; this header is the one
     # place the process file's names reach the agent.
     sentence = (
         'The instructions call these "your branch" and "the base branch". Use these exact '
         "names in every git, gh and glab command."
     )
-    prompt = build(make_spec())
+    prompt = build_prompt(make_spec())
     assert "- your branch: spec/12-{slug}" in prompt
     assert "- base branch: main" in prompt
     assert sentence in prompt
     assert "Your branch is a pattern, not a name" in prompt
     named = Workspace(repo="acme/widgets", base="main", branch="sp/12-x")
-    fixed = build(make_spec(workspace=named))
+    fixed = build_prompt(make_spec(workspace=named))
     assert sentence in fixed
     assert "is a pattern" not in fixed

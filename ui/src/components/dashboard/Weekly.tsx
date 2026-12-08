@@ -1,4 +1,4 @@
-import type { DashboardWeek } from "../../api/types";
+import type { DashboardWeek } from "../../api/types/tickets";
 import { formatCost, formatDay, NO_VALUE } from "../../format";
 import { DataTable, EmptyState, Panel } from "../ui";
 import { TicketLink } from "./TicketLink";

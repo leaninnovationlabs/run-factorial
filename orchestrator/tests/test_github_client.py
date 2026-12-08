@@ -29,19 +29,15 @@ from pydantic import SecretStr
 
 from orchestrator.forge.host import ForgeHost
 from orchestrator.github import client as client_module
-from orchestrator.github.client import (
-    APP_PERMISSIONS,
-    READ_PERMISSIONS,
+from orchestrator.github.client import GitHubClient, RateLimited, _app_credential_faults_named
+from orchestrator.github.connection import GitHubConnection
+from orchestrator.github.errors import (
     AppCredentialError,
     AppNotInstalled,
-    GitHubClient,
-    RateLimited,
     TokenScopeNotGranted,
-    _app_credential_faults_named,
-    check_granted,
     split_repo,
 )
-from orchestrator.github.connection import GitHubConnection
+from orchestrator.github.scopes import APP_PERMISSIONS, READ_PERMISSIONS, check_granted
 
 # --- check_granted, the pure comparison -------------------------------------------------------
 

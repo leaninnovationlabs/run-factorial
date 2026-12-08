@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import type { AuthProviders } from "../api/client";
+import type { AuthProviders } from "../api/accountApi";
 import { keys } from "../api/keys";
 import { AuthProvider } from "../auth";
 import { SignUpPage } from "./accountPages";

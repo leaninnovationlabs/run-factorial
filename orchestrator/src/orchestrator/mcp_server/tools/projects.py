@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.adapters.display import HostDisplay, TrackerDisplay
-from orchestrator.adapters.keys import NUMERIC_KEYS
+from orchestrator.adapters.keys import issue_number
 from orchestrator.adapters.registry import (
     display_for_settings,
     display_of,
@@ -44,7 +44,6 @@ __all__ = [
     "PendingOut",
     "ProjectRepos",
     "awaiting_pass",
-    "number_of",
     "pending_out",
     "project_repos",
 ]
@@ -111,7 +110,7 @@ def pending_out(repo: str, row: Pending) -> PendingOut:
     return PendingOut(
         ref=spell_ref(repo, row.external_key),
         key=row.external_key,
-        number=number_of(row.external_key),
+        number=issue_number(row.external_key),
         title=untrusted(row.title) if row.title else None,
         process=row.process_key,
         reason=row.reason,
@@ -120,16 +119,12 @@ def pending_out(repo: str, row: Pending) -> PendingOut:
     )
 
 
-def number_of(key: str) -> int | None:
-    return int(key) if NUMERIC_KEYS.parse(key) == key else None
-
-
 def awaiting_pass(repo: str, key: str) -> PendingOut:
     """What `pending_issue` returning None means for an issue that is not a ticket yet."""
     return PendingOut(
         ref=spell_ref(repo, key),
         key=key,
-        number=number_of(key),
+        number=issue_number(key),
         reason="awaiting_pass",
         detail="its entry condition holds; the worker admits it on its next pass",
     )

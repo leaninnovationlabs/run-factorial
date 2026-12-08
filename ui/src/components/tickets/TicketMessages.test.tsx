@@ -5,7 +5,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { TicketDetail } from "../../api/types";
+import type { TicketDetail } from "../../api/types/tickets";
 import { click, GITHUB_FORGE, GITHUB_TRACKER, type Mounted, mount, settle } from "../../testDom";
 import { TicketMessages } from "./TicketMessages";
 

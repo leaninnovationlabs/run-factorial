@@ -1,4 +1,4 @@
-import type { TimeSplitFigures } from "../../api/types";
+import type { TimeSplitFigures } from "../../api/types/tickets";
 import { formatDuration, plural } from "../../format";
 import { EmptyState, Panel, StackedBar } from "../ui";
 

@@ -1,7 +1,7 @@
 /**
  * What a stored preference is allowed to do to the board.
  *
- * `parsePrefs` reads a value nobody validated on the way in — it outlives the version of the app
+ * `parseBoardPrefs` reads a value nobody validated on the way in — it outlives the version of the app
  * that wrote it, and a browser console can put anything there — so the contract worth testing is
  * that it is TOTAL: every input produces a board that draws, and a value it cannot read costs the
  * reader that one setting rather than the page.
@@ -13,20 +13,20 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_DENSITY, DENSITIES } from "./ModeBar";
 import { DEFAULT_THRESHOLDS } from "./model";
-import { DEFAULT_PREFS, parsePrefs, serializePrefs } from "./prefs";
+import { DEFAULT_BOARD_PREFS, parseBoardPrefs, serializePrefs } from "./prefs";
 
-describe("parsePrefs", () => {
+describe("parseBoardPrefs", () => {
   it("round-trips what the drawer actually sets", () => {
     const prefs = {
       thresholds: { ...DEFAULT_THRESHOLDS, cost: { lower: 7, upper: 42 } },
       density: 0,
     };
-    expect(parsePrefs(serializePrefs(prefs))).toEqual(prefs);
+    expect(parseBoardPrefs(serializePrefs(prefs))).toEqual(prefs);
   });
 
   it("falls back to the defaults for anything it cannot read at all", () => {
     for (const raw of [null, undefined, "", "not json", "[]", '"a string"', "7"]) {
-      expect(parsePrefs(raw)).toEqual(DEFAULT_PREFS);
+      expect(parseBoardPrefs(raw)).toEqual(DEFAULT_BOARD_PREFS);
     }
   });
 
@@ -37,15 +37,15 @@ describe("parsePrefs", () => {
       thresholds: { ...DEFAULT_THRESHOLDS, time: { lower: 5, upper: 9 } },
       density: 99,
     });
-    expect(parsePrefs(stored).density).toBe(DEFAULT_DENSITY);
-    expect(parsePrefs(stored).thresholds.time).toEqual({ lower: 5, upper: 9 });
+    expect(parseBoardPrefs(stored).density).toBe(DEFAULT_DENSITY);
+    expect(parseBoardPrefs(stored).thresholds.time).toEqual({ lower: 5, upper: 9 });
   });
 
   it("restores the metrics a stored blob carries and defaults the ones it does not", () => {
     // Exactly what an entry written before a metric existed looks like.
     const stored = JSON.stringify({ thresholds: { cost: { lower: 2, upper: 3 } } });
-    expect(parsePrefs(stored).thresholds.cost).toEqual({ lower: 2, upper: 3 });
-    expect(parsePrefs(stored).thresholds.tokens).toEqual(DEFAULT_THRESHOLDS.tokens);
+    expect(parseBoardPrefs(stored).thresholds.cost).toEqual({ lower: 2, upper: 3 });
+    expect(parseBoardPrefs(stored).thresholds.tokens).toEqual(DEFAULT_THRESHOLDS.tokens);
   });
 
   it("refuses an edge that is not a number these metrics can have", () => {
@@ -57,17 +57,17 @@ describe("parsePrefs", () => {
       { lower: "1", upper: "5" },
       null,
     ]) {
-      expect(parsePrefs(JSON.stringify({ thresholds: { cost: pair } })).thresholds.cost).toEqual(
-        DEFAULT_THRESHOLDS.cost,
-      );
+      expect(
+        parseBoardPrefs(JSON.stringify({ thresholds: { cost: pair } })).thresholds.cost,
+      ).toEqual(DEFAULT_THRESHOLDS.cost);
     }
   });
 
   it("accepts every density the switch can actually produce", () => {
     DENSITIES.forEach((_, index) => {
-      expect(parsePrefs(JSON.stringify({ density: index })).density).toBe(index);
+      expect(parseBoardPrefs(JSON.stringify({ density: index })).density).toBe(index);
     });
-    expect(parsePrefs(JSON.stringify({ density: -1 })).density).toBe(DEFAULT_DENSITY);
-    expect(parsePrefs(JSON.stringify({ density: 1.5 })).density).toBe(DEFAULT_DENSITY);
+    expect(parseBoardPrefs(JSON.stringify({ density: -1 })).density).toBe(DEFAULT_DENSITY);
+    expect(parseBoardPrefs(JSON.stringify({ density: 1.5 })).density).toBe(DEFAULT_DENSITY);
   });
 });

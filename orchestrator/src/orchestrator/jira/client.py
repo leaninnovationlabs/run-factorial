@@ -19,17 +19,19 @@ across ticks, so a hold outlives the port built around it.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import ssl
 import weakref
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import httpx
 from pydantic import SecretStr
+
+from orchestrator.client_pool import ClientPool, fingerprint, for_loop
+from orchestrator.forge.host import ssl_context_for
+from orchestrator.http_close import DeferredCloseHttp
 
 __all__ = [
     "JIRA_ACCESS_TOKEN",
@@ -87,21 +89,14 @@ def http_transport() -> httpx.AsyncBaseTransport | None:
 
 def tls_verify(settings: JiraSettings) -> ssl.SSLContext | bool:
     """System CAs plus the connection's pasted PEM."""
-    pem = settings.ca_pem.strip()
-    if not pem:
-        return True
-    ctx = ssl.create_default_context()
-    ctx.load_verify_locations(cadata=pem)
-    return ctx
+    return ssl_context_for(settings.ca_pem.strip())
 
 
-class JiraClient:
+class JiraClient(DeferredCloseHttp):
     def __init__(self, settings: JiraSettings) -> None:
         self.settings = settings
-        self._http: httpx.AsyncClient | None = None
+        self._init_http()
         self._hold_until: datetime | None = None
-        self._in_flight = 0
-        self._closing = False
         self.closed = False
         #: Project key -> the id of the issue type `settings.issue_type` names there, once found.
         self.issue_type_ids: dict[str, str] = {}
@@ -147,12 +142,6 @@ class JiraClient:
             except httpx.HTTPError as exc:
                 raise _unreached(exc) from exc
 
-    async def aclose(self) -> None:
-        """Close now, or when the last request in flight ends."""
-        self._closing = True
-        if not self._in_flight:
-            await self._close_http()
-
     async def _request(
         self,
         method: str,
@@ -188,16 +177,8 @@ class JiraClient:
             self._hold_until = datetime.now(UTC) + timedelta(seconds=seconds)
         raise JiraError(status, _jira_words(response) or f"Jira answered {status}")
 
-    @asynccontextmanager
-    async def _held(self) -> AsyncIterator[httpx.AsyncClient]:
-        http = self._client()
-        self._in_flight += 1
-        try:
-            yield http
-        finally:
-            self._in_flight -= 1
-            if self._closing and not self._in_flight:
-                await self._close_http()
+    async def _open(self) -> httpx.AsyncClient:
+        return self._client()
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -217,9 +198,7 @@ class JiraClient:
         return self._http
 
     async def _close_http(self) -> None:
-        http, self._http = self._http, None
-        if http is not None:
-            await http.aclose()
+        await super()._close_http()
         self.closed = True
 
 
@@ -279,35 +258,8 @@ def untrusted_certificate(exc: BaseException) -> bool:
     return False
 
 
-class _JiraPool:
-    """One `JiraClient` per connection, as `gitlab.project_client` keeps one per GitLab
-    connection. A changed token, address or account is a new client, and the old one closes once
-    no project resolves to it."""
-
-    def __init__(self) -> None:
-        self._clients: dict[str, JiraClient] = {}
-        self._fingerprints: dict[int, str] = {}
-
-    async def client(self, project_id: int, settings: JiraSettings) -> JiraClient:
-        fingerprint = _fingerprint(settings)
-        if self._fingerprints.get(project_id) != fingerprint:
-            await self.forget(project_id)
-            self._fingerprints[project_id] = fingerprint
-        client = self._clients.get(fingerprint)
-        if client is None:
-            client = self._clients[fingerprint] = JiraClient(settings)
-        return client
-
-    async def forget(self, project_id: int) -> None:
-        old = self._fingerprints.pop(project_id, None)
-        if old is not None and old not in self._fingerprints.values():
-            replaced = self._clients.pop(old, None)
-            if replaced is not None:
-                await replaced.aclose()
-
-
 def _fingerprint(settings: JiraSettings) -> str:
-    parts = (
+    return fingerprint(
         settings.base_url,
         settings.token.get_secret_value(),
         settings.account,
@@ -315,22 +267,21 @@ def _fingerprint(settings: JiraSettings) -> str:
         settings.close_transition or "",
         settings.ca_pem,
     )
-    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
-#: Per event loop, because an `httpx.AsyncClient`'s pooled connections belong to the loop that
-#: opened them.
-_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _JiraPool] = (
-    weakref.WeakKeyDictionary()
-)
+def _new_pool() -> ClientPool[JiraSettings, JiraClient]:
+    """One `JiraClient` per connection. A changed token, address or account is a new client, and
+    the old one closes once no project resolves to it."""
+    return ClientPool(JiraClient, _fingerprint)
 
 
-def _pool() -> _JiraPool:
-    loop = asyncio.get_running_loop()
-    found = _pools.get(loop)
-    if found is None:
-        found = _pools[loop] = _JiraPool()
-    return found
+_pools: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, ClientPool[JiraSettings, JiraClient]
+] = weakref.WeakKeyDictionary()
+
+
+def _pool() -> ClientPool[JiraSettings, JiraClient]:
+    return for_loop(_pools, _new_pool)
 
 
 async def pooled_client(project_id: int, settings: JiraSettings) -> JiraClient:

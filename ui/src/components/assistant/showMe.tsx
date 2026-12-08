@@ -14,7 +14,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { ShowMePayload } from "../../api/types";
+import type { ShowMePayload } from "../../api/types/assistant";
 import { Button, IconButton, prefersReducedMotion } from "../ui";
 import { place } from "../ui/floating";
 import { type AssistAnchor, anchorSelector, isAssistAnchor } from "./assistAnchors";

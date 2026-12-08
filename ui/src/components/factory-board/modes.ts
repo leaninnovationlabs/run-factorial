@@ -64,7 +64,7 @@ export function appearanceOf(
 }
 
 /** A position holding no ticket. Still drawn — an empty slot is information. */
-export const EMPTY = "empty";
+export const EMPTY_MODE = "empty";
 
 /** Everything one button on the rail draws. */
 export interface ModeButton {

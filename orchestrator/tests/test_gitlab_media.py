@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 from pydantic import SecretStr
 
-from orchestrator.github.media import ItemRef
+from orchestrator.forge.media import ItemRef
 from orchestrator.gitlab.media import GitLabMedia, gitlab_media_refs
 from orchestrator.settings import GitLabSettings
 

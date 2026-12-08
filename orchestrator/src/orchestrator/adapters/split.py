@@ -35,11 +35,12 @@ __all__ = [
     "SourceTracker",
     "Tracker",
     "forge_kind_of",
+    "login_matches",
     "views_from_source",
 ]
 
 
-def _login_matches(login: str, bot_login: str) -> bool:
+def login_matches(login: str, bot_login: str) -> bool:
     """GitHub's fence: the configured App login, case-insensitive. Blank matches nobody."""
     return bool(bot_login) and login.casefold() == bot_login.casefold()
 
@@ -50,7 +51,7 @@ def forge_kind_of(
 ) -> str | None:
     """Which code host this project uses.
 
-    A ticket source that is also a forge decides (decision 64); the API keeps such a source on
+    A ticket source that is also a forge decides (decision 118); the API keeps such a source on
     the Git source's host, so the two agree. Otherwise `settings["forge"]` decides — the Git
     source page's choice, set before any ticket source exists — and with none it is GitHub, or
     no forge at all for a tracker that hosts no code (`jira`). Which kinds host code is the
@@ -119,7 +120,7 @@ class SourceTracker:
 
     inner: StateSource
     bot_login: str = ""
-    author: AuthorFence = _login_matches
+    author: AuthorFence = login_matches
 
     async def issue(self) -> IssueState:
         return await self.inner.issue()
@@ -137,7 +138,7 @@ class SourceForge:
 
     inner: StateSource
     bot_login: str = ""
-    author: AuthorFence = _login_matches
+    author: AuthorFence = login_matches
 
     @property
     def repo(self) -> str:
@@ -188,7 +189,7 @@ def views_from_source(
     source: StateSource,
     *,
     bot_login: str = "",
-    author: AuthorFence = _login_matches,
+    author: AuthorFence = login_matches,
 ) -> tuple[SourceTracker, SourceForge]:
     """Split one `StateSource` into the two views `CompositeStateSource` pairs. The caller keeps
     the half it needs: a tracker splits the snapshot of its ticket source, and a forge the

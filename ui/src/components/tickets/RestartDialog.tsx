@@ -1,6 +1,11 @@
 import { useId, useRef, useState } from "react";
 import { useRestartPreview, useRestartTicket } from "../../api/queries";
-import type { RequestResult, RestartPreview, RestartRun, TicketDetail } from "../../api/types";
+import type {
+  RequestResult,
+  RestartPreview,
+  RestartRun,
+  TicketDetail,
+} from "../../api/types/tickets";
 import { type ForgeHost, pullName } from "../../forge";
 import { shortSha } from "../../format";
 import { ticketLabel } from "../../ticketKey";

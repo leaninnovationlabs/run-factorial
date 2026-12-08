@@ -15,7 +15,8 @@ from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.common import ProjectSpendOut, Span
+from orchestrator.api.schemas.dashboard import (
     DashboardLifetimeOut,
     DashboardLimitsOut,
     ExtremesOut,
@@ -27,9 +28,7 @@ from orchestrator.api.schemas import (
     PeriodFiguresOut,
     PeriodTicketsOut,
     ProjectDashboardOut,
-    ProjectSpendOut,
     RunCountsOut,
-    Span,
     SpendFoldOut,
     StepSegmentOut,
     StepTimeOut,
@@ -40,7 +39,7 @@ from orchestrator.api.schemas import (
     WeekOut,
     WindowSpendOut,
 )
-from orchestrator.events.read_models import (
+from orchestrator.events.analytics import (
     P90_MIN_RUNS,
     PeriodFigures,
     done_ticket_cost,
@@ -48,7 +47,6 @@ from orchestrator.events.read_models import (
     open_gates,
     open_ticket_count,
     period_figures,
-    project_spend,
     run_extremes,
     spend_by_outcome,
     spend_by_ticket,
@@ -59,6 +57,7 @@ from orchestrator.events.read_models import (
     week_start,
     week_summaries,
 )
+from orchestrator.events.read_models import project_spend
 
 __all__ = ["WindowBounds", "project_dashboard", "window_bounds"]
 

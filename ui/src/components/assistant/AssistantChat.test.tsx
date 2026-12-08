@@ -9,10 +9,16 @@ import type { QueryClient } from "@tanstack/react-query";
 import { act } from "react";
 import { Link } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { keys } from "../../api/keys";
 import { MEMBER_PERMISSIONS } from "../../api/organization.fixture";
-import type { AssistantSettingsOut, ChatConversation, ChatItem, ChatTurn } from "../../api/types";
+import type {
+  AssistantSettingsOut,
+  ChatConversation,
+  ChatItem,
+  ChatTurn,
+} from "../../api/types/assistant";
 import { AssistantPage } from "../../pages/AssistantPage";
 import { byText, click, type Mounted, press, settle, type } from "../../testDom";
 import { ASSISTANT_PATH, useAssistant } from "./AssistantProvider";

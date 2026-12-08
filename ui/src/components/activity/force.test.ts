@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { StepRun } from "../../api/types";
+import type { StepRun } from "../../api/types/tickets";
 import { run } from "../../pages/TicketPage.fixture";
 import { forceOffer } from "./force";
 

@@ -63,12 +63,8 @@ from orchestrator.db.models import (
 from orchestrator.events import EventType, UnsafeEventDetails, append
 from orchestrator.events.read_models import NEXT_ACTION, blocked_on, select_tickets
 from orchestrator.factorial import RepoConfigSource
-from orchestrator.github import (
-    ContentsNotFound,
-    IssueState,
-    PullRequestState,
-    RepoContents,
-)
+from orchestrator.forge.contents import ContentsNotFound
+from orchestrator.github import IssueState, PullRequestState, RepoContents
 from orchestrator.github.client import GitHubClient, RateLimited
 from orchestrator.secrets import store
 from orchestrator.settings import GitLabSettings
@@ -2528,7 +2524,7 @@ def test_project_repo_accepts_nested_gitlab_path() -> None:
     """Nested groups are a GitLab path. GitHub stays owner/name."""
     from pydantic import ValidationError
 
-    from orchestrator.api.schemas import ProjectIn, TicketSourceIn
+    from orchestrator.api.schemas.admin import ProjectIn, TicketSourceIn
 
     nested = "acme/platform/tools/agent-workshop"
     gitlab = {"forge": "gitlab", "gitlab": {"base_url": "https://gitlab.example"}}
@@ -3720,7 +3716,7 @@ def test_a_github_repo_must_be_on_github() -> None:
     would resolve the path to someone else's repository."""
     from pydantic import ValidationError
 
-    from orchestrator.api.schemas import ProjectIn, TicketSourceIn
+    from orchestrator.api.schemas.admin import ProjectIn, TicketSourceIn
 
     pasted = "https://gitlab.com/acme/api"
     with pytest.raises(ValidationError):
@@ -3733,7 +3729,7 @@ def test_a_github_repo_must_be_on_github() -> None:
 
 
 def test_a_gitlab_repo_is_normalized_from_its_own_host() -> None:
-    from orchestrator.api.schemas import ProjectIn, TicketSourceIn
+    from orchestrator.api.schemas.admin import ProjectIn, TicketSourceIn
 
     gitlab = {"forge": "gitlab", "gitlab": {"base_url": "https://gitlab.example.com"}}
     for pasted in (

@@ -18,6 +18,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from orchestrator.adapters.labels import LABEL_PREFIXES, step_from_label
+from orchestrator.adapters.split import login_matches
 from orchestrator.config.conditions import PREDICATE_ARITY
 from orchestrator.github.projector import CHANGE_REQUEST_MARKER
 from orchestrator.github.state import CheckRunState, PullRequestState
@@ -253,16 +254,12 @@ async def ticket_has_assignee(ctx: EvalContext, *args: str) -> bool:
     return bool((await ctx.source.issue()).assignees)
 
 
-def _login_matches(login: str, bot_login: str) -> bool:
-    return bool(bot_login) and login.casefold() == bot_login.casefold()
-
-
 def _tracker_delivery_author(ctx: EvalContext, author: str) -> bool:
     """Issue-comment fence: the tracker's own delivery author, else the configured bot login."""
     tracker = getattr(ctx.source, "tracker", None)
     if tracker is not None:
         return tracker.is_delivery_author(author)
-    return _login_matches(author, ctx.bot_login)
+    return login_matches(author, ctx.bot_login)
 
 
 def _forge_delivery_author(ctx: EvalContext, author: str) -> bool:
@@ -270,7 +267,7 @@ def _forge_delivery_author(ctx: EvalContext, author: str) -> bool:
     forge = getattr(ctx.source, "forge", None)
     if forge is not None:
         return forge.is_delivery_author(author)
-    return _login_matches(author, ctx.bot_login)
+    return login_matches(author, ctx.bot_login)
 
 
 async def issue_comment_contains(ctx: EvalContext, *args: str) -> bool:

@@ -1,13 +1,4 @@
-"""ADLC config models — `process.yaml` and `agent.yaml` (design.md §4).
-
-Field names are the YAML spelling (camelCase in `process.yaml`) exposed through aliases, so
-Python stays snake_case. `extra="forbid"` everywhere: a typo'd key must fail admission loudly,
-because the whole parsed `ProcessConfig` is snapshotted into `process_version.content` and then
-governs a ticket for its entire life. Dump that snapshot with `by_alias=True`.
-
-Shape and graph only — conditions are evaluated by `orchestrator.predicates`, templates expanded
-by `orchestrator.config.templates`.
-"""
+"""`process.yaml`: inputs, outcomes, steps and gates, and the graph checks."""
 
 from __future__ import annotations
 
@@ -18,19 +9,7 @@ from datetime import timedelta
 from fnmatch import fnmatchcase
 from typing import Annotated, Any, Final, Literal, Self, get_args
 
-from pydantic import (
-    BaseModel,
-    BeforeValidator,
-    ConfigDict,
-    Discriminator,
-    Field,
-    PlainSerializer,
-    Tag,
-    field_validator,
-    model_serializer,
-    model_validator,
-)
-from pydantic.alias_generators import to_camel
+from pydantic import Discriminator, Field, Tag, field_validator, model_serializer, model_validator
 
 from orchestrator.config.conditions import (
     REVIEW_PREDICATE,
@@ -40,70 +19,9 @@ from orchestrator.config.conditions import (
     Not,
     awaits_review,
 )
+from orchestrator.config.models.common import SECRET_REF, Duration, SpecVersion, _Base, _CamelBase
 from orchestrator.config.templates import KNOWN_PLACEHOLDERS, expand, globbed, placeholders
 from runtime.contract import CONTROL_PLANE_PORT
-
-# --------------------------------------------------------------------------- spec version
-
-#: Both names are permanent, and neither is translated on the way in. `process_version.content`
-#: is append-only (design.md §2.8) and re-parsed on every tick by `worker/tick_context.py`'s
-#: `_load_pinned_config`, so every snapshot written before the `.factorial` rename says
-#: `adlc/v1` for ever. Narrowing this would fail the tick of every live ticket rather than
-#: migrate anything. New files are written with the second (issue #138).
-SpecVersion = Literal["adlc/v1", "factorial/v1"]
-
-
-# --------------------------------------------------------------------------- bases
-
-
-class _Base(BaseModel):
-    """Snake_case keys in YAML (agent manifests)."""
-
-    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
-
-
-class _CamelBase(BaseModel):
-    """camelCase keys in YAML (`process.yaml`: ticketLabel, maxAttempts, onSuccess, ...)."""
-
-    model_config = ConfigDict(
-        extra="forbid", populate_by_name=True, frozen=True, alias_generator=to_camel
-    )
-
-
-# ------------------------------------------------------------------------ durations
-
-_DURATION = re.compile(r"^(\d+)([smh])$")
-_UNIT_SECONDS: Final[Mapping[str, int]] = {"s": 1, "m": 60, "h": 3600}
-
-
-def _parse_duration(value: object) -> object:
-    if isinstance(value, timedelta):
-        return value
-    if isinstance(value, str):
-        match = _DURATION.match(value.strip())
-        if match is None:
-            raise ValueError(
-                f"Invalid duration {value!r}. Write <int><s|m|h>, for example '30s', '10m' or '1h'."
-            )
-        return timedelta(seconds=int(match.group(1)) * _UNIT_SECONDS[match.group(2)])
-    return value
-
-
-def _format_duration(value: timedelta) -> str:
-    seconds = int(value.total_seconds())
-    for unit, size in (("h", 3600), ("m", 60)):
-        if seconds and seconds % size == 0:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}s"
-
-
-#: `1h` / `10m` / `30s` in YAML, `timedelta` in code, compact string again on dump.
-Duration = Annotated[
-    timedelta,
-    BeforeValidator(_parse_duration),
-    PlainSerializer(_format_duration, return_type=str),
-]
-
 
 # --------------------------------------------------------------------------- inputs
 
@@ -236,7 +154,7 @@ class Workspace(_CamelBase):
         """Reject a literal `repo` that is not `owner/name`, at parse time.
 
         Otherwise it fails deep inside a spawn as a bare `ValueError` from
-        `github.client.split_repo` — a type the worker's `_PERMANENT_CONFIG_ERRORS` does not name,
+        `github.errors.split_repo` — a type the worker's `_PERMANENT_CONFIG_ERRORS` does not name,
         so the run rolls back and retries invisibly. A templated value is left alone (what it
         expands to is unknown here) and so keeps that residual. The check mirrors `split_repo`
         exactly, to neither reject nor accept what the runtime would treat differently.
@@ -779,167 +697,218 @@ class ProcessConfig(_CamelBase):
     @model_validator(mode="after")
     def _check_graph(self) -> Self:
         """Every pointer resolves, names are unique, and the terminal step is reachable."""
-        problems: list[tuple[ConfigLoc, str]] = []
-
-        by_name: dict[str, AgentStep | GateStep | ActionStep | CheckStep] = {}
-        for index, step in enumerate(self.steps):
-            if step.name in by_name:
-                problems.append((("steps", index, "name"), f"Duplicate step name {step.name!r}."))
-            by_name[step.name] = step
-
-        if self.terminal.step in by_name:
-            problems.append(
-                (
-                    ("terminal", "step"),
-                    f"Terminal step {self.terminal.step!r} also appears in steps[]. The terminal "
-                    "step is virtual and must have its own name.",
-                )
-            )
+        by_name, problems = _step_index_problems(self.steps, self.terminal.step, self.entry.step)
         targets = set(by_name) | {self.terminal.step}
-
-        if self.entry.step not in by_name:
-            problems.append((("entry", "step"), f"entry.step {self.entry.step!r} is not a step."))
 
         problems.extend(_review_placement_problems(self.entry.when, self.steps))
 
         for index, step in enumerate(self.steps):
-            at: ConfigLoc = ("steps", index)
-            if step.next not in targets:
-                problems.append(
-                    ((*at, "next"), f"Step {step.name!r}: next {step.next!r} is not a step.")
-                )
-            if isinstance(step, GateStep) and step.gate.on_reject is not None:
-                rerun = step.gate.on_reject.rerun_step
-                if rerun not in by_name:
-                    problems.append(
-                        (
-                            (*at, "gate", "onReject", "rerunStep"),
-                            f"Step {step.name!r}: gate.onReject.rerunStep {rerun!r} is not a step.",
-                        )
-                    )
-            if isinstance(step, GateStep) and step.gate.type == "merge":
-                if step.gate.on_approve.merge:
-                    problems.append(
-                        (
-                            (*at, "gate", "onApprove", "merge"),
-                            f"Step {step.name!r}: a gate of type: merge cannot set "
-                            "gate.onApprove.merge: true. A person merges the pull request.",
-                        )
-                    )
-                if step.gate.on_conflict is not None:
-                    problems.append(
-                        (
-                            (*at, "gate", "onConflict"),
-                            f"Step {step.name!r}: a gate of type: merge cannot set "
-                            "gate.onConflict. The gate makes no merge to conflict.",
-                        )
-                    )
-            elif isinstance(step, GateStep) and step.gate.on_conflict is not None:
-                conflict = step.gate.on_conflict.rerun_step
-                if not step.gate.on_approve.merge:
-                    problems.append(
-                        (
-                            (*at, "gate", "onConflict"),
-                            f"Step {step.name!r}: gate.onConflict needs gate.onApprove.merge: "
-                            "true. A gate that does not merge has no merge to conflict.",
-                        )
-                    )
-                if not isinstance(by_name.get(conflict), AgentStep):
-                    problems.append(
-                        (
-                            (*at, "gate", "onConflict", "rerunStep"),
-                            f"Step {step.name!r}: gate.onConflict.rerunStep {conflict!r} is not "
-                            "an agent step.",
-                        )
-                    )
-            preview = None if isinstance(step, GateStep) else step.preview
-            if preview is not None and preview.review_gate is not None:
-                problems.extend(
-                    ((*at, "preview", "reviewGate"), problem)
-                    for problem in _review_gate_problems(step.name, preview.review_gate, by_name)
-                )
-            if preview is not None and preview.services and not isinstance(step, AgentStep):
-                problems.append(
-                    (
-                        (*at, "preview", "services"),
-                        f"Step {step.name!r}: preview.services needs an agent step. An action or "
-                        "check step has no sandbox to serve from.",
-                    )
-                )
-            if preview is not None and preview.page is not None:
-                if not isinstance(step, AgentStep):
-                    problems.append(
-                        (
-                            (*at, "preview", "page"),
-                            f"Step {step.name!r}: preview.page needs an agent step, because only "
-                            "an agent pushes a page.",
-                        )
-                    )
-                elif preview.page.branch == step.workspace.base:
-                    problems.append(
-                        (
-                            (*at, "preview", "page", "branch"),
-                            f"Step {step.name!r}: preview.page.branch must not be workspace.base "
-                            f"{step.workspace.base!r}. A page never goes to the branch that work "
-                            "merges into.",
-                        )
-                    )
-                elif preview.page.branch == step.workspace.branch:
-                    problems.append(
-                        (
-                            (*at, "preview", "page", "branch"),
-                            f"Step {step.name!r}: preview.page.branch {preview.page.branch!r} is "
-                            "the step's own workspace.branch. A page lives on a branch of its own "
-                            "and never merges.",
-                        )
-                    )
-                else:
-                    problems.extend(
-                        ((*at, "preview", "page", "branch"), problem)
-                        for problem in _page_branch_overlaps(step, preview.page.branch, by_name)
-                    )
-            if preview is not None and preview.files:
-                if not isinstance(step, AgentStep):
-                    problems.append(
-                        (
-                            (*at, "preview", "files"),
-                            f"Step {step.name!r}: preview.files needs an agent step, because only "
-                            "an agent run's branch is read.",
-                        )
-                    )
-                elif "{ticket}" not in step.workspace.branch:
-                    problems.append(
-                        (
-                            (*at, "workspace", "branch"),
-                            f"Step {step.name!r}: preview.files needs {{ticket}} in "
-                            "workspace.branch. Without it, the branch could be another ticket's.",
-                        )
-                    )
+            problems.extend(_step_problems(index, step, by_name, targets))
 
         if not problems:
-            reached = _reachable(by_name, self.entry.step)
-            if self.terminal.step not in reached:
-                problems.append(
-                    (
-                        ("terminal", "step"),
-                        f"Terminal step {self.terminal.step!r} is unreachable from entry step "
-                        f"{self.entry.step!r}.",
-                    )
-                )
-            orphans = sorted(set(by_name) - reached)
-            if orphans:
-                first = next(i for i, step in enumerate(self.steps) if step.name == orphans[0])
-                problems.append(
-                    (
-                        ("steps", first),
-                        f"Step(s) {', '.join(repr(n) for n in orphans)} are unreachable from "
-                        f"entry step {self.entry.step!r}.",
-                    )
-                )
+            problems.extend(
+                _reachability_problems(by_name, self.entry.step, self.terminal.step, self.steps)
+            )
 
         if problems:
             raise GraphProblems(problems)
         return self
+
+
+def _step_index_problems(
+    steps: tuple[AgentStep | GateStep | ActionStep | CheckStep, ...],
+    terminal_step: str,
+    entry_step: str,
+) -> tuple[dict[str, AgentStep | GateStep | ActionStep | CheckStep], list[tuple[ConfigLoc, str]]]:
+    problems: list[tuple[ConfigLoc, str]] = []
+    by_name: dict[str, AgentStep | GateStep | ActionStep | CheckStep] = {}
+    for index, step in enumerate(steps):
+        if step.name in by_name:
+            problems.append((("steps", index, "name"), f"Duplicate step name {step.name!r}."))
+        by_name[step.name] = step
+
+    if terminal_step in by_name:
+        problems.append(
+            (
+                ("terminal", "step"),
+                f"Terminal step {terminal_step!r} also appears in steps[]. The terminal "
+                "step is virtual and must have its own name.",
+            )
+        )
+
+    if entry_step not in by_name:
+        problems.append((("entry", "step"), f"entry.step {entry_step!r} is not a step."))
+    return by_name, problems
+
+
+def _step_problems(
+    index: int,
+    step: AgentStep | GateStep | ActionStep | CheckStep,
+    by_name: Mapping[str, AgentStep | GateStep | ActionStep | CheckStep],
+    targets: set[str],
+) -> list[tuple[ConfigLoc, str]]:
+    at: ConfigLoc = ("steps", index)
+    problems: list[tuple[ConfigLoc, str]] = []
+    if step.next not in targets:
+        problems.append(((*at, "next"), f"Step {step.name!r}: next {step.next!r} is not a step."))
+    if isinstance(step, GateStep):
+        problems.extend(_gate_problems(at, step, by_name))
+    problems.extend(_preview_problems(at, step, by_name))
+    return problems
+
+
+def _gate_problems(
+    at: ConfigLoc,
+    step: GateStep,
+    by_name: Mapping[str, AgentStep | GateStep | ActionStep | CheckStep],
+) -> list[tuple[ConfigLoc, str]]:
+    problems: list[tuple[ConfigLoc, str]] = []
+    if step.gate.on_reject is not None:
+        rerun = step.gate.on_reject.rerun_step
+        if rerun not in by_name:
+            problems.append(
+                (
+                    (*at, "gate", "onReject", "rerunStep"),
+                    f"Step {step.name!r}: gate.onReject.rerunStep {rerun!r} is not a step.",
+                )
+            )
+    if step.gate.type == "merge":
+        if step.gate.on_approve.merge:
+            problems.append(
+                (
+                    (*at, "gate", "onApprove", "merge"),
+                    f"Step {step.name!r}: a gate of type: merge cannot set "
+                    "gate.onApprove.merge: true. A person merges the pull request.",
+                )
+            )
+        if step.gate.on_conflict is not None:
+            problems.append(
+                (
+                    (*at, "gate", "onConflict"),
+                    f"Step {step.name!r}: a gate of type: merge cannot set "
+                    "gate.onConflict. The gate makes no merge to conflict.",
+                )
+            )
+    elif step.gate.on_conflict is not None:
+        conflict = step.gate.on_conflict.rerun_step
+        if not step.gate.on_approve.merge:
+            problems.append(
+                (
+                    (*at, "gate", "onConflict"),
+                    f"Step {step.name!r}: gate.onConflict needs gate.onApprove.merge: "
+                    "true. A gate that does not merge has no merge to conflict.",
+                )
+            )
+        if not isinstance(by_name.get(conflict), AgentStep):
+            problems.append(
+                (
+                    (*at, "gate", "onConflict", "rerunStep"),
+                    f"Step {step.name!r}: gate.onConflict.rerunStep {conflict!r} is not "
+                    "an agent step.",
+                )
+            )
+    return problems
+
+
+def _preview_problems(
+    at: ConfigLoc,
+    step: AgentStep | GateStep | ActionStep | CheckStep,
+    by_name: Mapping[str, AgentStep | GateStep | ActionStep | CheckStep],
+) -> list[tuple[ConfigLoc, str]]:
+    problems: list[tuple[ConfigLoc, str]] = []
+    preview = None if isinstance(step, GateStep) else step.preview
+    if preview is not None and preview.review_gate is not None:
+        problems.extend(
+            ((*at, "preview", "reviewGate"), problem)
+            for problem in _review_gate_problems(step.name, preview.review_gate, by_name)
+        )
+    if preview is not None and preview.services and not isinstance(step, AgentStep):
+        problems.append(
+            (
+                (*at, "preview", "services"),
+                f"Step {step.name!r}: preview.services needs an agent step. An action or "
+                "check step has no sandbox to serve from.",
+            )
+        )
+    if preview is not None and preview.page is not None:
+        if not isinstance(step, AgentStep):
+            problems.append(
+                (
+                    (*at, "preview", "page"),
+                    f"Step {step.name!r}: preview.page needs an agent step, because only "
+                    "an agent pushes a page.",
+                )
+            )
+        elif preview.page.branch == step.workspace.base:
+            problems.append(
+                (
+                    (*at, "preview", "page", "branch"),
+                    f"Step {step.name!r}: preview.page.branch must not be workspace.base "
+                    f"{step.workspace.base!r}. A page never goes to the branch that work "
+                    "merges into.",
+                )
+            )
+        elif preview.page.branch == step.workspace.branch:
+            problems.append(
+                (
+                    (*at, "preview", "page", "branch"),
+                    f"Step {step.name!r}: preview.page.branch {preview.page.branch!r} is "
+                    "the step's own workspace.branch. A page lives on a branch of its own "
+                    "and never merges.",
+                )
+            )
+        else:
+            problems.extend(
+                ((*at, "preview", "page", "branch"), problem)
+                for problem in _page_branch_overlaps(step, preview.page.branch, by_name)
+            )
+    if preview is not None and preview.files:
+        if not isinstance(step, AgentStep):
+            problems.append(
+                (
+                    (*at, "preview", "files"),
+                    f"Step {step.name!r}: preview.files needs an agent step, because only "
+                    "an agent run's branch is read.",
+                )
+            )
+        elif "{ticket}" not in step.workspace.branch:
+            problems.append(
+                (
+                    (*at, "workspace", "branch"),
+                    f"Step {step.name!r}: preview.files needs {{ticket}} in "
+                    "workspace.branch. Without it, the branch could be another ticket's.",
+                )
+            )
+    return problems
+
+
+def _reachability_problems(
+    by_name: Mapping[str, AgentStep | GateStep | ActionStep | CheckStep],
+    entry_step: str,
+    terminal_step: str,
+    steps: tuple[AgentStep | GateStep | ActionStep | CheckStep, ...],
+) -> list[tuple[ConfigLoc, str]]:
+    problems: list[tuple[ConfigLoc, str]] = []
+    reached = _reachable(by_name, entry_step)
+    if terminal_step not in reached:
+        problems.append(
+            (
+                ("terminal", "step"),
+                f"Terminal step {terminal_step!r} is unreachable from entry step "
+                f"{entry_step!r}.",
+            )
+        )
+    orphans = sorted(set(by_name) - reached)
+    if orphans:
+        first = next(i for i, step in enumerate(steps) if step.name == orphans[0])
+        problems.append(
+            (
+                ("steps", first),
+                f"Step(s) {', '.join(repr(n) for n in orphans)} are unreachable from "
+                f"entry step {entry_step!r}.",
+            )
+        )
+    return problems
 
 
 def _review_placement_problems(
@@ -1052,364 +1021,3 @@ def _reachable(
                 seen.add(target)
                 queue.append(target)
     return seen
-
-
-# ---------------------------------------------------------------------- agent manifest
-
-#: Size aliases resolve to names the API rejects, so the agent dies on its first turn.
-#: Rejected here rather than in the adapter: a manifest that cannot possibly run is invalid
-#: config, whichever runtime reads it.
-_SIZE_ALIASES: Final[frozenset[str]] = frozenset(
-    {"opus", "sonnet", "haiku", "claude-opus", "claude-sonnet", "claude-haiku"}
-)
-
-
-class Prompts(_Base):
-    """Paths relative to the manifest's folder. Prompts are markdown files, never inline YAML."""
-
-    system: str
-    instructions: str
-
-
-def _unique_across_scopes(field: str, local: tuple[str, ...], shared: tuple[str, ...]) -> None:
-    """A skill or server is addressed by name in the container, so only one file may claim it."""
-    names = [*local, *shared]
-    repeated = sorted({name for name in names if names.count(name) > 1})
-    if repeated:
-        raise ValueError(
-            f"{', '.join(repeated)} declared more than once across {field}.local and "
-            f"{field}.shared. A name must be unique across scopes."
-        )
-
-
-class Skills(_Base):
-    local: tuple[str, ...] = ()  # from this agent's skills/ directory
-    shared: tuple[str, ...] = ()  # from the .factorial-level skills/ directory
-
-    @model_validator(mode="after")
-    def _check_unique(self) -> Self:
-        _unique_across_scopes("skills", self.local, self.shared)
-        return self
-
-
-class Limits(_Base):
-    """Run caps, kept nested so the manifest stays runtime-neutral."""
-
-    #: Accepted and never read. A session renews its token every hour, so nothing bounds on it.
-    #: The FIELD has to stay declared: `extra="forbid"` would otherwise refuse fleet manifests
-    #: and pinned snapshots that still carry it.
-    max_duration: Duration | None = None
-    max_turns: int | None = Field(default=None, ge=1)
-
-
-class SecretDecl(_Base):
-    """What must be minted for this agent — a manifest, not an isolation boundary (§7.4)."""
-
-    key: str = Field(min_length=1)
-    description: str | None = None
-
-
-class Permissions(_Base):
-    """Requested GitHub App permission scopes for this agent, scope name -> `read` | `write`.
-
-    Named fields plus `extra="forbid"` are what make `workflows` structurally undeclarable:
-    CI runs agent-authored code with repo secrets before any human sees it, so the App must
-    never hold `workflows: write` and a manifest must not be able to ask for it (design.md §7.2).
-
-    No `permissions:` key at all means the default profile (`github/client.py`'s
-    `APP_PERMISSIONS`), never "nothing". Shape only — enforcement against a project's ceiling
-    lives in `orchestrator.factorial.permission_policy`.
-    """
-
-    contents: Literal["read", "write"] | None = None
-    issues: Literal["read", "write"] | None = None
-    pull_requests: Literal["read", "write"] | None = None
-    metadata: Literal["read", "write"] | None = None
-    checks: Literal["read", "write"] | None = None
-    actions: Literal["read", "write"] | None = None
-
-
-# ------------------------------------------------------------------------ mcp servers
-
-#: `{secrets.KEY}` — the only substitution allowed in an MCP header or env value, so a server
-#: manifest can name a credential without holding one. `runtime.contract.McpServerSpec`'s
-#: `rendered_headers` / `rendered_env` expand it from the secrets injected at spawn, so no value
-#: ever lives in `.factorial/`, an event, or a `RunSpec` field. The spelling is duplicated in the
-#: contract because the orchestrator validates it and the runtime renders it, and neither may
-#: import the other (design.md §7.5).
-SECRET_REF: Final = re.compile(r"\{secrets\.([A-Za-z_][A-Za-z0-9_]*)\}")
-
-#: A server is addressed by name inside the container and in tool names
-#: (`mcp__<server>__<tool>`), so the name has to survive both.
-_MCP_NAME: Final = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-
-#: A stdio server runs a command beside the run's live `GH_TOKEN`. A floating version changes
-#: the code running there with no config change and no new pin.
-_FLOATING_VERSIONS: Final[frozenset[str]] = frozenset(
-    {"latest", "next", "canary", "beta", "alpha", "dev", "main", "master", "edge", "*"}
-)
-
-
-class McpHttp(_Base):
-    """`transport: http | sse`. HTTPS only: headers usually carry a credential."""
-
-    url: str = Field(min_length=1)
-    #: Values may contain `{secrets.KEY}` references; see `SECRET_REF`.
-    headers: dict[str, str] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def _check_scheme(self) -> Self:
-        if not self.url.lower().startswith("https://"):
-            raise ValueError(
-                f"MCP server URL {self.url!r} must use https://, because its headers carry "
-                "credentials."
-            )
-        return self
-
-
-class McpStdio(_Base):
-    """`transport: stdio`. Arbitrary code in the agent's container; versions must be pinned."""
-
-    command: str = Field(min_length=1)
-    args: tuple[str, ...] = ()
-    #: Values may contain `{secrets.KEY}` references; see `SECRET_REF`.
-    env: dict[str, str] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def _check_pinned(self) -> Self:
-        floating = [arg for arg in self.args if _is_floating(arg)]
-        if floating:
-            raise ValueError(
-                f"stdio arg(s) {', '.join(repr(arg) for arg in floating)} name a floating "
-                "version. Pin an exact one, for example '@acme/mcp@1.4.2'. A floating tag changes "
-                "the code running beside a live GH_TOKEN without changing any pinned config."
-            )
-        return self
-
-
-def _is_floating(arg: str) -> bool:
-    """`@acme/pkg@latest`, `pkg@main` — a version specifier that is not a version."""
-    _, sep, version = arg.rpartition("@")
-    if not sep or not version:
-        return False
-    return version.strip().lower() in _FLOATING_VERSIONS
-
-
-class McpTools(_Base):
-    """Which of a server's tools the agent may call, as `fnmatch` patterns.
-
-    Empty `allow` means every tool the server exposes; the project's operator allowlist still has
-    to permit it. On the claude-cli substrate tool narrowing is best-effort — server-level
-    containment is the structural part (design.md §7.5).
-    """
-
-    allow: tuple[str, ...] = ()
-
-
-class McpServerManifest(_Base):
-    """One MCP server: an entry of `.factorial/.mcp.json`, mapped by `loader.parse_mcp_json`,
-    or a legacy `mcp/<name>.yaml` that a pinned snapshot still reads.
-
-    Runtime-neutral like `agent.yaml`: what the server is, never how a substrate wires it up.
-    `name` is what an agent references and what the tool prefix is built from.
-    """
-
-    spec_version: SpecVersion = Field(alias="specVersion")
-    kind: Literal["McpServer"]
-    name: str = Field(min_length=1)
-    description: str | None = None
-    transport: Literal["http", "sse", "stdio"]
-    http: McpHttp | None = None
-    stdio: McpStdio | None = None
-    #: What must be minted for this server — a manifest, not a boundary, as in `agent.yaml`.
-    secrets: tuple[SecretDecl, ...] = ()
-    tools: McpTools = McpTools()
-    #: `true` (default): a server that will not connect fails the run with a reason. `false`: the
-    #: run proceeds without it. Degrading silently makes a config bug look like a bad prompt.
-    required: bool = True
-
-    @model_validator(mode="after")
-    def _check(self) -> Self:
-        if not _MCP_NAME.match(self.name):
-            raise ValueError(
-                f"MCP server name {self.name!r} must be lowercase letters, digits and dashes, "
-                "because it becomes a tool prefix (`mcp__<server>__<tool>`)."
-            )
-        if self.transport == "stdio":
-            if self.stdio is None:
-                raise ValueError("The transport is 'stdio', but no `stdio:` block was given.")
-            if self.http is not None:
-                raise ValueError("The transport is 'stdio', so an `http:` block does not apply.")
-        else:
-            if self.http is None:
-                raise ValueError(
-                    f"The transport is {self.transport!r}, but no `http:` block was given."
-                )
-            if self.stdio is not None:
-                raise ValueError(
-                    f"The transport is {self.transport!r}, so a `stdio:` block does not apply."
-                )
-
-        undeclared = sorted(set(self.secret_refs()) - {decl.key for decl in self.secrets})
-        if undeclared:
-            raise ValueError(
-                f"Value(s) reference undeclared secret(s) {', '.join(undeclared)}. Add them to "
-                "this server's `secrets:` block. Factorial resolves only that list at spawn, so "
-                "an undeclared reference reaches the runtime unrendered."
-            )
-        return self
-
-    def _templated_values(self) -> tuple[str, ...]:
-        if self.http is not None:
-            return (self.http.url, *self.http.headers.values())
-        if self.stdio is not None:
-            return tuple(self.stdio.env.values())
-        return ()  # unreachable: the validator above requires exactly one block
-
-    def secret_refs(self) -> tuple[str, ...]:
-        """Secret keys named by `{secrets.KEY}` anywhere in this server, first-seen order."""
-        seen: dict[str, None] = {}
-        for value in self._templated_values():
-            for match in SECRET_REF.finditer(value):
-                seen.setdefault(match.group(1), None)
-        return tuple(seen)
-
-
-class McpJsonExtras(_Base):
-    """The `"factorial"` key of one `.mcp.json` server entry: what the standard shape has no
-    place for. Other tools that read the file ignore the key."""
-
-    description: str | None = None
-    secrets: tuple[SecretDecl, ...] = ()
-    #: `fnmatch` patterns, as `McpTools.allow`.
-    tools: tuple[str, ...] = ()
-    required: bool = True
-
-
-class McpJsonServer(_Base):
-    """One entry under `mcpServers`, in the shape Claude Code and other clients read: stdio is
-    `{command, args, env}` with no `type` or `type: "stdio"`, http is `{type, url, headers}`."""
-
-    type: Literal["stdio", "http", "sse"] | None = None
-    command: str | None = None
-    args: tuple[str, ...] | None = None
-    env: dict[str, str] | None = None
-    url: str | None = None
-    headers: dict[str, str] | None = None
-    factorial: McpJsonExtras = McpJsonExtras()
-
-    def manifest_data(self, name: str) -> dict[str, Any]:
-        """This entry as `McpServerManifest` input, so one validator judges both layouts."""
-        transport = self.type or "stdio"
-        extras = self.factorial
-        data: dict[str, Any] = {
-            "specVersion": "factorial/v1",
-            "kind": "McpServer",
-            "name": name,
-            "description": extras.description,
-            "transport": transport,
-            "secrets": [decl.model_dump(exclude_none=True) for decl in extras.secrets],
-            "tools": {"allow": list(extras.tools)},
-            "required": extras.required,
-        }
-        stdio = {
-            key: value
-            for key, value in (("command", self.command), ("args", self.args), ("env", self.env))
-            if value is not None
-        }
-        http = {
-            key: value for key, value in (("url", self.url), ("headers", self.headers))
-            if value is not None
-        }
-        if transport == "stdio":
-            if http:
-                raise ValueError(
-                    f"{', '.join(sorted(http))} apply to an http server; set `type` to \"http\"."
-                )
-            data["stdio"] = stdio
-        else:
-            if stdio:
-                raise ValueError(
-                    f"{', '.join(sorted(stdio))} apply to a stdio server, and `type` is "
-                    f"{transport!r}."
-                )
-            data["http"] = http
-        return data
-
-
-class McpJsonFile(_Base):
-    """`.factorial/.mcp.json`: every MCP server the repo defines. An agent picks from it by name
-    in its `mcp:` list."""
-
-    mcp_servers: dict[str, McpJsonServer] = Field(alias="mcpServers")
-
-
-class McpRefs(_Base):
-    """The legacy `mcp: {local, shared}` selection, read only from a pinned snapshot that
-    predates `.mcp.json` (tech-stack decision 116). New config refuses it (`loader`).
-
-    Names only: narrowing tools per agent would put one policy in two files that can disagree,
-    so a server needing a different tool set is a different server.
-    """
-
-    local: tuple[str, ...] = ()  # from this agent's mcp/ directory
-    shared: tuple[str, ...] = ()  # from the .factorial-level mcp/ directory
-
-    @model_validator(mode="after")
-    def _check_unique(self) -> Self:
-        _unique_across_scopes("mcp", self.local, self.shared)
-        return self
-
-
-class AgentManifest(_Base):
-    """A parsed `agents/<name>/agent.yaml`. Folder name must equal `name` (loader checks)."""
-
-    spec_version: SpecVersion = Field(alias="specVersion")
-    kind: Literal["Agent"]
-    name: str = Field(min_length=1)
-    description: str | None = None
-    prompts: Prompts
-    skills: Skills = Skills()
-    #: MCP servers this agent may call, by name from `.factorial/.mcp.json` (design.md §7.5).
-    #: Absent means none. The mapping form is the legacy layout, kept for pinned snapshots.
-    mcp: tuple[str, ...] | McpRefs = ()
-    model: str = Field(min_length=1)
-    limits: Limits
-    secrets: tuple[SecretDecl, ...] = ()
-    #: Requested GitHub App permission scopes, checked against the project's operator-owned
-    #: `permission_ceiling` on every resolution. Absent means the default profile, not nothing
-    #: — see `Permissions`.
-    permissions: Permissions | None = None
-    #: Ignored: the process's Runtime says which CLI runs the agent. Accepted so a manifest that
-    #: still has the block parses.
-    runtime: Any = Field(default=None, exclude=True)
-
-    @property
-    def mcp_names(self) -> tuple[str, ...]:
-        """Every server this agent selects, whichever form `mcp:` takes."""
-        if isinstance(self.mcp, McpRefs):
-            return (*self.mcp.local, *self.mcp.shared)
-        return self.mcp
-
-    @model_validator(mode="after")
-    def _check_mcp_unique(self) -> Self:
-        if not isinstance(self.mcp, McpRefs):
-            repeated = sorted({name for name in self.mcp if self.mcp.count(name) > 1})
-            if repeated:
-                raise ValueError(f"mcp lists {', '.join(repeated)} more than once.")
-        return self
-
-    @model_validator(mode="after")
-    def _check_model_id(self) -> Self:
-        model = self.model.strip()
-        if (
-            model.lower() in _SIZE_ALIASES
-            or model.endswith("-latest")
-            or not any(char.isdigit() for char in model)
-        ):
-            raise ValueError(
-                f"Model {self.model!r} looks like a size alias. Use a concrete, versioned model "
-                "ID, for example 'claude-haiku-4-5-20251001'. An alias resolves to a name the "
-                "API rejects, and the agent fails on its first turn."
-            )
-        return self

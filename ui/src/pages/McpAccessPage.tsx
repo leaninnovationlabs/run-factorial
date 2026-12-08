@@ -10,7 +10,7 @@
 
 import { useEffect, useId, useRef, useState } from "react";
 import { useMcpTokens, useMcpTools, useMintMcpToken } from "../api/queries";
-import type { McpMinter, McpTokenMinted, McpTokenMintIn, McpTool } from "../api/types";
+import type { McpMinter, McpTokenMinted, McpTokenMintIn, McpTool } from "../api/types/requests";
 import { useAuth } from "../auth";
 import { claudeSnippet, codexSnippet } from "../components/account/setupSnippets";
 import {

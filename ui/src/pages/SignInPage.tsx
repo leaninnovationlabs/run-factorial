@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
-import { ApiError, api } from "../api/client";
+import { api } from "../api/client";
+import { ApiError } from "../api/http";
 import { useAuth } from "../auth";
 import { LogoPlate } from "../components/LogoPlate";
 import { SectionMessage, usePageTitle } from "../components/ui";

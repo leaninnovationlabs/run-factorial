@@ -17,13 +17,9 @@ from orchestrator.api.deps import github_proxy_http_dependency
 from orchestrator.forge.host import github_host
 from orchestrator.forge.hosts import HostRefused, checked_github_host
 from orchestrator.github import client as client_module
-from orchestrator.github.client import (
-    GITHUB_API_URL,
-    AppCredentialError,
-    GitHubClient,
-    TokenScopeNotGranted,
-)
+from orchestrator.github.client import GITHUB_API_URL, GitHubClient
 from orchestrator.github.connection import GitHubConnection, connection_for_project
+from orchestrator.github.errors import AppCredentialError, TokenScopeNotGranted
 from orchestrator.github.pool import GitHubPool
 from orchestrator.settings import get_settings
 from tests.api_harness import seed_connected
@@ -314,7 +310,7 @@ async def test_a_github_com_run_is_told_nothing_new() -> None:
 
 
 def test_the_run_spec_names_the_enterprise_host() -> None:
-    from orchestrator.worker.agent_steps import forge_target
+    from orchestrator.worker.run_spec import forge_target
     from runtime.contract import ForgeTarget
 
     ghes = forge_target(github_host({"github": {"base_url": GHES}}))

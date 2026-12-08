@@ -1,7 +1,7 @@
 /** The installed trackers as `GET /api/trackers` describes them, for the tests that draw the
  *  ticket-source form. Jira's fields and help are the server's own words. */
 
-import type { TrackerOut } from "./types";
+import type { TrackerOut } from "./types/requests";
 
 export const GITHUB_TRACKER: TrackerOut = {
   kind: "github",

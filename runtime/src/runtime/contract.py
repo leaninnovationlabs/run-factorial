@@ -493,9 +493,9 @@ class McpTransport(StrEnum):
     STDIO = "stdio"
 
 
-#: `{secrets.KEY}` in a header or env value. Duplicated from `orchestrator.config.models` because
-#: neither package may import the other; changing the syntax means changing both, and there is no
-#: third place.
+#: `{secrets.KEY}` in a header or env value. Duplicated from `orchestrator.config.models.common`
+#: because neither package may import the other; changing the syntax means changing both, and
+#: there is no third place.
 _SECRET_REF = re.compile(r"\{secrets\.([A-Za-z_][A-Za-z0-9_]*)\}")
 
 

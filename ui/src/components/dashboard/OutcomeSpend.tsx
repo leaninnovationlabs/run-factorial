@@ -1,4 +1,4 @@
-import type { OutcomeSpend as OutcomeRow } from "../../api/types";
+import type { OutcomeSpend as OutcomeRow } from "../../api/types/tickets";
 import { formatCost, plural } from "../../format";
 import { Panel, StackedBar } from "../ui";
 import { OUTCOME_LABELS, outcomeLook } from "./outcome";

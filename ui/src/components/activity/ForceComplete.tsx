@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { useCompletionAnswer, useRequestCompletion } from "../../api/queries";
-import type { CompletionResult } from "../../api/types";
+import type { CompletionResult } from "../../api/types/requests";
 import {
   Button,
   Checkbox,

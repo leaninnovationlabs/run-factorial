@@ -9,13 +9,13 @@
  */
 
 import { safeGet, safeSet } from "../../../storage";
-import { NEW_PROCESS } from "../processDraft";
+import { draftKey } from "../processDraft";
 
 /** Path to body. */
 export type CreatedFiles = Record<string, string>;
 
 const key = (projectId: number, processKey: string | null) =>
-  `sf.createdFiles.${projectId}.${processKey ?? NEW_PROCESS}`;
+  draftKey("createdFiles", projectId, processKey);
 
 /** Total, like `parseRepoEdits`: a stored value outlives the app that wrote it. */
 export function parseCreatedFiles(raw: string | null): CreatedFiles {

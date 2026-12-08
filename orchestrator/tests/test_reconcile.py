@@ -36,7 +36,9 @@ from orchestrator.db.models import (
     TicketSourceKind,
     TicketStatus,
 )
-from orchestrator.events.read_models import cost_per_ticket, factory_overview, spend_by_ticket
+from orchestrator.events.analytics import spend_by_ticket
+from orchestrator.events.overview import factory_overview
+from orchestrator.events.read_models import cost_per_ticket
 from orchestrator.github import IssueState
 from orchestrator.settings import Settings, WorkerSettings
 from orchestrator.worker import admission, leases
@@ -45,10 +47,10 @@ from orchestrator.worker import reconcile as reconcile_module
 from orchestrator.worker.admission import (
     InMemoryCandidates,
     admit_all,
-    admit_gitlab_all,
     admit_issue,
     admit_project,
 )
+from orchestrator.worker.context import ReconcileDeps
 from orchestrator.worker.loop import _sweep_run_credentials, run_forever, tick
 from orchestrator.worker.reconcile import reconcile_ticket
 from orchestrator.worker.tick_context import LeaseLost
@@ -978,7 +980,7 @@ async def test_an_observation_error_at_the_top_of_the_tick_keeps_the_rollback_sh
     desired set COMPARED AGAINST the observed issue (the module docstring's own rule), and there
     is no observed issue to compare against. So the top-of-tick read keeps today's shape: the
     error propagates for `loop.one()`'s per-ticket isolation to log, nothing is written, the
-    next tick retries. (`_resolve_slug` sits outside the reshape for the mirror-image reason:
+    next tick retries. (`resolve_slug` sits outside the reshape for the mirror-image reason:
     it reads only Postgres — no GitHub read to 403 — and a session that cannot SELECT artifact
     rows could not append the suppressed-projection events `_project` writes either.)"""
     world = await _build_world(maker)
@@ -1365,7 +1367,7 @@ async def test_a_gitlab_project_without_its_own_credentials_is_never_read(
     monkeypatch.setattr(
         "orchestrator.gitlab.project_client.client_for_project", no_credentials
     )
-    assert await admit_gitlab_all(world.sessions) == []
+    assert await admit_all(world.sessions, ReconcileDeps()) == []
     # The pass asks every active GitLab project, and another module on this worker may have
     # left one active.
     assert asked.count(world.project_id) == 1

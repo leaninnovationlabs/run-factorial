@@ -3,7 +3,7 @@
 
 import { useState } from "react";
 import { afterEach, describe, expect, test } from "vitest";
-import type { ChatItem } from "../../../api/types";
+import type { ChatItem } from "../../../api/types/assistant";
 import { click, type Mounted, mount } from "../../../testDom";
 import { chatItem } from "../testFakes";
 import { ToolGroup } from "./ToolGroup";

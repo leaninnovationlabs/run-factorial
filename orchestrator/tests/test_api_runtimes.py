@@ -54,7 +54,7 @@ from orchestrator.db.models import (
 from orchestrator.events import EventType, append
 from orchestrator.factorial import RepoConfigSource
 from orchestrator.factorial.sandbox_team import sandbox_team
-from orchestrator.github import MergeProvenance
+from orchestrator.forge.contents import MergeProvenance
 from orchestrator.secrets import store
 from orchestrator.settings import ManagedSandbox, RuntimeSettings, Settings
 from runtime.adapters.codex_cli.login import start_device_login

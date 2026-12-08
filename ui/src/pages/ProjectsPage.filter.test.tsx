@@ -10,7 +10,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { holding } from "../api/organization.fixture";
 import { keys } from "../api/queries";
-import type { ProjectListItem } from "../api/types";
+import type { ProjectListItem } from "../api/types/projects";
 import { click, type Mounted, mount } from "../testDom";
 import { PROJECTS_SHOW_KEY, ProjectsPage } from "./ProjectsPage";
 import { overview, usage } from "./projects.fixture";

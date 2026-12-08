@@ -7,7 +7,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from orchestrator.api.deps import SessionDep
-from orchestrator.api.schemas import AssistantHealthOut, HealthResponse, ReadyResponse
+from orchestrator.api.schemas.assistant import AssistantHealthOut, ReadyResponse
+from orchestrator.api.schemas.common import HealthResponse
 from orchestrator.api.services.assistant_settings import load_assistant_status
 
 router = APIRouter(tags=["health"])

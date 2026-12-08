@@ -37,16 +37,15 @@ from orchestrator.api.readiness import (
     tracker_webhook_item,
     tracker_webhook_url,
 )
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.admin import (
     AlwaysEgressOut,
     ForgeDisplayOut,
     ProjectDetail,
-    ProjectsUsageOut,
-    ProjectUsageOut,
     SecretDeliveryOut,
     TicketSourceOut,
     TrackerDisplayOut,
 )
+from orchestrator.api.schemas.dashboard import ProjectsUsageOut, ProjectUsageOut
 from orchestrator.api.services.egress_hosts import default_hosts, egress_menu, known_egress_hosts
 from orchestrator.api.services.refs import ticket_source
 from orchestrator.db.models import (
@@ -59,7 +58,7 @@ from orchestrator.db.models import (
     TicketStatus,
     intake_repo,
 )
-from orchestrator.events import read_models
+from orchestrator.events import analytics
 from orchestrator.events.read_models import blocked_clause
 from orchestrator.factorial import RepoConfigSource
 from orchestrator.factorial.mcp_policy import McpAllowlistInvalid, parse_allowlist
@@ -71,7 +70,7 @@ from orchestrator.github.connection import CONNECTION_SECRETS
 from orchestrator.plans import Plans
 from orchestrator.secrets import store
 from orchestrator.settings import ManagedSandbox
-from orchestrator.worker.agent_steps import forge_target
+from orchestrator.worker.run_spec import forge_target
 from runtime.adapters._cli.forge import forge_env, run_forge
 from runtime.adapters.e2b import ClaudeE2bAdapter, CodexE2bAdapter
 from runtime.adapters.e2b.adapter import always_egress
@@ -152,9 +151,9 @@ async def list_projects(session: AsyncSession, organization_id: int) -> list[Pro
 
 
 async def projects_usage(session: AsyncSession, organization_id: int) -> ProjectsUsageOut:
-    """Every project's sums as of one clock read (`events.read_models.projects_usage`)."""
+    """Every project's sums as of one clock read (`events.analytics.projects_usage`)."""
     as_of = datetime.now(UTC)
-    rows = await read_models.projects_usage(session, organization_id, as_of=as_of)
+    rows = await analytics.projects_usage(session, organization_id, as_of=as_of)
     return ProjectsUsageOut(
         as_of=as_of, projects=[ProjectUsageOut.model_validate(row) for row in rows]
     )

@@ -8,7 +8,7 @@ import { act } from "react";
 import { Link } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../../../api/client";
-import type { AssistantSettingsOut, ChatItem } from "../../../api/types";
+import type { AssistantSettingsOut, ChatItem } from "../../../api/types/assistant";
 import { byText, click, type Mounted, settle } from "../../../testDom";
 import { Button } from "../../ui";
 import { useAssistant } from "../AssistantProvider";

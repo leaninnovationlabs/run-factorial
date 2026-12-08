@@ -13,7 +13,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import { holding } from "../api/organization.fixture";
 import { keys } from "../api/queries";
-import type { Runtime, RuntimeProject } from "../api/types";
+import type { Runtime, RuntimeProject } from "../api/types/runtimes";
 import { RUNTIME_TYPES } from "../components/runtimes/runtimes";
 import { formatRelative } from "../format";
 import { NewRuntimePage } from "./NewRuntimePage";

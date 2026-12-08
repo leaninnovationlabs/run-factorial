@@ -4,7 +4,7 @@ beyond the shared default GitHub App token profile (decision S7).
 `agent.yaml`'s `permissions:` block lives in the repo agents open PRs against, so — as with MCP
 servers (`mcp_policy.py`) — it is a request, never a grant; the operator-owned ceiling in
 `project.settings` is the boundary. Absence on either side falls back to the default profile
-(`github/client.py`'s `APP_PERMISSIONS`): a manifest with no `permissions:` key requests it, not
+(`github/scopes.py`'s `APP_PERMISSIONS`): a manifest with no `permissions:` key requests it, not
 nothing, and a project with no `permission_ceiling` permits requests only up to it.
 
 `workflows` is never grantable at any level, and this module need not check: `Permissions` and
@@ -22,7 +22,7 @@ from typing import Any, Final, Literal, cast
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from orchestrator.config import Permissions
-from orchestrator.github.client import APP_PERMISSIONS, PERMISSION_LEVEL_RANK
+from orchestrator.github.scopes import APP_PERMISSIONS, PERMISSION_LEVEL_RANK
 
 __all__ = [
     "CEILING_KEY",
@@ -41,8 +41,8 @@ CEILING_KEY: Final = "permission_ceiling"
 PermissionLevel = Literal["read", "write"]
 
 #: The closed set of GitHub App permission scope names this factory grants at all. Mirrored as
-#: named fields on `PermissionCeiling` below and on `config.models.Permissions`; `workflows` is
-#: absent from both, enforced by each pydantic model (design.md §7.2).
+#: named fields on `PermissionCeiling` below and on `config.models.agent.Permissions`;
+#: `workflows` is absent from both, enforced by each pydantic model (design.md §7.2).
 PERMISSION_SCOPES: Final[tuple[str, ...]] = (
     "contents",
     "issues",
@@ -52,7 +52,7 @@ PERMISSION_SCOPES: Final[tuple[str, ...]] = (
     "actions",
 )
 
-#: Shared with `client.check_granted`, which applies the ordering differently (a `write` ceiling
+#: Shared with `scopes.check_granted`, which applies the ordering differently (a `write` ceiling
 #: covers a `read` request here; a `write` grant does not satisfy a `read` request there). They
 #: must still agree on the ordering, which one table guarantees.
 _LEVEL_RANK: Final[Mapping[str, int]] = PERMISSION_LEVEL_RANK
@@ -74,7 +74,7 @@ class PermissionCeilingInvalid(ValueError):
 class PermissionCeiling(BaseModel):
     """The operator's ceiling: the most any agent manifest in this project may request.
 
-    Named fields plus `extra="forbid"`, as in `config.models.Permissions`, are what make
+    Named fields plus `extra="forbid"`, as in `config.models.agent.Permissions`, are what make
     `workflows` structurally undeclarable here (design.md §7.2).
     """
 
@@ -114,7 +114,7 @@ def parse_ceiling(settings: Mapping[str, Any]) -> PermissionCeiling | None:
 def requested_permissions(requested: Permissions | None) -> Mapping[str, str]:
     """The scope → level map a manifest actually asks for; absence means the default profile.
 
-    Both the ceiling check below and `worker.agent_steps._build_run_spec` (which mints the token)
+    Both the ceiling check below and `worker.run_spec._build_run_spec` (which mints the token)
     resolve a manifest through this one function, so the request validated against the ceiling
     and the request sent to GitHub are the same map by construction.
     """

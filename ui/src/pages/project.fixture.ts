@@ -1,4 +1,5 @@
-import type { ProjectDetail, ReadinessItem } from "../api/types";
+import type { ReadinessItem } from "../api/types/config";
+import type { ProjectDetail } from "../api/types/projects";
 
 export const PROJECT_ID = 9041;
 

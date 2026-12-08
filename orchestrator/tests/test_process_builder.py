@@ -19,7 +19,7 @@ from orchestrator.config import parse_process
 from orchestrator.config.lint import lint_process
 from orchestrator.db.models import ProcessVersion, Project
 from orchestrator.factorial import RepoConfigSource
-from orchestrator.github import ContentsNotFound
+from orchestrator.forge.contents import ContentsNotFound
 from orchestrator.gitlab.client import GitLabError
 from tests.api_harness import (
     authed_client_for,
@@ -726,7 +726,7 @@ async def test_an_old_repository_the_app_cannot_see_answers_502_naming_it(
     one repository, not this server failing, and the reader needs to know which repository. The
     agents route degrades per agent instead, as it does for any agent it cannot read."""
     from orchestrator.api.deps import config_source_dependency
-    from orchestrator.github.client import AppNotInstalled
+    from orchestrator.github.errors import AppNotInstalled
 
     class Uninstalled(FakeContents):
         async def read_text(self, repo: str, path: str, sha: str) -> str:

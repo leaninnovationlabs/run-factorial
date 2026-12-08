@@ -28,10 +28,12 @@ import {
   useRef,
   useState,
 } from "react";
-import type { StepRun, TimelineEntry, TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
+import type { StepRun, TimelineEntry } from "../../api/types/tickets";
 import type { ForgeHost } from "../../forge";
 import { formatElapsed } from "../../format";
 import { ROLE_DOT } from "../../status";
+import { useNow } from "../../useNow";
 import {
   Button,
   Code,
@@ -42,23 +44,15 @@ import {
   useScrollSpy,
   WorkingDots,
 } from "../ui";
-import {
-  type ActivityOrder,
-  type ActivitySegment,
-  currentRows,
-  factsFor,
-  type Held,
-  isRoutine,
-  type LongContent,
-  type Spawn,
-  statusDot,
-  workingSince,
-} from "./activity";
 import { EventRow } from "./EventRow";
+import type { LongContent } from "./eventFacts/shared";
+import { currentRows, factsFor, isRoutine } from "./facts";
 import type { ForceCompleteProps } from "./force";
 import type { RedoOffer } from "./RedoStep";
 import { cancelledRetries, type RetryOffer } from "./retry";
+import { type Spawn, workingSince } from "./runs";
 import { type OutputOpeners, SegmentHeader } from "./SegmentHeader";
+import { type ActivityOrder, type ActivitySegment, type Held, statusDot } from "./segments";
 
 /** Distance below the region's top edge at which a block counts as "the one you are reading". */
 const PROBE_OFFSET = 12;
@@ -374,12 +368,7 @@ export function ActivityPanel({
  * the way a retry's countdown does (`RetryDue`). What the agent is doing is in its terminal.
  */
 function WorkingRow({ since }: { since: string | null }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (since === null) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [since]);
+  const now = useNow(1000, since !== null);
 
   return (
     <li data-working className="flex items-center gap-3 px-4 py-1.5 text-body">

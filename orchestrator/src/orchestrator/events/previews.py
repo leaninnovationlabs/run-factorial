@@ -217,7 +217,7 @@ async def preview_keep_until(
 ) -> datetime:
     """When the run's preview closes for idle: `stop_after` past the latest of a person's start
     or restart, the run's end, and a Keep running. While the run is live it never comes, so the
-    answer is always `stop_after` from now (design.md §4.2.5). The loop's own restart after a
+    answer is always `stop_after` from now (design.md §4). The loop's own restart after a
     renewal is not a person's, and moves nothing. A preview a rework carried over has no event
     on this run, so the run's end counts."""
     if run.status in LIVE_STATUSES:

@@ -1,5 +1,5 @@
 import { MutationCache, QueryCache, QueryClient } from "@tanstack/react-query";
-import { ApiError } from "./api/client";
+import { ApiError } from "./api/http";
 import { showFlag } from "./components/ui/Flag";
 import { errorText } from "./format";
 

@@ -16,7 +16,8 @@ from orchestrator.api.services.organizations import default_organization_id
 from orchestrator.api.services.tickets import _latest_attempt
 from orchestrator.db.models import StepKind, StepRun, StepRunStatus, Ticket, TicketStatus
 from orchestrator.events import EventType, append
-from orchestrator.events.read_models import factory_overview, latest_run
+from orchestrator.events.overview import factory_overview
+from orchestrator.events.read_models import latest_run
 from orchestrator.events.terminals import is_current_run
 from orchestrator.events.workspaces import kept_workspaces
 from orchestrator.worker.gates import _answered_review_ids

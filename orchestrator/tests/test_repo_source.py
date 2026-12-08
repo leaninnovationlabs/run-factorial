@@ -18,7 +18,7 @@ from orchestrator.factorial.source import (
     MAX_REFERENCE_FILES,
     reference_path_ok,
 )
-from orchestrator.github import DirEntry
+from orchestrator.forge.contents import DirEntry
 from tests.repo_source_fakes import (
     HEAD_SHA,
     REPO,

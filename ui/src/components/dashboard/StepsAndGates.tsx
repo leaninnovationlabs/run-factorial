@@ -1,4 +1,4 @@
-import type { DashboardLimits, OpenGate, StepTime } from "../../api/types";
+import type { DashboardLimits, OpenGate, StepTime } from "../../api/types/tickets";
 import { formatDuration, NO_VALUE } from "../../format";
 import { Code, type Column, DataTable, EmptyState, Panel, Tag } from "../ui";
 import { NowChip } from "./NowChip";

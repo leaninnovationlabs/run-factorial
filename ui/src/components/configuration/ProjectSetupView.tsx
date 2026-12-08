@@ -1,4 +1,4 @@
-import type { TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
 import { type ForgeHost, forgeName, newTicketHref } from "../../forge";
 import type { GalleryChoice } from "../process/ConfigGallery";
 import { Code, cx, ErrorMessage, Icon, LinkButton, Lozenge, Panel, Spinner } from "../ui";

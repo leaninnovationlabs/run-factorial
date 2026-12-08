@@ -32,7 +32,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from orchestrator.access import Permission
 from orchestrator.access.decision import Caller, Forbidden, NotMember, authorize
 from orchestrator.api.access import CallerDep, needs
-from orchestrator.api.deps import AccountSessionsDep, OrganizationDep, SessionDep, SettingsDep
+from orchestrator.api.deps import (
+    NO_STORE,
+    AccountSessionsDep,
+    OrganizationDep,
+    SessionDep,
+    SettingsDep,
+)
 from orchestrator.api.routes.auth import (
     app_root,
     cookies_secure,
@@ -40,7 +46,7 @@ from orchestrator.api.routes.auth import (
     pkce_challenge,
     pkce_verifier,
 )
-from orchestrator.api.schemas import GitHubAppOut, ProvenRepositoryOut
+from orchestrator.api.schemas.admin import GitHubAppOut, ProvenRepositoryOut
 from orchestrator.api.services import github_app as service
 from orchestrator.api.services.errors import Forbidden as ServiceForbidden
 from orchestrator.api.services.github_app import Person
@@ -151,7 +157,7 @@ def _back(root: str, target: str, outcome: str, *, ended: bool = True) -> Redire
     response = RedirectResponse(url, status_code=status.HTTP_302_FOUND)
     if ended:
         response.delete_cookie(FLOW_COOKIE, path=f"{root}{_PATH}")
-    response.headers["Cache-Control"] = "no-store"
+    response.headers.update(NO_STORE)
     return response
 
 
@@ -231,7 +237,7 @@ async def start(
         samesite="lax",
         path=f"{root}{_PATH}",
     )
-    response.headers["Cache-Control"] = "no-store"
+    response.headers.update(NO_STORE)
     return response
 
 
@@ -251,7 +257,7 @@ async def setup(
     if flow is None:
         return _back(root, f"{root}/", "retry", ended=False)
     response = RedirectResponse(_authorize_url(flow, settings), status_code=status.HTTP_302_FOUND)
-    response.headers["Cache-Control"] = "no-store"
+    response.headers.update(NO_STORE)
     return response
 
 

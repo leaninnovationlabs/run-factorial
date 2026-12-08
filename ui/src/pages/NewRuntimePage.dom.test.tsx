@@ -2,10 +2,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "../api/client";
+import { api } from "../api/client";
+import { ApiError } from "../api/http";
 import { organizationDetail } from "../api/organization.fixture";
 import { keys } from "../api/queries";
-import type { OrganizationDetail, Runtime, RuntimeTemplateBuild } from "../api/types";
+import type { OrganizationDetail } from "../api/types/projects";
+import type { Runtime, RuntimeTemplateBuild } from "../api/types/runtimes";
 import { byText, click, type Mounted, mount, settle, type } from "../testDom";
 import { NewRuntimePage } from "./NewRuntimePage";
 

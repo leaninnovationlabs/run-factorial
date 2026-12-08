@@ -7,7 +7,7 @@
  * this only spares a reviewer a form that could never go anywhere.
  */
 
-import type { StepRun, TicketDetail } from "../../api/types";
+import type { StepRun, TicketDetail } from "../../api/types/tickets";
 import { type ProcessConfigLike, rerunStepOf } from "../flow";
 
 /** The step's enabled `preview:` block in its pinned config, or null. A block pinned with a

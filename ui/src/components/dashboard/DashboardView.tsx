@@ -9,7 +9,7 @@
  */
 
 import { useDashboard } from "../../api/queries";
-import type { DashboardExtremes } from "../../api/types";
+import type { DashboardExtremes } from "../../api/types/tickets";
 import { formatCompactCount, formatCost, formatDuration, plural } from "../../format";
 import { projectTicketsHref } from "../project/place";
 import {

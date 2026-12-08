@@ -8,14 +8,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.api.services.actor import Actor
 from orchestrator.api.services.errors import Forbidden
 from orchestrator.api.services.redos import request_redo
 from orchestrator.db.models import (
-    Event,
     ProcessVersion,
     StepKind,
     StepRun,
@@ -24,7 +22,14 @@ from orchestrator.db.models import (
     TicketStatus,
 )
 from orchestrator.events.types import RequestedVia
-from tests.api_harness import build_app, client_for, make_settings, seed_project, seed_ticket
+from tests.api_harness import (
+    build_app,
+    client_for,
+    make_settings,
+    seed_project,
+    seed_ticket,
+    ticket_events,
+)
 from tests.reconcile_world import _process
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
@@ -72,18 +77,6 @@ async def _gate_blocked(session: AsyncSession) -> Ticket:
     return ticket
 
 
-async def _events(session: AsyncSession, ticket_id: int) -> list[Event]:
-    return list(
-        (
-            await session.execute(
-                select(Event).where(Event.ticket_id == ticket_id).order_by(Event.id)
-            )
-        )
-        .scalars()
-        .all()
-    )
-
-
 def _add_run(session: AsyncSession, ticket: Ticket, attempt: int, status: str) -> None:
     session.add(
         StepRun(
@@ -114,7 +107,7 @@ async def test_redo_is_a_request_naming_its_target(
 
     assert response.status_code == 202
     assert response.json() == {"status": "requested", "landed": False}
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert (event.type, event.step_run_id) == ("redo_requested", None)
     assert event.details == {
         "requested_by": "api-token",
@@ -146,7 +139,7 @@ async def test_a_second_redo_while_one_is_unanswered_is_refused(
 
     assert (first.status_code, second.status_code) == (202, 409)
     assert "already" in second.json()["detail"]
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert "note" not in event.details
     assert event.details["has_note"] is False
 
@@ -176,7 +169,7 @@ async def test_redo_is_refused_where_it_cannot_be_honoured(
 
     assert response.status_code == 409
     assert says in response.json()["detail"]
-    assert await _events(async_session, ticket.id) == []
+    assert await ticket_events(async_session, ticket.id) == []
 
 
 @pytest.mark.parametrize(
@@ -191,7 +184,7 @@ async def test_redo_is_refused_to_every_surface_but_the_dashboard(
 
     with pytest.raises(Forbidden):
         await request_redo(async_session, ticket, actor, target_step="plan", note=None)
-    assert await _events(async_session, ticket.id) == []
+    assert await ticket_events(async_session, ticket.id) == []
 
 
 @pytest.mark.parametrize(

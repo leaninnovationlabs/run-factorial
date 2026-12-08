@@ -18,7 +18,7 @@ from orchestrator.db.models import (
     StepRunStatus,
     TicketStatus,
 )
-from orchestrator.events.read_models import (
+from orchestrator.events.analytics import (
     ClosedTicket,
     SlowestDone,
     SpendFold,

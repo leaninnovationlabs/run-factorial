@@ -8,10 +8,10 @@
  * the runtime's page, after create.
  */
 
-import type { RuntimeCheckOut } from "../../api/types";
+import type { RuntimeCheckOut } from "../../api/types/runtimes";
 import { ErrorMessage, RadioGroup } from "../ui";
+import { Outcome } from "./CredentialRows";
 import { KeyRow } from "./KeyRow";
-import { Outcome } from "./RuntimeCredentials";
 import { type Choice, type CodexSignIn, type ModelKey, typeFor } from "./runtimeChoice";
 import { credentialFormFor, credentialNameFor, SUBSCRIPTION_CREDENTIAL } from "./runtimes";
 

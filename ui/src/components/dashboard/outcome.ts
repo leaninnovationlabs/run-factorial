@@ -1,4 +1,4 @@
-import type { TicketOutcome } from "../../api/types";
+import type { TicketOutcome } from "../../api/types/tickets";
 import { CONDITION_LABELS } from "../../status";
 import type { DashLook } from "./looks";
 
@@ -14,6 +14,6 @@ export const OUTCOME_LABELS: Record<TicketOutcome, string> = {
 export const outcomeLook = (outcome: TicketOutcome): DashLook => `outcome-${outcome}`;
 
 /** `done`, `exited`, or else `open`: the rule the read model applies, repeated for a status. */
-export function outcomeOf(status: string): TicketOutcome {
+export function ticketOutcomeOf(status: string): TicketOutcome {
   return status === "done" || status === "exited" ? status : "open";
 }

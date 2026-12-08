@@ -17,8 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orchestrator.db.models import StepRunStatus, TicketStatus
 from orchestrator.events import EventType, append
+from orchestrator.forge.media import MediaTransient
 from orchestrator.github import LABEL_INTERRUPTED
-from orchestrator.github.media import MediaTransient
 from runtime.contract import RunStatus
 from tests.reconcile_world import (
     BOT_LOGIN,
@@ -76,7 +76,7 @@ async def test_an_interrupt_request_stops_the_run_and_parks_the_ticket(world: Wo
 
 
 async def test_an_interrupted_step_is_not_retried(world: World) -> None:
-    """`INTERRUPTED` is deliberately absent from `_FAILED_STATUSES`. A human who stopped a run has
+    """`INTERRUPTED` is deliberately absent from `FAILED_STATUSES`. A human who stopped a run has
     not experienced a failure the step should recover from, and starting it again ten minutes
     later is the precise opposite of what they asked for."""
     run = await _running_run(world)

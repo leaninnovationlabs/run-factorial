@@ -58,11 +58,8 @@ from orchestrator.db.models import (
     TicketStatus,
 )
 from orchestrator.factorial import RepoConfigSource
-from orchestrator.github import (
-    BranchProtection,
-    ConfigBranchRules,
-    InstallationAccess,
-)
+from orchestrator.forge.config_branch import ConfigBranchRules
+from orchestrator.github import BranchProtection, InstallationAccess
 from orchestrator.secrets import store
 from orchestrator.secrets.crypto import DecryptionError
 from tests.api_harness import (

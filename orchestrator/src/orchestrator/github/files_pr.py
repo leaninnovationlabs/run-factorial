@@ -14,19 +14,13 @@ from collections.abc import Awaitable, Callable, Mapping
 
 from githubkit.exception import RequestFailed
 
-from orchestrator.github.client import GitHubClient, split_repo
+from orchestrator.forge.config_branch import ConfigBranchExists, ConfigBranchMoved
+from orchestrator.github.client import GitHubClient
+from orchestrator.github.errors import split_repo
 
-__all__ = ["ConfigBranchExists", "ConfigBranchMoved", "commit_config_files", "seed_config_branch"]
+__all__ = ["commit_config_files", "seed_config_branch"]
 
 logger = logging.getLogger(__name__)
-
-
-class ConfigBranchExists(Exception):
-    """The branch a seed would create is already on the repo."""
-
-
-class ConfigBranchMoved(Exception):
-    """The branch no longer points at the commit a config commit was built on."""
 
 
 async def commit_config_files(

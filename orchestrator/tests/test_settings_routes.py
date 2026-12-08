@@ -19,7 +19,6 @@ from orchestrator.factorial.bedrock_token import BedrockMintError
 from orchestrator.secrets import store
 from orchestrator.settings import AssistantProcessSettings, AuthSettings, MultiOrgSettings
 from tests.api_harness import DASHBOARD, MCP_BASE, build_app, client_for, make_settings
-from tests.assistant_fakes import wipe_chat
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
 
@@ -406,14 +405,7 @@ async def test_get_reports_only_the_saved_backend_s_check(
 TEST = f"{URL}/test"
 
 
-@pytest.fixture
-async def _wipe_chat(maker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
-    await wipe_chat(maker)
-    yield
-    await wipe_chat(maker)
-
-
-@pytest.mark.usefixtures("_wipe_chat")
+@pytest.mark.usefixtures("clean_chat")
 async def test_settings_test_creates_an_archived_conversation_and_queues_one_turn(
     client: AsyncClient, auth: dict[str, str], maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -539,7 +531,7 @@ async def test_multi_org_refuses_the_host_s_bedrock_role_for_the_assistant(
 
 
 @pytest.mark.parametrize("kind", ["codex_cli", "bedrock_responses"])
-@pytest.mark.usefixtures("_wipe_chat")
+@pytest.mark.usefixtures("clean_chat")
 async def test_settings_test_queues_without_a_stored_credential_for_codex_bedrock(
     client: AsyncClient,
     auth: dict[str, str],
@@ -566,7 +558,7 @@ async def test_settings_test_queues_without_a_stored_credential_for_codex_bedroc
     assert response.status_code == 200
 
 
-@pytest.mark.usefixtures("_wipe_chat")
+@pytest.mark.usefixtures("clean_chat")
 async def test_settings_test_is_refused_as_a_send_is_and_leaves_nothing_behind(
     client: AsyncClient, auth: dict[str, str], maker: async_sessionmaker[AsyncSession]
 ) -> None:

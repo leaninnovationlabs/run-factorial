@@ -25,10 +25,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, type ReactNode, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { ApiError, api } from "../api/client";
+import { api } from "../api/client";
+import { ApiError } from "../api/http";
 import { useOrganizationDetail } from "../api/organizationQueries";
 import { keys, useRuntimeOptions } from "../api/queries";
-import type { Runtime, RuntimeCheckOut } from "../api/types";
+import type { Runtime, RuntimeCheckOut } from "../api/types/runtimes";
 import { CreateAuthFields } from "../components/runtimes/CreateAuthFields";
 import { CreateSandboxFields } from "../components/runtimes/CreateSandboxFields";
 import { CreateSummary } from "../components/runtimes/CreateSummary";

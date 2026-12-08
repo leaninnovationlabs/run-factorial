@@ -9,18 +9,13 @@ before anything connects: otherwise the worker requests addresses inside the dep
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections.abc import Sequence
-from typing import Final
-from urllib.parse import urljoin
 
 import httpx
 
-from orchestrator.forge.hosts import HostLookupFailed, HostRefused, check_fetch_url
-from orchestrator.github.media import (
-    NOT_AN_IMAGE,
-    UNEXPECTED_REDIRECT,
+from orchestrator.forge.media import (
+    HTML_IMAGE,
     Fetched,
     ItemRef,
     MediaLimits,
@@ -28,7 +23,7 @@ from orchestrator.github.media import (
     MediaTransient,
     Unavailable,
     bare,
-    sniff,
+    fetch_checked,
 )
 from orchestrator.gitlab.client import GitLabClient
 from orchestrator.gitlab.urls import gitlab_origin
@@ -37,18 +32,13 @@ from orchestrator.settings import normalized_origin
 __all__ = ["GitLabMedia", "gitlab_media_refs"]
 
 _MARKDOWN_IMAGE = re.compile(r"!\[[^\]]{0,1024}\]\(\s*<?([^)\s>]{1,4096})")
-_HTML_IMAGE = re.compile(
-    r"<img\b[^>]{0,1024}?\bsrc\s*=\s*[\"']([^\"'\s]{1,4096})[\"']", re.IGNORECASE
-)
-_MAX_REDIRECTS: Final = 5
-_REFUSED_ADDRESS: Final = "not accessible"
 _UPLOAD = re.compile(r"(?:https?://[^/\s]+)?(/uploads/[^\s)\"'<>\]]+)", re.IGNORECASE)
 
 
 def gitlab_media_refs(text: str) -> tuple[MediaRef, ...]:
     """Markdown and HTML image links, including GitLab's relative `/uploads/` paths."""
     found: list[tuple[int, MediaRef]] = []
-    for pattern in (_MARKDOWN_IMAGE, _HTML_IMAGE):
+    for pattern in (_MARKDOWN_IMAGE, HTML_IMAGE):
         for match in pattern.finditer(text):
             url = match.group(1).strip()
             if not url:
@@ -134,38 +124,14 @@ class GitLabMedia:
         own = normalized_origin(origin)
         # Redirects are followed here, not by httpx, which would carry PRIVATE-TOKEN to any host
         # a redirect names.
-        for _hop in range(_MAX_REDIRECTS + 1):
-            same = own is not None and normalized_origin(target) == own
-            headers = {"PRIVATE-TOKEN": token} if same else {}
-            try:
-                await check_fetch_url(target)
-            except HostRefused:
-                return Unavailable(ref, _REFUSED_ADDRESS)
-            except HostLookupFailed as exc:
-                raise MediaTransient(f"looking up {bare(target)} failed: {exc}") from None
-            try:
-                response = await http.get(target, headers=headers)
-            except httpx.TransportError as exc:
-                raise MediaTransient(
-                    f"downloading {bare(target)} failed: {type(exc).__name__}"
-                ) from None
-            location = response.headers.get("location")
-            if not (response.is_redirect and location):
-                break
-            target = urljoin(target, location)
-        else:
-            return Unavailable(ref, UNEXPECTED_REDIRECT)
-        if response.status_code in {401, 403, 404}:
-            reason = NOT_AN_IMAGE if response.status_code == 404 else "not accessible"
-            return Unavailable(ref, reason)
-        if response.status_code >= 400:
-            raise MediaTransient(f"downloading {bare(target)} failed: HTTP {response.status_code}")
-        content = response.content
-        if len(content) > self._limits.image_bytes:
-            return Unavailable(
-                ref, f"over the {self._limits.image_bytes // (1024 * 1024)} MB image limit"
-            )
-        media_type = sniff(content)
-        if media_type is None:
-            return Unavailable(ref, NOT_AN_IMAGE)
-        return Fetched(ref, media_type, content, hashlib.sha256(content).hexdigest())
+        return await fetch_checked(
+            http,
+            ref,
+            target,
+            limits=self._limits,
+            headers_for=lambda url: (
+                {"PRIVATE-TOKEN": token}
+                if own is not None and normalized_origin(url) == own
+                else {}
+            ),
+        )

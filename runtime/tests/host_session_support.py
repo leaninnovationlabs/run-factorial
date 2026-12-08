@@ -1,7 +1,7 @@
-"""Helpers the host session tests share: a short root, a local bare origin, git that reaches it
-in place of GitHub through either CLI's seam, and waits on a session's state. Imported by name,
-which `pythonpath` in the pytest config allows: test modules do not import each other under
-`--import-mode=importlib`.
+"""Helpers the host session tests and the terminal relay tests share: a short root, a local bare
+origin, git that reaches it in place of GitHub through either CLI's seam, and waits on a
+session's state. Imported by name, which `pythonpath` in the pytest config allows: test modules
+do not import each other under `--import-mode=importlib`.
 """
 
 from __future__ import annotations
@@ -243,6 +243,16 @@ async def until(check: Callable[[], Awaitable[bool]], what: str, within: float =
             return
         await asyncio.sleep(0.05)
     raise AssertionError(f"never: {what}")
+
+
+async def eventually(
+    check: Callable[[], bool], what: str, *, within: float = 5, interval: float = 0.05
+) -> None:
+    deadline = asyncio.get_running_loop().time() + within
+    while not check():
+        if asyncio.get_running_loop().time() > deadline:
+            pytest.fail(f"timed out waiting for {what}")
+        await asyncio.sleep(interval)
 
 
 async def reaches(

@@ -19,6 +19,7 @@ from typing import Final
 
 from runtime.adapters._cli.environment import (
     agent_git_identity,
+    build_prompt,
     config_env,
     git_env,
     host_session_environment,
@@ -73,7 +74,7 @@ from runtime.adapters.codex_cli.environment import (
     _credential_free_environment,
     without_host_iam,
 )
-from runtime.adapters.codex_cli.spec import _toml_string, build_config_toml, build_prompt
+from runtime.adapters.codex_cli.spec import build_config_toml, toml_string
 from runtime.contract import McpServerSpec, RunSpec
 
 #: The untrusted seed stops codex loading AGENTS.md itself, so the turn asks for it.
@@ -127,11 +128,11 @@ def tui_config(
         developer_instructions = f"{developer_instructions}\n\n{ASK_TOOL_INSTRUCTION}"
     keys = [
         f"{CONFIG_CHECK_FOR_UPDATE} = false",
-        f"{CONFIG_AUTH_STORE} = {_toml_string(VALUE_AUTH_STORE_FILE)}",
-        f"{CONFIG_LOG_DIR} = {_toml_string(f'{codex_home_real}/{LOG_DIRNAME}')}",
+        f"{CONFIG_AUTH_STORE} = {toml_string(VALUE_AUTH_STORE_FILE)}",
+        f"{CONFIG_LOG_DIR} = {toml_string(f'{codex_home_real}/{LOG_DIRNAME}')}",
     ]
     if developer_instructions is not None:
-        keys.append(f"{CONFIG_DEVELOPER_INSTRUCTIONS} = {_toml_string(developer_instructions)}")
+        keys.append(f"{CONFIG_DEVELOPER_INSTRUCTIONS} = {toml_string(developer_instructions)}")
     features: list[str] = []
     if ask_tool:
         keys.append(f"{CONFIG_SUPPRESS_UNSTABLE_WARNING} = true")
@@ -141,15 +142,15 @@ def tui_config(
         hooks += [
             f"[[{CONFIG_HOOKS}.{event}]]",
             f"[[{CONFIG_HOOKS}.{event}.{CONFIG_HOOK_HANDLERS}]]",
-            f"{CONFIG_HOOK_TYPE} = {_toml_string(VALUE_HOOK_COMMAND)}",
-            f"{CONFIG_HOOK_COMMAND} = {_toml_string(signal_command)}",
+            f"{CONFIG_HOOK_TYPE} = {toml_string(VALUE_HOOK_COMMAND)}",
+            f"{CONFIG_HOOK_COMMAND} = {toml_string(signal_command)}",
             "",
         ]
     for label in HOOK_LABELS.values():
-        key = _toml_string(f"{codex_home_real}/{CONFIG_FILE}:{label}:0:0")
+        key = toml_string(f"{codex_home_real}/{CONFIG_FILE}:{label}:0:0")
         hooks += [
             f"[{CONFIG_HOOKS}.{CONFIG_HOOK_STATE}.{key}]",
-            f"{CONFIG_TRUSTED_HASH} = {_toml_string(hook_hash(label, signal_command))}",
+            f"{CONFIG_TRUSTED_HASH} = {toml_string(hook_hash(label, signal_command))}",
             "",
         ]
     return "\n".join([*keys, "", base.strip("\n"), "", *features, *hooks])
@@ -255,7 +256,9 @@ def resume_argv(
 
 
 def turn_text(spec: RunSpec, attachment_paths: Mapping[str, str]) -> str:
-    """The first turn's file: `build_prompt`'s document, and the AGENTS.md line."""
+    """The first turn's file: `build_prompt`'s document, and the AGENTS.md line. Codex has no
+    system-prompt flag (0.146.0), so the system prompt goes in as config
+    (`developer_instructions`)."""
     prompt = build_prompt(spec, attachment_paths)
     return f"{prompt}\n\n{AGENTS_MD_LINE}"
 

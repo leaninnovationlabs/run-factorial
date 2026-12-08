@@ -1,7 +1,8 @@
 import { type ReactNode, useId, useState } from "react";
 import { useCan } from "../../api/organizationQueries";
 import { useCreateLabels } from "../../api/queries";
-import type { ProjectDetail, ReadinessItem } from "../../api/types";
+import type { ReadinessItem } from "../../api/types/config";
+import type { ProjectDetail } from "../../api/types/projects";
 import { ROLE_ICON } from "../../status";
 import {
   ActionButton,

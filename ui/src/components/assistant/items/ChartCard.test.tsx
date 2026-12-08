@@ -2,7 +2,7 @@
 /** A chart card: the picture, and View data, the same numbers as a table. */
 
 import { afterEach, describe, expect, test } from "vitest";
-import type { ChartPayload } from "../../../api/types";
+import type { ChartPayload } from "../../../api/types/assistant";
 import { byText, click, type Mounted } from "../../../testDom";
 import { mountInAssistant } from "../testFakes";
 import { ChartCard } from "./ChartCard";

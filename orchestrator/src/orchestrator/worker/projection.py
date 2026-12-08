@@ -11,6 +11,8 @@ from orchestrator.adapters.labels import (
     LABEL_BLOCKED,
     LABEL_DONE,
     LABEL_EXIT,
+    LABEL_INTERRUPTED,
+    LABEL_WAITING,
     WAITING_LABELS,
     desired_status_labels,
     step_from_label,
@@ -91,16 +93,22 @@ def _desired_labels(tick: _Tick) -> frozenset[str]:
     # `step_from_label` would otherwise read `factorial:done` as a step named "done" — which
     # `step_label` refuses as reserved, turning a routine tick into a raise.
     if label in DONE_LABELS:
-        return desired_status_labels(tick.issue.labels, done=True)
+        return desired_status_labels(tick.issue.labels, status=LABEL_DONE)
     if label in BLOCKED_LABELS:
-        return desired_status_labels(tick.issue.labels, step=_status_step(tick), blocked=True)
+        return desired_status_labels(
+            tick.issue.labels, step=_status_step(tick), status=LABEL_BLOCKED
+        )
     if label in INTERRUPTED_LABELS:
         # Beside the step label, like `blocked` — so a parked ticket still says WHERE it stopped.
-        return desired_status_labels(tick.issue.labels, step=_status_step(tick), interrupted=True)
+        return desired_status_labels(
+            tick.issue.labels, step=_status_step(tick), status=LABEL_INTERRUPTED
+        )
     if label in WAITING_LABELS:
-        return desired_status_labels(tick.issue.labels, step=_status_step(tick), waiting=True)
+        return desired_status_labels(
+            tick.issue.labels, step=_status_step(tick), status=LABEL_WAITING
+        )
     if label in EXIT_LABELS:
-        return desired_status_labels(tick.issue.labels, step=_status_step(tick), exited=True)
+        return desired_status_labels(tick.issue.labels, step=_status_step(tick), status=LABEL_EXIT)
     step = step_from_label(label)
     if step is not None:
         return desired_status_labels(tick.issue.labels, step=step)

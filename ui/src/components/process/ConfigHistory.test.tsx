@@ -7,7 +7,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "../../api/keys";
-import type { ProcessVersion, ProjectDetail } from "../../api/types";
+import type { ProcessVersion, ProjectDetail } from "../../api/types/projects";
 import { click, type Mounted, mount, settle } from "../../testDom";
 import { clearFlags, FlagGroup } from "../ui/Flag";
 import { ConfigHistory } from "./ConfigHistory";

@@ -22,10 +22,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cache
 from html import unescape
 from html.parser import HTMLParser
@@ -37,37 +36,36 @@ from githubkit import Response
 
 from orchestrator.forge.host import GITHUB_ORIGIN
 from orchestrator.forge.hosts import HostLookupFailed, HostRefused, check_fetch_url
-from orchestrator.github.client import GitHubClient, split_repo
+from orchestrator.forge.media import (
+    CAMO_HOST,
+    HTML_IMAGE,
+    LEGACY_HOST,
+    NOT_AN_IMAGE,
+    SIGNED_HOST,
+    UNEXPECTED_REDIRECT,
+    Fetched,
+    ItemKind,
+    ItemRef,
+    MediaLimits,
+    MediaRef,
+    MediaTransient,
+    Unavailable,
+    bare,
+    sniff,
+)
+from orchestrator.github.client import GitHubClient
+from orchestrator.github.errors import split_repo
 from orchestrator.github.observer import PER_PAGE, raw_pages
 
 __all__ = [
     "NOT_ACCESSIBLE",
-    "NOT_AN_IMAGE",
     "REMOVED",
-    "UNEXPECTED_REDIRECT",
     "Embedded",
-    "Fetched",
     "GitHubMedia",
-    "ItemKind",
-    "ItemRef",
-    "MediaLimits",
-    "MediaRef",
-    "MediaTransient",
-    "MediaType",
-    "RefKind",
     "SignedUrl",
-    "Unavailable",
-    "bare",
     "embedded_media",
     "media_refs",
-    "sniff",
 ]
-
-MediaType = Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
-ItemKind = Literal["issue", "issue_comment", "review", "review_comment"]
-#: `asset`: an upload GitHub hosts. `file`: a non-image upload, which GitHub renders as a link and
-#: never signs. `external`: any other image an author embeds by URL, served through camo.
-RefKind = Literal["asset", "file", "external"]
 
 _UUID: Final = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _UUID_RE: Final = re.compile(_UUID, re.IGNORECASE)
@@ -92,19 +90,6 @@ _USER_IMAGES: Final = re.compile(
     r"https://(?:private-)?user-images\.githubusercontent\.com/[^\s)\"'<>\]]+", re.IGNORECASE
 )
 _MARKDOWN_IMAGE: Final = re.compile(r"!\[[^\]]{0,1024}\]\(\s*<?(https?://[^\s)>]{1,4096})")
-_HTML_IMAGE: Final = re.compile(
-    r"<img\b[^>]{0,1024}?\bsrc\s*=\s*[\"']([^\"'\s]{1,4096})[\"']", re.IGNORECASE
-)
-
-SIGNED_HOST: Final = "private-user-images.githubusercontent.com"
-LEGACY_HOST: Final = "user-images.githubusercontent.com"
-CAMO_HOST: Final = "camo.githubusercontent.com"
-
-
-def bare(url: str) -> str:
-    """`url` without its query or fragment — the only form this module ever prints."""
-    parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
 
 
 def _asset_key(url: str) -> str:
@@ -119,27 +104,6 @@ def _is_github(url: str, origin: str) -> bool:
         host in ("github.com", urlsplit(origin).hostname)
         or host.endswith(".githubusercontent.com")
     )
-
-
-@dataclass(frozen=True, slots=True)
-class MediaRef:
-    """One media link as written in text. `origin` carries no query string, so no signature."""
-
-    kind: RefKind
-    origin: str
-    asset: str
-
-
-@dataclass(frozen=True, slots=True)
-class ItemRef:
-    """One observed item: the issue itself (`id` None), or a comment, review or inline comment on
-    issue or PR `key`. `on_ticket` says which side holds it: the tracker, or the code host (a
-    pull request's text), which decides where its images are fetched."""
-
-    kind: ItemKind
-    key: str
-    id: int | None = None
-    on_ticket: bool = True
 
 
 class SignedUrl:
@@ -191,7 +155,7 @@ def media_refs(text: str, origin: str = GITHUB_ORIGIN) -> tuple[MediaRef, ...]:
     for match in _USER_IMAGES.finditer(text):
         url = unescape(match.group(0))
         found.append((match.start(), MediaRef("asset", bare(url), _asset_key(url))))
-    for pattern in (_MARKDOWN_IMAGE, _HTML_IMAGE):
+    for pattern in (_MARKDOWN_IMAGE, HTML_IMAGE):
         for match in pattern.finditer(text):
             url = unescape(match.group(1))
             try:
@@ -253,19 +217,6 @@ def embedded_media(body_html: str, origin: str = GITHUB_ORIGIN) -> dict[str, Emb
     return out
 
 
-def sniff(content: bytes) -> MediaType | None:
-    """The image type by magic bytes — authoritative over any Content-Type header."""
-    if content.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if content.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if content.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
-        return "image/webp"
-    return None
-
-
 #: Hosts a download may reach. Only ever taken from `body_html`, which GitHub rendered — never
 #: from a URL an author typed.
 _DOWNLOAD_HOSTS: Final = frozenset({SIGNED_HOST, LEGACY_HOST, CAMO_HOST})
@@ -273,76 +224,13 @@ _FULL_JSON: Final = {"Accept": "application/vnd.github.full+json"}
 _MB: Final = 1024 * 1024
 
 
-class _RedactSignedUrls(logging.Filter):
-    """httpx logs every request URL at INFO, and a signed URL is a bearer credential."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple):
-            record.args = tuple(self._bare(arg) for arg in record.args)
-        return True
-
-    @staticmethod
-    def _bare(arg: object) -> object:
-        if isinstance(arg, httpx.URL | str):
-            try:
-                host = urlsplit(str(arg)).hostname
-            except ValueError:
-                return arg
-            if host in _DOWNLOAD_HOSTS or "jwt=" in str(arg) or "token=" in str(arg):
-                return bare(str(arg))
-        return arg
-
-
-logging.getLogger("httpx").addFilter(_RedactSignedUrls())
-
 #: `Unavailable.reason`: what the prompt tells the agent about an image it does not get.
-NOT_AN_IMAGE: Final = "not an image"
 NOT_ACCESSIBLE: Final = "not accessible from this repository"
 REMOVED: Final = "removed or expired"
-UNEXPECTED_REDIRECT: Final = "unexpected redirect"
-
-
-@dataclass(frozen=True, slots=True)
-class Fetched:
-    ref: MediaRef
-    media_type: MediaType
-    content: bytes = field(repr=False)
-    sha256: str
-
-
-@dataclass(frozen=True, slots=True)
-class Unavailable:
-    ref: MediaRef
-    reason: str
-
-
-class MediaTransient(Exception):
-    """GitHub could not serve an image right now.
-
-    Not a `RuntimeError`, so the tick rolls back and the spawn is retried rather than escalated
-    (`worker/failures.py`'s `_PERMANENT_CONFIG_ERRORS`). The message is built from `bare()` URLs
-    only: after enough ticks it becomes a quarantine's recorded error.
-    """
 
 
 class _Expired(Exception):
     """A signed URL GitHub no longer honours: re-sign from a fresh `body_html` and try again."""
-
-
-@dataclass(frozen=True, slots=True)
-class MediaLimits:
-    #: Above 20 images in one request the Anthropic API caps each at 2000 px.
-    images: int = 20
-    #: Under the direct API's 10 MB base64 limit. The claude CLI re-encodes a large image itself;
-    #: codex does not, so this is what bounds its request.
-    image_bytes: int = 5 * _MB
-    #: The Anthropic API's 32 MB request cap, counted before base64 adds a third: the claude CLI
-    #: re-encodes a large image, and OpenAI's cap is 512 MB. Also a bound on stdin and memory.
-    run_bytes: int = 32 * _MB
-    #: Download tries per image; each after the first re-signs from a fresh `body_html`.
-    attempts: int = 3
-    #: The whole resolution, well inside a ticket's lease (`settings.lease_seconds`).
-    budget_seconds: float = 60.0
 
 
 class _Bodies:

@@ -32,7 +32,7 @@ from orchestrator.db.models import (
     TicketStatus,
 )
 from orchestrator.events import EventType, append
-from orchestrator.github.contents import ContentsNotFound
+from orchestrator.forge.contents import ContentsNotFound
 from orchestrator.settings import AuthSettings, Settings
 from runtime.contract import PAGE_MAX_BYTES
 from tests.api_harness import (

@@ -2,7 +2,8 @@
 /** Who spoke: the person by their initials, the assistant by the Factorial mark. */
 
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { AuthProvider } from "../../auth";
 import { type Mounted, mount, settle } from "../../testDom";
 import { AssistantAvatar, initials, PersonAvatar } from "./Avatar";

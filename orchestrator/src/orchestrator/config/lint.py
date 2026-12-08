@@ -22,7 +22,7 @@ from orchestrator.config.conditions import (
     iter_calls,
     iter_conjunctive,
 )
-from orchestrator.config.models import (
+from orchestrator.config.models.process import (
     AgentStep,
     CheckStep,
     FileInput,
@@ -164,8 +164,19 @@ def condition_sites(config: ProcessConfig) -> Iterator[tuple[str, Condition]]:
 
 
 def lint_process(config: ProcessConfig) -> list[LintWarning]:
-    warnings: list[LintWarning] = []
+    return [
+        *_lint_retry_and_escalation(config),
+        *_lint_placeholders(config),
+        *_lint_slug_placement(config),
+        *_lint_globbed_ticket_labels(config),
+        *_lint_check_reruns(config),
+        *_lint_pr_url_without_pr(config),
+        *_lint_agent_steps(config),
+    ]
 
+
+def _lint_retry_and_escalation(config: ProcessConfig) -> list[LintWarning]:
+    warnings: list[LintWarning] = []
     # A step with no retry ANYWHERE is final on its first failure — the config parses, and the
     # ticket just stops. Same for escalation: the failure happens and nobody is told.
     runnable = [s for s in config.steps if not isinstance(s, GateStep)]
@@ -197,7 +208,11 @@ def lint_process(config: ProcessConfig) -> list[LintWarning]:
                     ),
                 )
             )
+    return warnings
 
+
+def _lint_placeholders(config: ProcessConfig) -> list[LintWarning]:
+    warnings: list[LintWarning] = []
     # Placeholders: expansion leaves unknown names literal, so {tickett} reaches GitHub as-is.
     seen: set[tuple[str, str]] = set()
     for loc, text in _template_strings(config):
@@ -229,7 +244,11 @@ def lint_process(config: ProcessConfig) -> list[LintWarning]:
                         ),
                     )
                 )
+    return warnings
 
+
+def _lint_slug_placement(config: ProcessConfig) -> list[LintWarning]:
+    warnings: list[LintWarning] = []
     # {slug} is agent-chosen per step run; before entry there is no agent, and a base branch
     # must exist before the run that would have named it.
     for call in iter_calls(config.entry.when):
@@ -254,7 +273,11 @@ def lint_process(config: ProcessConfig) -> list[LintWarning]:
                     ),
                 )
             )
+    return warnings
 
+
+def _lint_globbed_ticket_labels(config: ProcessConfig) -> list[LintWarning]:
+    warnings: list[LintWarning] = []
     # ticket_label matches exactly — a glob is looked for literally and never matches.
     for loc, condition in condition_sites(config):
         for call in iter_calls(condition):
@@ -269,7 +292,11 @@ def lint_process(config: ProcessConfig) -> list[LintWarning]:
                         ),
                     )
                 )
+    return warnings
 
+
+def _lint_check_reruns(config: ProcessConfig) -> list[LintWarning]:
+    warnings: list[LintWarning] = []
     # A gate that reruns INTO a check step livelocks: the rework attempt re-evaluates the same
     # observed state and usually completes on its own entry tick, the gate reopens, and the
     # standing changes-requested review re-rejects on the same tick — nothing between the two
@@ -291,7 +318,11 @@ def lint_process(config: ProcessConfig) -> list[LintWarning]:
                         ),
                     )
                 )
+    return warnings
 
+
+def _lint_pr_url_without_pr(config: ProcessConfig) -> list[LintWarning]:
+    warnings: list[LintWarning] = []
     # `{pr_url}` in a check outcome resolves only through the step's own `pr:` matcher — with
     # no `pr:` the placeholder stays literal in the projected comment.
     for step in config.steps:
@@ -308,7 +339,11 @@ def lint_process(config: ProcessConfig) -> list[LintWarning]:
                             ),
                         )
                     )
+    return warnings
 
+
+def _lint_agent_steps(config: ProcessConfig) -> list[LintWarning]:
+    warnings: list[LintWarning] = []
     for step in config.steps:
         if not isinstance(step, AgentStep):
             continue
@@ -385,5 +420,4 @@ def lint_process(config: ProcessConfig) -> list[LintWarning]:
                     ),
                 )
             )
-
     return warnings

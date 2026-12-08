@@ -1,4 +1,4 @@
-import type { AgentDetail } from "../../api/types";
+import type { AgentDetail } from "../../api/types/requests";
 import type { ProcessConfigLike } from "../flow";
 
 // A snapshot is `dict[str, Any]` on the wire; `agent` is read only from agent steps.

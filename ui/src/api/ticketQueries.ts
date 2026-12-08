@@ -8,10 +8,9 @@ import type {
   ChangeRequestResult,
   CompletionResult,
   ConflictFixResult,
-  RequestResult,
   RunPreview,
-  TerminalInfo,
-} from "./types";
+} from "./types/requests";
+import type { RequestResult, TerminalInfo } from "./types/tickets";
 
 export function useTicket(ticketId: number) {
   return useQuery({

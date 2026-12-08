@@ -18,12 +18,12 @@ from runtime.ticket_command import (
     PATH_NONE,
 )
 
-__all__ = ["TicketPath", "run_prompt_values", "ticket_path", "ticket_run_env"]
+__all__ = ["TicketPath", "run_prompt_values", "ticket_run_env"]
 
 TicketPath = Literal["forge", "none"]
 
 
-def ticket_path(bindings: ProjectBindings) -> TicketPath:
+def _ticket_path(bindings: ProjectBindings) -> TicketPath:
     """`forge` for an issue of the code repository, which the run's code-host token reaches;
     `none` for every other ticket, which no path reaches from the run (decision 112)."""
     return PATH_FORGE if bindings.ticket_in_code_repo else PATH_NONE
@@ -32,7 +32,7 @@ def ticket_path(bindings: ProjectBindings) -> TicketPath:
 def ticket_run_env(bindings: ProjectBindings, key: str) -> dict[str, SecretStr]:
     """The run's ticket key and path, and on the forge path the repository the command reads
     the issue in. The none path names no repository."""
-    path = ticket_path(bindings)
+    path = _ticket_path(bindings)
     env = {ENV_TICKET_KEY: SecretStr(key), ENV_TICKET_PATH: SecretStr(path)}
     if path == PATH_FORGE:
         env[ENV_TICKET_REPO] = SecretStr(bindings.tracker_ref)

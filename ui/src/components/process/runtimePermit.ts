@@ -1,4 +1,6 @@
-import type { PermitsChange, ProjectDetail, Runtime } from "../../api/types";
+import type { ProjectDetail } from "../../api/types/projects";
+import type { PermitsChange } from "../../api/types/requests";
+import type { Runtime } from "../../api/types/runtimes";
 import { listSetting, RUNTIME_ALLOWLIST } from "../configuration/PermitsBody";
 import { unpermitted } from "./commitGate";
 

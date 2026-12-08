@@ -1,11 +1,11 @@
-import type { StepRun, TicketDetail, TimelineEntry } from "../../api/types";
+import type { StepRun, TicketDetail, TimelineEntry } from "../../api/types/tickets";
 import { latestRunAt } from "../../status";
 import { newest, str } from "./details";
 
-/** The rows that count down a failed run's backoff (`facts.ts`'s `dueAt`). */
+/** The rows that count down a failed run's backoff (`dueAt`, set in `eventFacts/admission.ts` and `eventFacts/runs.ts`). */
 const DUE_ROWS = new Set(["retry_scheduled", "unblocked", "ticket_reentered"]);
 
-/** The run statuses a retry follows: `worker/tick_context.py::_FAILED_STATUSES`. */
+/** The run statuses a retry follows: `db/models.py::FAILED_STATUSES`. */
 const RETRIED = new Set<string>(["failed", "timeout", "cancelled"]);
 
 /** The rows that block a ticket, newest deciding why: `worker/agent_steps.py::_BLOCKED_BY`. */
@@ -37,7 +37,7 @@ export type RetryOffer = PendingRetry & { ticketId: number };
  * The failed run a Retry would follow, or null: the latest run at the ticket's step failed, and
  * the ticket either waits out its backoff or escalated on that very failure. A ticket blocked
  * after the failure by something else, such as a refused spawn, is not an escalation, and the
- * loop refuses a Retry there (`worker/retries.py::escalated_on`).
+ * loop refuses a Retry there (`worker/retries.py::_escalated_on`).
  */
 export function retryOffer(
   ticket: Pick<TicketDetail, "current_step" | "status">,

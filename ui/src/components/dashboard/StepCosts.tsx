@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ProjectDashboard, StepSegment, TicketStepCosts } from "../../api/types";
+import type { ProjectDashboard, StepSegment, TicketStepCosts } from "../../api/types/tickets";
 import { formatCompactCount, formatCost, formatDuration, NO_VALUE } from "../../format";
 import { runShown } from "../../status";
 import {

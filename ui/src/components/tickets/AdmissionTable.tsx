@@ -1,4 +1,4 @@
-import type { PendingIssue, TrackerDisplay } from "../../api/types";
+import type { PendingIssue, TrackerDisplay } from "../../api/types/projects";
 import { ticketHref } from "../../forge";
 import { NO_VALUE } from "../../format";
 import { ticketLabel } from "../../ticketKey";

@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Final
 
-from orchestrator.api.schemas import ChatItemOut, ChatTurnOut
+from orchestrator.api.schemas.assistant import ChatItemOut, ChatTurnOut
 from orchestrator.assistant.items import items_after
 from orchestrator.assistant.turns import current_turn
 from orchestrator.db.session import SessionScope

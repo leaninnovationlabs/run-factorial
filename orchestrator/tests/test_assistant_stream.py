@@ -28,20 +28,17 @@ from orchestrator.assistant.items import append_item, items_after, notify_items,
 from orchestrator.assistant.turns import claim_turn, finish_turn
 from orchestrator.db.models import ChatItem, ChatItemKind, ChatTurnStatus
 from tests.api_harness import TOKEN, build_app, make_settings
-from tests.assistant_fakes import seed_conversation, seed_turn, sessions_of, wipe_chat
+from tests.assistant_fakes import seed_conversation, seed_turn, sessions_of
 
-pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.asyncio(loop_scope="session"),
+    pytest.mark.usefixtures("clean_chat"),
+]
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ME = "api-token"
 Event = dict[str, str]
-
-
-@pytest.fixture(autouse=True)
-async def _clean(maker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
-    await wipe_chat(maker)
-    yield
-    await wipe_chat(maker)
 
 
 @pytest.fixture(autouse=True)

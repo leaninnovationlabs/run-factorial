@@ -1,7 +1,7 @@
 """Live pull-request lookup for a ticket waiting on a human gate.
 
 The timeline records whichever MR the gate opened on; the worker re-resolves the pick every
-tick (`worker/templates._find_pr`). This read gives the dashboard the same live answer for
+tick (`worker/templates.find_pr`). This read gives the dashboard the same live answer for
 links and banners without waiting for a new `gate_waiting` event.
 """
 
@@ -14,7 +14,7 @@ from orchestrator.adapters.bindings import ProjectBindings
 from orchestrator.config import GateStep, ProcessConfig
 from orchestrator.db.models import ProcessVersion, Ticket, TicketStatus
 from orchestrator.github.state import PullRequestState
-from orchestrator.worker.templates import _find_pr, _glob, _resolve_slug, ticket_values
+from orchestrator.worker.templates import find_pr, glob_template, resolve_slug, ticket_values
 
 __all__ = ["observed_gate_pull_request"]
 
@@ -36,10 +36,10 @@ async def observed_gate_pull_request(
         return None
 
     values = ticket_values(ticket, repo=bindings.code_repo, people=bindings.people)
-    slug = await _resolve_slug(session, ticket, config, values)
+    slug = await resolve_slug(session, ticket, config, values)
     if slug is not None:
         values["slug"] = slug
 
-    head = _glob(step.gate.pr.head, values)
-    base = _glob(step.gate.pr.base, values)
-    return _find_pr(await bindings.snapshot(key).pull_requests(), head, base)
+    head = glob_template(step.gate.pr.head, values)
+    base = glob_template(step.gate.pr.base, values)
+    return find_pr(await bindings.snapshot(key).pull_requests(), head, base)

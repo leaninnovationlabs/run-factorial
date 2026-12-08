@@ -120,7 +120,7 @@ from runtime.adapters._cli.paths import (
     delete_credentials,
     existing_run_dir,
     is_run_id,
-    path_slug,
+    new_run_id,
     workspace_dir,
     write_attachments,
     write_new,
@@ -140,6 +140,7 @@ from runtime.adapters._cli.session_reader import (
     SessionReader,
     SessionTranscript,
     TornPoll,
+    crash_reporter,
     login_refused,
     turn_cap_reason,
 )
@@ -149,9 +150,12 @@ from runtime.adapters._cli.session_state import (
     STATE_FILE,
     HostRunState,
     add,
+    begin_segment,
     log_lines,
     merge_warnings,
+    parked_reasons,
     read_state,
+    requested,
 )
 from runtime.adapters._cli.session_state import finalise as _finalise
 from runtime.adapters._cli.session_state import write_state as _write_state
@@ -182,8 +186,6 @@ from runtime.contract import (
 )
 
 __all__ = [
-    "SESSION_FILES",
-    "TMUX_BIN",
     "HostCounter",
     "HostSession",
     "HostTui",
@@ -192,10 +194,7 @@ __all__ = [
     "Tally",
     "TuiLaunch",
     "end_stray",
-    "end_stray_session",
     "ended_config_home",
-    "new_run_id",
-    "sweep_ended",
     "turn_file",
 ]
 
@@ -249,13 +248,7 @@ PROMPT_WAIT: Final = 10.0
 SESSION_ID_WAIT: Final = 30.0
 #: Between two looks at a screen or a folder a launch waits on.
 LOOK_GAP: Final = 0.25
-_PARKED: Final = {
-    ParkReason.USER: "Interrupted by a person. Its workspace is kept for a resume.",
-    ParkReason.IDLE: "Paused while it waits for a person. Its workspace is kept for a resume.",
-    ParkReason.ROLLOVER: "Paused to renew its token. Its workspace is kept for a resume.",
-    ParkReason.CEILING: "Paused at its session time limit. Its workspace is kept for a resume.",
-    ParkReason.EXITED: "Quit from its terminal. Its workspace is kept for a resume.",
-}
+_PARKED: Final = parked_reasons("workspace")
 
 #: Each binary's real path, device, inode, size, mtime and ctime: a replacement that keeps the
 #: path, size and mtime (`cp -p`, `touch -r`) still changes the ctime, which no user can set.
@@ -564,10 +557,6 @@ class _Kept(NamedTuple):
     admin: Path
 
 
-def new_run_id(spec: RunSpec) -> str:
-    return f"{path_slug(spec.ticket)}-{path_slug(spec.agent)}-{uuid.uuid4().hex[:8]}"
-
-
 def _identity(binary: str) -> _Identity:
     real = os.path.realpath(binary)
     try:
@@ -617,32 +606,7 @@ def _server(tmux: str, root: Path, socket: str, run_dir: Path) -> TmuxServer:
     return TmuxServer(tmux, socket, root / tmux_.SESSION_CONF_FILE, run_dir, SESSION)
 
 
-def _begin_segment(state: HostRunState, *, turn: bool, version: int) -> None:
-    """A launch of the session's CLI: its translator starts where the mirrors and the log stand,
-    and its cost from the running total."""
-    state.segments += 1
-    state.segment_turn = turn
-    state.segment_start = state.offset
-    state.segment_log_start = state.log_read
-    state.cost_base = state.cost_seen
-    state.usage_base = state.live_usage
-    state.transcript_version = version
-    state.signals.start_segment(turn=turn)
-
-
-def _requested(state: HostRunState) -> tuple[RunStatus, str]:
-    """The outcome and the reason a stop someone asked for ends the run with."""
-    if state.stopping is not RunStatus.INTERRUPTED:
-        return RunStatus.CANCELLED, "cancelled by the operator"
-    return RunStatus.INTERRUPTED, _PARKED[state.park_reason or ParkReason.USER]
-
-
-def _report_crash(task: asyncio.Task[None]) -> None:
-    if not task.cancelled() and (exc := task.exception()) is not None:
-        log.error("supervising %s crashed", task.get_name(), exc_info=exc)
-
-
-def _lock(run_dir: Path) -> int | None:
+def _supervise_lock(run_dir: Path) -> int | None:
     """The run's supervise lock, or None while another supervisor holds it, in this process or
     another: a flock belongs to its open file, so a second open conflicts even here. Taken on
     the loop, never in a thread, so a cancelled caller cannot leave it held."""
@@ -662,7 +626,7 @@ def _lock(run_dir: Path) -> int | None:
 
 
 def _launch_lock(run_dir: Path) -> int:
-    if (held := _lock(run_dir)) is None:
+    if (held := _supervise_lock(run_dir)) is None:
         raise AdapterUnavailable(f"another supervisor reads run {run_dir.name}'s session")
     return held
 
@@ -1278,7 +1242,7 @@ class HostSession:
                 session_log=session_log,
                 **(own or {}),
             )
-            _begin_segment(state, turn=True, version=tui.transcript_version)
+            begin_segment(state, turn=True, version=tui.transcript_version)
             await asyncio.to_thread(_write_state, run_dir, state)
         except BaseException:
             os.close(lock)
@@ -1400,7 +1364,7 @@ class HostSession:
             state.finishing = state.park_ended = False
             state.workspace_real = workspace_real
             state.bot_login = bot_login
-            _begin_segment(state, turn=turn is not None, version=tui.transcript_version)
+            begin_segment(state, turn=turn is not None, version=tui.transcript_version)
             if turn is None and not tui.turnless_hook:
                 # Its consent saw it reach its prompt, the only word on that until a human types.
                 state.signals.note_at_prompt(self._now())
@@ -1591,7 +1555,7 @@ class HostSession:
                 session_log=prev.session_log,
                 **fields,
             )
-            _begin_segment(state, turn=True, version=tui.transcript_version)
+            begin_segment(state, turn=True, version=tui.transcript_version)
             await asyncio.to_thread(_write_state, run_dir, state)
         except BaseException as exc:
             os.close(lock)
@@ -1710,7 +1674,7 @@ class HostSession:
             raise AdapterUnavailable("tmux is not on the worker's PATH")
         root = self._require_root()
         socket = tmux_.socket_path(root, run_id, "s", AgentRuntimeError)
-        lock = _lock(run_dir)
+        lock = _supervise_lock(run_dir)
         if lock is None:
             return read_state(run_dir, run_id).status
         try:
@@ -1797,7 +1761,7 @@ class HostSession:
         except BaseException:
             os.close(lock)
             raise
-        task.add_done_callback(_report_crash)
+        task.add_done_callback(crash_reporter(log))
         # However the supervisor ends, a cancel before its first step included.
         task.add_done_callback(lambda _: os.close(lock))
         supervisor.task = task
@@ -2118,7 +2082,7 @@ class _HostSessionSupervisor(SessionReader[HostRunState, HostCounter]):
     ) -> tuple[RunStatus, str | None]:
         state = self._state
         if state.stopping is not None:
-            return _requested(state)
+            return requested(state, _PARKED)
         if self._override is not None:
             return self._override
         if lost and not state.finishing:

@@ -9,7 +9,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { keys, useReview } from "../../api/queries";
-import type { ParkReason, Review, StepRun } from "../../api/types";
+import type { Review } from "../../api/types/requests";
+import type { ParkReason, StepRun } from "../../api/types/tickets";
 import { conditionCalls, type ProcessConfigLike } from "../flow";
 
 /** Whether the step's pinned postconditions call `request_approval()`. Config refuses the

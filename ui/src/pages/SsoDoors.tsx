@@ -5,7 +5,7 @@
  * `signIn.css` draws it.
  */
 
-import { googleLoginUrl, oidcLoginUrl } from "../api/client";
+import { googleLoginUrl, oidcLoginUrl } from "../api/accountApi";
 import googleG from "./google-g.png";
 
 type SsoDoorsProps = {

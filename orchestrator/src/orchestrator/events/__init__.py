@@ -10,17 +10,16 @@ from orchestrator.events.channels import (
     wake_inspect,
     wake_ticket,
 )
+from orchestrator.events.overview import factory_overview, sandbox_waits
 from orchestrator.events.read_models import (
     ProjectSpend,
     TicketRow,
     cost_per_ticket,
-    factory_overview,
     in_flight_runs,
     pipeline_board,
     project_spend,
     project_tickets,
     recent_events,
-    sandbox_waits,
     ticket_park_reason,
     ticket_timeline,
 )

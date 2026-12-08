@@ -6,6 +6,14 @@ import { useOrg } from "../org";
 import { api } from "./client";
 import { keys } from "./keys";
 
+export function useInvitePreview(token: string) {
+  return useQuery({
+    queryKey: keys.invitePreview(token),
+    queryFn: () => api.previewInvite(token),
+    retry: false,
+  });
+}
+
 export function useOrganizations() {
   return useQuery({ queryKey: keys.organizations, queryFn: api.listOrganizations });
 }

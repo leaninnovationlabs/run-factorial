@@ -11,7 +11,7 @@
 
 import { useEffect, useState } from "react";
 import { useUpdateRuntime } from "../../api/queries";
-import type { Runtime } from "../../api/types";
+import type { Runtime } from "../../api/types/runtimes";
 import {
   Button,
   ErrorMessage,

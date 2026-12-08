@@ -1,7 +1,14 @@
 /** The frames' sizes and the reader's saved choices: kept inside the window, and never trusted. */
 
 import { describe, expect, test } from "vitest";
-import { clampDock, clampMini, DEFAULT_PREFS, MINI_MIN, parsePrefs, presetOf } from "./frames";
+import {
+  clampDock,
+  clampMini,
+  DEFAULT_FRAME_PREFS,
+  MINI_MIN,
+  parseFramePrefs,
+  presetOf,
+} from "./frames";
 
 const WINDOW = { width: 1024, height: 768 };
 
@@ -32,8 +39,8 @@ describe("the small window's size", () => {
 
 describe("the reader's saved choices", () => {
   test("nothing saved is the defaults: a medium window, small text", () => {
-    expect(parsePrefs(null)).toEqual(DEFAULT_PREFS);
-    expect(DEFAULT_PREFS).toEqual({
+    expect(parseFramePrefs(null)).toEqual(DEFAULT_FRAME_PREFS);
+    expect(DEFAULT_FRAME_PREFS).toEqual({
       mini: { width: 384, height: 480 },
       dock: 400,
       text: "small",
@@ -41,9 +48,9 @@ describe("the reader's saved choices", () => {
   });
 
   test("junk is the defaults", () => {
-    expect(parsePrefs("{not json")).toEqual(DEFAULT_PREFS);
-    expect(parsePrefs('"a string"')).toEqual(DEFAULT_PREFS);
-    expect(parsePrefs("null")).toEqual(DEFAULT_PREFS);
+    expect(parseFramePrefs("{not json")).toEqual(DEFAULT_FRAME_PREFS);
+    expect(parseFramePrefs('"a string"')).toEqual(DEFAULT_FRAME_PREFS);
+    expect(parseFramePrefs("null")).toEqual(DEFAULT_FRAME_PREFS);
   });
 
   test("each choice is checked on its own, so one bad value does not lose the rest", () => {
@@ -54,13 +61,13 @@ describe("the reader's saved choices", () => {
       dock: 520,
       text: "huge",
     });
-    expect(parsePrefs(stored)).toEqual({ ...DEFAULT_PREFS, dock: 520 });
+    expect(parseFramePrefs(stored)).toEqual({ ...DEFAULT_FRAME_PREFS, dock: 520 });
   });
 
   test("a saved size out of range is brought into range", () => {
     const stored = JSON.stringify({ mini: { width: 20, height: 99999 }, dock: 5 });
-    expect(parsePrefs(stored)).toEqual({
-      ...DEFAULT_PREFS,
+    expect(parseFramePrefs(stored)).toEqual({
+      ...DEFAULT_FRAME_PREFS,
       mini: { width: MINI_MIN.width, height: 99999 },
       dock: 320,
     });

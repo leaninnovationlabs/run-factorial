@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.access import OWNER
 from orchestrator.api.services.organizations import default_organization_id
-from orchestrator.db.models import AppUser, OrganizationMember, Role, RolePermission
+from orchestrator.db.models import AppUser, Organization, OrganizationMember, Role, RolePermission
 
 #: What a row records for the shared API token, which no membership names.
 OPERATOR_PRINCIPAL = "api-token"
@@ -68,3 +68,15 @@ async def viewer_role(session: AsyncSession, organization_id: int) -> int:
     session.add(RolePermission(role_id=role.id, permission_key="org:read"))
     await session.flush()
     return role.id
+
+
+async def new_organization(
+    session: AsyncSession, *, name: str = "Acme", commit: bool = False
+) -> Organization:
+    organization = Organization(slug=f"org-{uuid4().hex[:12]}", name=name, updated_by="test")
+    session.add(organization)
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
+    return organization

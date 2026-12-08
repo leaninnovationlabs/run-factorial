@@ -556,7 +556,7 @@ def test_stacked_gate_two_has_no_rework_edge(stacked_process: ProcessConfig) -> 
     approved and merged impl PR #A, that PR was frozen merged-AND-approved, so a
     `rerunStep: build` edge here would have let a rework open an unreviewed #B, have the code
     review gate
-    re-satisfied by #A's stale approval, and have `_find_pr` (prefer open, then newest) merge
+    re-satisfied by #A's stale approval, and have `find_pr` (prefer open, then newest) merge
     #B: the human code review skipped on every traversal after the first.
 
     A second failure sat on the same edge: a gate-2 reviewer who CLOSES the spec PR makes

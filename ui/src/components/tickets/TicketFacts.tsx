@@ -1,4 +1,4 @@
-import type { TicketDetail } from "../../api/types";
+import type { TicketDetail } from "../../api/types/tickets";
 import { formatAbsolute, formatCost, formatElapsed, formatTokens, shortSha } from "../../format";
 import type { TicketCondition } from "../../status";
 import type { ActivityTotals } from "../activity";

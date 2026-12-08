@@ -43,7 +43,7 @@ from orchestrator.api.access import needs
 from orchestrator.api.activity import parse_activity
 from orchestrator.api.auth import CallerDep, PersonDep, PrincipalDep
 from orchestrator.api.deps import RunObserverDep, RuntimeAdapterDep, SessionDep, SettingsDep
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.tickets import (
     ActivityTurnOut,
     ApproveIn,
     ChangedFileOut,

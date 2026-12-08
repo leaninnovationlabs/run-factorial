@@ -87,11 +87,10 @@ ALLOWED: list[tuple[str, str, str]] = [
     ),
     ("orchestrator/src/orchestrator/assistant/prompts/system.md", '"we"', "states the rule"),
     (
-        "runtime/src/runtime/adapters/_cli/host_session.py",
+        "runtime/src/runtime/adapters/_cli/session_state.py",
         "cancelled by",
         "the runtime's stop reason",
     ),
-    ("runtime/src/runtime/adapters/e2b/adapter.py", "cancelled by", "the runtime's stop reason"),
     (
         "spec-page/SKILL.md",
         "\N{BOX DRAWINGS LIGHT HORIZONTAL}\N{BLACK RIGHT-POINTING TRIANGLE}",

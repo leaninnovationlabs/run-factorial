@@ -41,19 +41,21 @@ from orchestrator.api.deps import (
     read_bindings,
 )
 from orchestrator.api.gate_pull import observed_gate_pull_request
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.common import (
     BoardCellOut,
     BoardResponse,
-    ExitIn,
-    GatePullRequestOut,
     InFlightRunOut,
     ProjectSpendOut,
+)
+from orchestrator.api.schemas.overview import SandboxWaitOut
+from orchestrator.api.schemas.tickets import (
+    ExitIn,
+    GatePullRequestOut,
     RedoIn,
     RefreshOut,
     RequestOut,
     RestartIn,
     RestartPreviewOut,
-    SandboxWaitOut,
     StepRunOut,
     TicketDetail,
     TicketIssueOut,
@@ -331,13 +333,28 @@ async def refresh_ticket(ticket_id: int, session: SessionDep, response: Response
     )
 
 
-async def _require_ticket(session: AsyncSession, ticket_id: int) -> Ticket:
-    ticket = (
-        await session.execute(select(Ticket).where(Ticket.id == ticket_id))
-    ).scalar_one_or_none()
-    if ticket is None:
+def _or_404[T](found: T | None) -> T:
+    if found is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
-    return ticket
+    return found
+
+
+async def _require_ticket(session: AsyncSession, ticket_id: int) -> Ticket:
+    return _or_404(
+        (await session.execute(select(Ticket).where(Ticket.id == ticket_id))).scalar_one_or_none()
+    )
+
+
+async def _ticket_with_project(session: AsyncSession, ticket_id: int) -> tuple[Ticket, Project]:
+    row = (
+        await session.execute(
+            select(Ticket, Project)
+            .join(Project, Project.id == Ticket.project_id)
+            .where(Ticket.id == ticket_id)
+        )
+    ).one_or_none()
+    ticket, project = _or_404(row)
+    return ticket, project
 
 
 @router.post(
@@ -466,15 +483,15 @@ async def get_ticket_by_external_key(
     key must never be readable as an internal id. Unique per project: one ticket source per
     project, and `(ticket_source_id, external_key)` is unique.
     """
-    ticket = (
-        await session.execute(
-            select(Ticket).where(
-                Ticket.project_id == project_id, Ticket.external_key == external_key
+    ticket = _or_404(
+        (
+            await session.execute(
+                select(Ticket).where(
+                    Ticket.project_id == project_id, Ticket.external_key == external_key
+                )
             )
-        )
-    ).scalar_one_or_none()
-    if ticket is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
+        ).scalar_one_or_none()
+    )
     return await _ticket_detail(session, ticket)
 
 
@@ -495,9 +512,7 @@ async def get_ticket_process(ticket_id: int, session: SessionDep) -> TicketProce
             .where(Ticket.id == ticket_id)
         )
     ).one_or_none()
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
-    ticket, version = row
+    ticket, version = _or_404(row)
     return TicketProcessOut(
         ticket_id=ticket.id,
         process_version_id=version.id,
@@ -522,16 +537,7 @@ async def get_ticket_issue(
     (`ProjectBindings.tracker_ref`), which is `repo` in the answer. A key the tracker's grammar
     refuses is a 422, never a read of another ticket.
     """
-    row = (
-        await session.execute(
-            select(Ticket, Project)
-            .join(Project, Project.id == Ticket.project_id)
-            .where(Ticket.id == ticket_id)
-        )
-    ).one_or_none()
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
-    ticket, project = row
+    ticket, project = await _ticket_with_project(session, ticket_id)
     if read_issue is None:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, await unbound_reason(session, project)
@@ -581,16 +587,7 @@ async def get_ticket_gate_pull_request(
     Unlike `gate_waiting`'s stored `pr_number`, this is recomputed from the pinned gate's
     head/base globs and the forge listing — the same pick `_gate_step` uses each tick.
     """
-    row = (
-        await session.execute(
-            select(Ticket, Project)
-            .join(Project, Project.id == Ticket.project_id)
-            .where(Ticket.id == ticket_id)
-        )
-    ).one_or_none()
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
-    ticket, project = row
+    ticket, project = await _ticket_with_project(session, ticket_id)
     try:
         bindings = await read_bindings(session, project, github_for)
         pull_request = (

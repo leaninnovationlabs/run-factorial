@@ -56,6 +56,7 @@ from orchestrator.config import (
 )
 from orchestrator.config.conditions import awaits_review
 from orchestrator.db.models import (
+    FAILED_STATUSES,
     Event,
     Project,
     StepRun,
@@ -119,9 +120,8 @@ from orchestrator.worker.restarts import (
     restart,
 )
 from orchestrator.worker.retries import STEP_RETRY_EVENTS, answer_step_retry
-from orchestrator.worker.templates import _resolve_slug, ticket_values
+from orchestrator.worker.templates import resolve_slug, ticket_values
 from orchestrator.worker.tick_context import (
-    _FAILED_STATUSES,
     Launches,
     _apply_outcome,
     _EvaluationUnavailable,
@@ -187,13 +187,61 @@ async def reconcile_ticket(
     `listings` is the tick's parked cache (decision 30); None reads every issue per ticket,
     which is what every test that does not opt in exercises.
     """
+    obs = await _observe_phase(
+        session,
+        ticket,
+        deps,
+        lease_owner=lease_owner,
+        lease_ttl=lease_ttl,
+        listings=listings,
+        launches=launches,
+    )
+    if obs is None:
+        return
+    tick = obs.tick
+    # Beside the transition, never instead of it: an output record changes no state the loop owns
+    # (decision 71).
+    await observe_pending_outputs(tick)
+
+    if await _answer_requests(ticket, obs):
+        return
+
+    await _act_phase(session, ticket, tick)
+    _observe_title(ticket, obs.issue)
+    await _project(tick)
+
+
+@dataclass(frozen=True, slots=True)
+class _Observed:
+    """What `_observe_phase` hands the rest of `reconcile_ticket`."""
+
+    tick: _Tick
+    issue: IssueState
+    requests: _Requests
+    exit_via: str | None
+    exit_parked: bool
+    resume_request: Event | None
+    unblock_request: Event | None
+
+
+async def _observe_phase(
+    session: AsyncSession,
+    ticket: Ticket,
+    deps: ReconcileDeps,
+    *,
+    lease_owner: str,
+    lease_ttl: timedelta,
+    listings: ParkedListings | None,
+    launches: Launches | None,
+) -> _Observed | None:
+    """None when this tick parks or holds the ticket without a transition."""
     note(
         project_id=ticket.project_id,
         process_version_id=ticket.process_version_id,
         step=ticket.current_step,
     )
     if ticket.status == TicketStatus.DONE:
-        return
+        return None
 
     # Beside the transition and ahead of the parks: a preview is no state the loop owns, and an
     # interrupted ticket can still be previewed (decision 54).
@@ -204,19 +252,19 @@ async def reconcile_ticket(
 
     bindings = await deps.bindings_or_hold(session, project)
     if bindings is None:
-        return
+        return None
     # A ticket source moves and quarantines its exited tickets in one transaction, so a pass
     # leased before the move that read the new reference above finds the quarantine here. Read
     # from the row: `ticket` may have been loaded before the move committed.
     quarantined = select(Ticket.quarantined_at).where(Ticket.id == ticket.id)
     if await session.scalar(quarantined) is not None:
-        return
+        return None
     until = bindings.forge.hold_until(bindings.code_repo) or bindings.tracker.hold_until(
         bindings.tracker_ref
     )
     if until is not None:
         logger.debug("project %s waits for its tracker or forge until %s", project.name, until)
-        return
+        return None
     source: StateSource = bindings.snapshot(ticket.external_key)
     labels = PARKING_LABELS_BY_STATUS.get(ticket.status)
     if labels is not None:
@@ -257,7 +305,7 @@ async def reconcile_ticket(
         # Off the floor and nobody has asked for it back: the label only a human removes is
         # still there, so this tick observes the title and nothing else (decision 29).
         _observe_title(ticket, issue)
-        return
+        return None
 
     if isinstance(source, SeededIssue) and issue.state == "closed":
         # A seeded "closed" is a listing's word from earlier in the tick, and the two decisions
@@ -322,9 +370,9 @@ async def reconcile_ticket(
         if await _recheck_if_due(
             session, ticket, deps, config, partial(tick_for, source=source, issue=issue), locked
         ):
-            return
+            return None
         _observe_title(ticket, issue)
-        return
+        return None
 
     if isinstance(source, SeededIssue):
         # Past both parks, every remaining path is a transition that writes, and `_project`
@@ -336,10 +384,22 @@ async def reconcile_ticket(
         issue = await source.issue()
 
     tick = await tick_for(source=source, issue=issue)
-    # Beside the transition, never instead of it: an output record changes no state the loop owns
-    # (decision 71).
-    await observe_pending_outputs(tick)
+    return _Observed(
+        tick=tick,
+        issue=issue,
+        requests=requests,
+        exit_via=exit_via,
+        exit_parked=exit_parked,
+        resume_request=resume_request,
+        unblock_request=unblock_request,
+    )
 
+
+async def _answer_requests(ticket: Ticket, obs: _Observed) -> bool:
+    """Answer the exit and the pending requests; True when one of them was the transition."""
+    tick, issue, requests = obs.tick, obs.issue, obs.requests
+    exit_via, exit_parked = obs.exit_via, obs.exit_parked
+    resume_request, unblock_request = obs.resume_request, obs.unblock_request
     if exit_via is not None:
         # Ahead of the release and act phases: an exit is the tick's one transition whatever
         # else the ticket was about to do (decision 29).
@@ -364,20 +424,20 @@ async def reconcile_ticket(
             )
         _observe_title(ticket, issue)
         await _project(tick)
-        return
+        return True
 
     if requests.restart is not None:
         await restart(tick, requests.restart)
         _observe_title(ticket, issue)
         await _project(tick)
-        return
+        return True
 
     if requests.redo is not None:
         await redo(tick, requests.redo)
         if ticket.status != TicketStatus.EXITED or exit_parked:
             _observe_title(ticket, issue)
             await _project(tick)
-            return
+            return True
         # Refused, and someone asked the exited ticket back: the re-entry below is this tick's
         # transition, and projecting first would put back the `factorial:exit` they removed.
 
@@ -390,24 +450,24 @@ async def reconcile_ticket(
             await answer_step_retry(tick, requests.retry)
         if exit_parked:
             _observe_title(ticket, issue)
-            return
+            return True
         await _reenter(tick)
         _observe_title(ticket, issue)
         await _project(tick)
-        return
+        return True
 
     if requests.retry is not None:
         # A refusal on a BLOCKED ticket is not projected, as an un-block's is not below.
         if await answer_step_retry(tick, requests.retry) or ticket.status != TicketStatus.BLOCKED:
             await _project(tick)
         _observe_title(ticket, issue)
-        return
+        return True
 
     # A refused or still-pending request falls through: a refusal is no transition.
     if requests.completion is not None and await _completion_requested(tick, requests.completion):
         _observe_title(ticket, issue)
         await _project(tick)
-        return
+        return True
 
     if ticket.status == TicketStatus.BLOCKED:
         # The label is gone: a human removed it (design.md §2.2 — human edits are observed input,
@@ -430,17 +490,21 @@ async def reconcile_ticket(
                     # Not projected: nothing transitioned, and for a parked run `_steady_label`
                     # would put `factorial:blocked` over the park's own label.
                     _observe_title(ticket, issue)
-                    return
+                    return True
             elif issue.labels & PARKING_LABELS:
                 # Only a refused request for a run no longer parked gets here: the park holds.
                 _observe_title(ticket, issue)
-                return
+                return True
             else:
                 await _release(tick, _UNBLOCK, via="label")
         _observe_title(ticket, issue)
         await _project(tick)
-        return
+        return True
+    return False
 
+
+async def _act_phase(session: AsyncSession, ticket: Ticket, tick: _Tick) -> None:
+    config = tick.config
     # The act phase runs inside its own SAVEPOINT so a failed evaluation read
     # (`_EvaluationUnavailable`) erases exactly the half-made transition and nothing else — e.g. a
     # `_poll_run` that already marked its run SUCCEEDED before `_accept`'s postconditions raised.
@@ -471,9 +535,10 @@ async def reconcile_ticket(
                     elif isinstance(step, CheckStep):
                         await _check_step(tick, step)
                     else:
-                        # `Step` (config/models.py) is a closed discriminated union; reaching
-                        # here means it grew a member this dispatch was never updated for. Same
-                        # closed-set discipline as `_resolve_input_refs`' `BareInputSource` guard.
+                        # `Step` (config/models/process.py) is a closed discriminated union;
+                        # reaching here means it grew a member this dispatch was never updated for.
+                        # Same closed-set discipline as `_resolve_input_refs`' `BareInputSource`
+                        # guard.
                         raise ValueError(
                             f"step {step.name!r} has kind {type(step).__name__}, which "
                             "reconcile_ticket's dispatch does not handle it"
@@ -500,9 +565,6 @@ async def reconcile_ticket(
         # transition it announced.
         tick.plan = _Plan()
 
-    _observe_title(ticket, issue)
-    await _project(tick)
-
 
 async def _tick_for(
     session: AsyncSession,
@@ -523,9 +585,9 @@ async def _tick_for(
 ) -> _Tick:
     values = ticket_values(ticket, repo=project.github_repo, people=bindings.people)
     # `{slug}` carry-forward, read back per tick from durable `Artifact` rows: see
-    # `templates._resolve_slug` for when it resolves and `templates._glob` for why matchers never
-    # take it.
-    slug = await _resolve_slug(session, ticket, config, values)
+    # `templates.resolve_slug` for when it resolves and `templates.glob_template` for why matchers
+    # never take it.
+    slug = await resolve_slug(session, ticket, config, values)
     if slug is not None:
         values["slug"] = slug
     return _Tick(
@@ -891,81 +953,12 @@ async def _grant_attempt(tick: _Tick, gesture: _Gesture, **details: object) -> b
             f"again and the ticket goes back to `{returned_to}`."
         )
     else:
-        retry = _retry_policy(tick.config, step)
-        if (
-            latest is not None
-            and StepRunStatus(latest.status) in _FAILED_STATUSES
-            and retry is None
-        ):
-            if not_needed is None:
-                # The fix may need no attempt at all, so a restart from the first step is the
-                # wrong remedy to name. Refused all the same: with no retry rule nothing would
-                # ask the forge again, and the ticket would run on in silence.
-                tick.plan.comments.append(
-                    f"{gesture.noun} `{step.name}` refused for now: the forge has not said yet "
-                    "whether the pull request still needs a fix. Try again in a minute."
-                )
-                return False
-            # Refuse outright — see this function's docstring. The remedy the comment names must
-            # respect config pinning: this ticket keeps the process version stamped at admission,
-            # so an edit to its process file reaches it only through a restart.
-            tick.plan.comments.append(
-                f"{gesture.noun} `{step.name}` refused: this ticket's process has no retry rule "
-                f"(neither `{step.name}.retry` nor `defaults.retry`), so there is no new attempt "
-                "to give it. Add a `retry:` block to the process file in `.factorial/processes/`, "
-                "sync it, then restart the ticket on the latest version: it starts again from "
-                "its first step."
-            )
+        acknowledged = await _retry_acknowledgment(
+            tick, gesture, step, latest, next_attempt, not_needed
+        )
+        if acknowledged is None:
             return False
-
-        # Lead with the true cause: a skimming operator stops at the first clause, so the
-        # unmet-preconditions case must not open with "retrying … shortly" (the wait there is
-        # precondition-bound, not backoff-bound).
-        comment = f"{gesture.verb}: retrying `{step.name}` (attempt {next_attempt}) shortly."
-        if gesture.starting is not None:
-            comment = f"{gesture.starting}: starting `{step.name}` (attempt {next_attempt})."
-        if retry is not None and latest is not None and latest.ended_at is not None:
-            # Measured from the FAILED RUN'S END, never from this gesture: every non-gate kind's
-            # FAILED branch gates its retry on `_retry_ready`, which reads exactly this sum
-            # through `_retry_due`. A human who un-blocks two minutes after the escalation still
-            # waits out the remaining eight.
-            due_at = latest.ended_at + retry.backoff
-        if isinstance(step, AgentStep) and step.preconditions is not None:
-            # Caught locally rather than routed through `_observed`: falling through would
-            # re-assert the BLOCKED label over the human's own un-block gesture, after which
-            # `reconcile_ticket`'s stays-blocked check waits forever. This evaluate only decorates
-            # the acknowledgment, so when it cannot answer the un-block still proceeds on the
-            # observed gesture and `_start_attempt` re-evaluates for real before anything spawns.
-            try:
-                result = await evaluate(step.preconditions, tick.ctx)
-            except Exception:
-                logger.exception(
-                    "ticket %s step %s: precondition evaluation failed during un-block; "
-                    "proceeding without naming preconditions",
-                    tick.ticket.external_key,
-                    step.name,
-                )
-                result = None
-            if result is not None and not result.value:
-                # Name it, don't predict it — see this function's docstring.
-                waiting_for = "; ".join(needs(result))
-                comment = (
-                    f"{gesture.verb}, but `{step.name}` can't start yet: it is still waiting for "
-                    f"{waiting_for}. Attempt {next_attempt} starts when it can."
-                )
-                # The wait stopped being the clock's, so the countdown goes with the wording:
-                # `_start_attempt` declines on the predicate every tick however long ago the
-                # backoff cleared, and a timer that runs out on nothing happening is the same
-                # misdirection the sentence above exists to avoid.
-                due_at = None
-        if not_needed is None:
-            # Neither a retry nor a return can be promised: `_start_attempt` decides when the
-            # forge answers.
-            comment = (
-                f"{gesture.verb}: the forge has not said yet whether the pull request still "
-                f"needs a fix. `{step.name}` (attempt {next_attempt}) runs only if it does."
-            )
-            due_at = None
+        comment, due_at = acknowledged
         tick.plan.comments.append(comment)
 
     await tick.emit(
@@ -983,13 +976,102 @@ async def _grant_attempt(tick: _Tick, gesture: _Gesture, **details: object) -> b
     return True
 
 
+async def _retry_acknowledgment(
+    tick: _Tick,
+    gesture: _Gesture,
+    step: AgentStep | ActionStep | CheckStep,
+    latest: StepRun | None,
+    next_attempt: int,
+    not_needed: bool | None,
+) -> tuple[str, datetime | None] | None:
+    """`_grant_attempt`'s comment and `due_at` for a step that retries. None when it refuses,
+    after queuing the refusal's own comment."""
+    due_at: datetime | None = None
+    retry = _retry_policy(tick.config, step)
+    if (
+        latest is not None
+        and StepRunStatus(latest.status) in FAILED_STATUSES
+        and retry is None
+    ):
+        if not_needed is None:
+            # The fix may need no attempt at all, so a restart from the first step is the
+            # wrong remedy to name. Refused all the same: with no retry rule nothing would
+            # ask the forge again, and the ticket would run on in silence.
+            tick.plan.comments.append(
+                f"{gesture.noun} `{step.name}` refused for now: the forge has not said yet "
+                "whether the pull request still needs a fix. Try again in a minute."
+            )
+            return None
+        # Refuse outright — see `_grant_attempt`'s docstring. The remedy the comment names must
+        # respect config pinning: this ticket keeps the process version stamped at admission,
+        # so an edit to its process file reaches it only through a restart.
+        tick.plan.comments.append(
+            f"{gesture.noun} `{step.name}` refused: this ticket's process has no retry rule "
+            f"(neither `{step.name}.retry` nor `defaults.retry`), so there is no new attempt "
+            "to give it. Add a `retry:` block to the process file in `.factorial/processes/`, "
+            "sync it, then restart the ticket on the latest version: it starts again from "
+            "its first step."
+        )
+        return None
+
+    # Lead with the true cause: a skimming operator stops at the first clause, so the
+    # unmet-preconditions case must not open with "retrying … shortly" (the wait there is
+    # precondition-bound, not backoff-bound).
+    comment = f"{gesture.verb}: retrying `{step.name}` (attempt {next_attempt}) shortly."
+    if gesture.starting is not None:
+        comment = f"{gesture.starting}: starting `{step.name}` (attempt {next_attempt})."
+    if retry is not None and latest is not None and latest.ended_at is not None:
+        # Measured from the FAILED RUN'S END, never from this gesture: every non-gate kind's
+        # FAILED branch gates its retry on `_retry_ready`, which reads exactly this sum
+        # through `_retry_due`. A human who un-blocks two minutes after the escalation still
+        # waits out the remaining eight.
+        due_at = latest.ended_at + retry.backoff
+    if isinstance(step, AgentStep) and step.preconditions is not None:
+        # Caught locally rather than routed through `_observed`: falling through would
+        # re-assert the BLOCKED label over the human's own un-block gesture, after which
+        # `reconcile_ticket`'s stays-blocked check waits forever. This evaluate only decorates
+        # the acknowledgment, so when it cannot answer the un-block still proceeds on the
+        # observed gesture and `_start_attempt` re-evaluates for real before anything spawns.
+        try:
+            result = await evaluate(step.preconditions, tick.ctx)
+        except Exception:
+            logger.exception(
+                "ticket %s step %s: precondition evaluation failed during un-block; "
+                "proceeding without naming preconditions",
+                tick.ticket.external_key,
+                step.name,
+            )
+            result = None
+        if result is not None and not result.value:
+            # Name it, don't predict it — see `_grant_attempt`'s docstring.
+            waiting_for = "; ".join(needs(result))
+            comment = (
+                f"{gesture.verb}, but `{step.name}` can't start yet: it is still waiting for "
+                f"{waiting_for}. Attempt {next_attempt} starts when it can."
+            )
+            # The wait stopped being the clock's, so the countdown goes with the wording:
+            # `_start_attempt` declines on the predicate every tick however long ago the
+            # backoff cleared, and a timer that runs out on nothing happening is the same
+            # misdirection the sentence above exists to avoid.
+            due_at = None
+    if not_needed is None:
+        # Neither a retry nor a return can be promised: `_start_attempt` decides when the
+        # forge answers.
+        comment = (
+            f"{gesture.verb}: the forge has not said yet whether the pull request still "
+            f"needs a fix. `{step.name}` (attempt {next_attempt}) runs only if it does."
+        )
+        due_at = None
+    return comment, due_at
+
+
 async def _fix_not_needed(tick: _Tick, step: AgentStep, attempt: int) -> bool | None:
     """Whether a release found its conflict fix's pull request merged, closed or already clean,
     and moved the ticket back to the gate (`_returned_to_gate`). None when the forge gave no
     answer: it has not judged a moved head yet, which is routine in the seconds after a push,
-    or a read of it failed. Caught locally, as the preconditions read in `_grant_attempt` is: an
-    unreadable forge must not put the blocked label back over the person's own release, and
-    `_start_attempt` asks again before anything spawns."""
+    or a read of it failed. Caught locally, as the preconditions read in `_retry_acknowledgment`
+    is: an unreadable forge must not put the blocked label back over the person's own release,
+    and `_start_attempt` asks again before anything spawns."""
     try:
         return await _returned_to_gate(tick, step, attempt)
     except _EvaluationUnavailable as exc:

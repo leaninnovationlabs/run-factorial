@@ -17,7 +17,7 @@ from orchestrator.db.models import Project
 from orchestrator.forge.ca_file import extra_ca_pem
 from orchestrator.gitlab.project_client import (
     TOKEN_SECRET,
-    _GitLabPool,  # pyright: ignore[reportPrivateUsage]
+    _new_pool,  # pyright: ignore[reportPrivateUsage]
     client_for_project,
     settings_for_project,
     webhook_secret_for,
@@ -136,7 +136,7 @@ async def test_a_project_s_gitlab_client_is_reused_until_its_credentials_change(
 async def test_a_replaced_gitlab_client_closes_once_its_request_in_flight_ends() -> None:
     """The pool dropped a replaced client without closing it, and its connections stayed open
     for the life of the worker."""
-    pool = _GitLabPool()
+    pool = _new_pool()
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def slow(request: httpx.Request) -> httpx.Response:

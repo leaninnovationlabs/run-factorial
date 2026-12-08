@@ -3,7 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import { keys } from "./keys";
-import type { McpTokenMintIn } from "./types";
+import type { McpTokenMintIn } from "./types/requests";
 
 /** Refetched when the window regains focus (the default), which is how a sign-in finished in
  *  another tab clears `reauth_required` here. */

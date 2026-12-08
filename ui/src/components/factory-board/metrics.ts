@@ -96,11 +96,11 @@ export interface MetricSpec {
    over the worst single ticket — and a `$120` that dropped its decimals while the line under it
    kept them made the two different lengths for no reason a reader could see. Cents are also the
    unit a bill is reasoned about in, which is why `format.ts` prints them for a run. */
-function formatCost(value: number): string {
+function boardCost(value: number): string {
   return `$${Math.max(0, value).toFixed(2)}`;
 }
 
-function formatMinutes(value: number): string {
+function boardMinutes(value: number): string {
   const minutes = Math.max(0, value);
   if (minutes < 60) return `${Math.round(minutes)}m`;
   const hours = Math.floor(minutes / 60);
@@ -108,7 +108,7 @@ function formatMinutes(value: number): string {
   return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`;
 }
 
-function formatTokens(value: number): string {
+function boardTokens(value: number): string {
   const count = Math.max(0, value);
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
   if (count >= 1_000) return `${Math.round(count / 1_000)}k`;
@@ -136,8 +136,8 @@ export const METRIC_SPECS: Record<Metric, MetricSpec> = {
     noun: "cost",
     hint: "Dollars spent across every run of this ticket",
     step: 0.5,
-    format: formatCost,
-    formatSum: formatCost,
+    format: boardCost,
+    formatSum: boardCost,
   },
   time: {
     id: "time",
@@ -146,8 +146,8 @@ export const METRIC_SPECS: Record<Metric, MetricSpec> = {
     noun: "duration",
     hint: "Agent minutes across every run of this ticket",
     step: 15,
-    format: formatMinutes,
-    formatSum: formatMinutes,
+    format: boardMinutes,
+    formatSum: boardMinutes,
   },
   tokens: {
     id: "tokens",
@@ -156,8 +156,8 @@ export const METRIC_SPECS: Record<Metric, MetricSpec> = {
     noun: "tokens",
     hint: "Tokens used across every run of this ticket",
     step: 50_000,
-    format: formatTokens,
-    formatSum: (value) => `${formatTokens(value)} tok`,
+    format: boardTokens,
+    formatSum: (value) => `${boardTokens(value)} tok`,
   },
 };
 

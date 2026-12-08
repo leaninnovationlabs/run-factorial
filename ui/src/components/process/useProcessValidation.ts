@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { useValidateProcess } from "../../api/queries";
-import type { ProcessValidateResult } from "../../api/types";
+import type { ProcessValidateResult } from "../../api/types/requests";
 
 /** Validates the text a moment after each edit, and says whether the verdict on screen is the
  *  one for the text on screen.

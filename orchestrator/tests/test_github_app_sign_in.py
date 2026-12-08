@@ -47,7 +47,6 @@ from orchestrator.db.models import (
     TicketSourceKind,
 )
 from orchestrator.github import connection as connection_mod
-from orchestrator.github.client import RepositoryNotProven, TokenScopeNotGranted
 from orchestrator.github.connection import (
     CONNECTION_SECRETS,
     PRIVATE_KEY_SECRET,
@@ -56,6 +55,7 @@ from orchestrator.github.connection import (
     GitHubConnection,
     connection_for_project,
 )
+from orchestrator.github.errors import RepositoryNotProven, TokenScopeNotGranted
 from orchestrator.secrets import store
 from orchestrator.settings import AuthSettings, GitHubAppSettings, MailSettings, Settings
 from tests.api_harness import TOKEN, build_app, client_for, make_settings, seed_project

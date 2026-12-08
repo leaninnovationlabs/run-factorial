@@ -11,7 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import { keys } from "../api/keys";
 import { ADMIN_PERMISSIONS, holding } from "../api/organization.fixture";
-import type { Project, Runtime } from "../api/types";
+import type { Project } from "../api/types/projects";
+import type { Runtime } from "../api/types/runtimes";
 import { byText, choose, click, type Mounted, mount, settle, type } from "../testDom";
 import { NewProjectPage } from "./NewProjectPage";
 

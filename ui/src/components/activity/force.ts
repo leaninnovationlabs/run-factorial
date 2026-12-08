@@ -1,4 +1,4 @@
-import type { StepRun, TicketDetail } from "../../api/types";
+import type { StepRun, TicketDetail } from "../../api/types/tickets";
 import { conditionCalls, type ProcessConfigLike } from "../flow";
 
 /** The statuses the loop accepts a run from, by kind: `worker/completions.py::forceable`. */

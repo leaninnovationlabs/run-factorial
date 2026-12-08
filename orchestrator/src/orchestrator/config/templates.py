@@ -24,10 +24,10 @@ KNOWN_PLACEHOLDERS: Final[frozenset[str]] = frozenset(
         "repo",
         "pr_url",
         # agent-chosen; literal (globbed) until observed. Recomputed every tick by
-        # `worker/templates.py`'s `_resolve_slug`, reverting to literal if a later artifact makes
+        # `worker/templates.py`'s `resolve_slug`, reverting to literal if a later artifact makes
         # the observed name ambiguous. Feeds directives only (workspace.branch, predicate
-        # arguments) — the orchestrator's own PR/gate lookups (`_glob`) stay `*`-globbed, because
-        # a matcher must only ever widen against what actually happened.
+        # arguments) — the orchestrator's own PR/gate lookups (`glob_template`) stay `*`-globbed,
+        # because a matcher must only ever widen against what actually happened.
         "slug",
         "step",
         "attempt",

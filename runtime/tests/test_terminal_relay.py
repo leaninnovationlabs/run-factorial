@@ -7,13 +7,14 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+from host_session_support import eventually
 
 import runtime.terminal
 from runtime.contract import TerminalTarget
@@ -90,14 +91,6 @@ def server() -> Iterator[Server]:
     finally:
         subprocess.run(["tmux", "-S", srv.socket, "kill-server"], capture_output=True)
         shutil.rmtree(d, ignore_errors=True)
-
-
-async def eventually(check: Callable[[], bool], what: str) -> None:
-    deadline = asyncio.get_running_loop().time() + 5
-    while not check():
-        if asyncio.get_running_loop().time() > deadline:
-            pytest.fail(f"timed out waiting for {what}")
-        await asyncio.sleep(0.05)
 
 
 @asynccontextmanager

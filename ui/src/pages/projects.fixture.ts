@@ -1,12 +1,7 @@
 /** One organization's projects as the Projects page reads them: the list, the board and the sums. */
 
-import type {
-  OverviewResponse,
-  OverviewTicket,
-  ProjectListItem,
-  ProjectsUsage,
-  ProjectUsage,
-} from "../api/types";
+import type { ProjectListItem, ProjectsUsage, ProjectUsage } from "../api/types/projects";
+import type { OverviewResponse, OverviewTicket } from "../api/types/tickets";
 
 const WEEKS = [
   "2026-07-27",

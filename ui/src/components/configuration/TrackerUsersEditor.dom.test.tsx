@@ -12,15 +12,11 @@ import { api } from "../../api/client";
 import { keys } from "../../api/keys";
 import { holding } from "../../api/organization.fixture";
 import { TRACKERS } from "../../api/trackers.fixture";
-import type {
-  Project,
-  ProjectDetail,
-  ReadinessItem,
-  TrackerConnectionOut,
-  TrackerUsersOut,
-} from "../../api/types";
+import type { ReadinessItem } from "../../api/types/config";
+import type { Project, ProjectDetail } from "../../api/types/projects";
+import type { TrackerConnectionOut, TrackerUsersOut } from "../../api/types/requests";
 import { byText, click, type Mounted, mount, settle, type } from "../../testDom";
-import { TicketSourceBody } from "./ProjectConfig";
+import { TicketSourceBody } from "./TicketSourceBody";
 
 let view: Mounted | null = null;
 

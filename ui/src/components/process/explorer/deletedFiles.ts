@@ -6,9 +6,9 @@
  * A file created here and not yet committed is never staged: deleting it only drops its draft.
  */
 
-import type { ConfigDelete } from "../../../api/types";
+import type { ConfigDelete } from "../../../api/types/config";
 import { safeGet, safeSet } from "../../../storage";
-import { NEW_PROCESS } from "../processDraft";
+import { draftKey } from "../processDraft";
 import { repoLockReason } from "./repoEdits";
 import type { ExplorerFile } from "./tree";
 
@@ -16,7 +16,7 @@ import type { ExplorerFile } from "./tree";
 export type DeletedFiles = Record<string, string>;
 
 const key = (projectId: number, processKey: string | null) =>
-  `sf.deletedFiles.${projectId}.${processKey ?? NEW_PROCESS}`;
+  draftKey("deletedFiles", projectId, processKey);
 
 /** Total, like `parseRepoEdits`: a stored value outlives the app that wrote it. */
 export function parseDeletedFiles(raw: string | null): DeletedFiles {

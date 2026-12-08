@@ -8,6 +8,7 @@ import logging
 
 from orchestrator.config import CheckStep
 from orchestrator.db.models import (
+    FAILED_STATUSES,
     StepKind,
     StepRun,
     StepRunStatus,
@@ -17,7 +18,6 @@ from orchestrator.predicates import Unmet, evaluate
 from orchestrator.worker.failures import _fail_run, spoken
 from orchestrator.worker.templates import _pr_for, _pr_values
 from orchestrator.worker.tick_context import (
-    _FAILED_STATUSES,
     _advance,
     _current,
     _EvaluationUnavailable,
@@ -63,7 +63,7 @@ async def _check_step(tick: _Tick, step: CheckStep) -> None:
             tick, step, attempt=await _next_attempt(tick.session, tick.ticket.id, step.name)
         )
         return
-    if status in _FAILED_STATUSES:
+    if status in FAILED_STATUSES:
         if await _retry_ready(tick, step, latest):
             await _start_check(
                 tick, step, attempt=await _next_attempt(tick.session, tick.ticket.id, step.name)

@@ -40,9 +40,9 @@ from orchestrator.factorial.runtimes import (
     model_key_of,
     requires_stored_credential,
 )
+from orchestrator.forge.media import ItemKind, ItemRef
 from orchestrator.github import GH_TOKEN_KEY
 from orchestrator.github.connection import CONNECTION_SECRETS
-from orchestrator.github.media import ItemKind, ItemRef
 from orchestrator.github.state import CommentState, ReviewState
 from orchestrator.secrets.store import (
     deliveries,
@@ -55,7 +55,7 @@ from orchestrator.worker.attachments import MediaFactory, TextItem, resolve_atta
 from orchestrator.worker.reviewers import GateReviewers, gate_reviewers, qualify
 from orchestrator.worker.rework import _latest_details, _rejecting_gates
 from orchestrator.worker.run_credentials import grant_run_credentials
-from orchestrator.worker.templates import _find_pr, _glob, _ref_name
+from orchestrator.worker.templates import _ref_name, find_pr, glob_template
 from orchestrator.worker.tick_context import _Tick
 from orchestrator.worker.ticket_access import ticket_run_env
 from runtime.contract import (
@@ -237,8 +237,8 @@ async def _step_pr_number(tick: _Tick, branch_template: str) -> int | None:
     """Which pull request `pr_review_comments` means for a step's own `inputs:` — the same
     head-glob lookup `_pr_values` already uses for `{pr_url}`, against `base="*"` because an
     input has no base to narrow by the way a gate's `pr:` block does."""
-    head = _glob(branch_template, tick.values)
-    pull_request = _find_pr(await tick.source.pull_requests(), head, "*")
+    head = glob_template(branch_template, tick.values)
+    pull_request = find_pr(await tick.source.pull_requests(), head, "*")
     return None if pull_request is None else pull_request.number
 
 
@@ -308,7 +308,7 @@ async def _resolve_input_refs(
                 )
             )
         else:
-            # BareInputSource (config/models.py) is a closed Literal; reaching here means it
+            # BareInputSource (config/models/process.py) is a closed Literal; reaching here means it
             # grew a member this dispatch was never updated for. A missing agent input is a
             # correctness bug, not something to log past.
             raise ValueError(
@@ -490,9 +490,9 @@ async def _rework_inputs(tick: _Tick, step: AgentStep, attempt: int) -> tuple[_R
         gate, on_reject = rejection.gate, rejection.on_reject
         resolved: list[_Resolved] = []
         if on_reject.inputs:
-            head = _glob(gate.gate.pr.head, tick.values)
-            base = _glob(gate.gate.pr.base, tick.values)
-            pull_request = _find_pr(await tick.source.pull_requests(), head, base)
+            head = glob_template(gate.gate.pr.head, tick.values)
+            base = glob_template(gate.gate.pr.base, tick.values)
+            pull_request = find_pr(await tick.source.pull_requests(), head, base)
             pr_number = None if pull_request is None else pull_request.number
             reviewers = gate_reviewers(
                 gate.gate, tick.config.roles, tick.values, bot_login=tick.host().forge.bot_login

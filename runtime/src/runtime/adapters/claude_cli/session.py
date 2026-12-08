@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Final
 
 from runtime.adapters._cli import tmux as tmux_
-from runtime.adapters._cli.environment import git_env
+from runtime.adapters._cli.environment import build_prompt, git_env
 from runtime.adapters._cli.host_session import HostCounter, LaunchFiles, Tally, TuiLaunch
 from runtime.adapters._cli.launch import ENV_FILE
 from runtime.adapters._cli.paths import HOME_DIRNAME
@@ -29,8 +29,8 @@ from runtime.adapters.claude_cli.cli import (
     PINNED_VERSION,
     VALUE_PROJECT_DIR,
 )
-from runtime.adapters.claude_cli.environment import _tui_credential, _tui_environment
-from runtime.adapters.claude_cli.spec import build_mcp_config, build_prompt
+from runtime.adapters.claude_cli.environment import tui_credential, tui_environment
+from runtime.adapters.claude_cli.spec import build_mcp_config
 from runtime.adapters.claude_cli.stream import NO_TURN, StreamReader
 from runtime.adapters.claude_cli.transcript import (
     TRANSCRIPT_VERSION,
@@ -121,7 +121,7 @@ class ClaudeTui:
         return None  # a spawn names the session
 
     def credential(self, secrets: Mapping[str, str], auth_mode: str) -> str:
-        return _tui_credential(secrets, auth_mode)
+        return tui_credential(secrets, auth_mode)
 
     def flags(
         self, spec: RunSpec, *, run_dir: Path, config_dir: Path, worktree: Path
@@ -187,7 +187,7 @@ class ClaudeTui:
         )
         files |= {Path(seed): content.decode() for seed, content in seeds.items()}
         home = launch.config_dir / HOME_DIRNAME
-        env = _tui_environment(
+        env = tui_environment(
             launch.secrets,
             config_dir=launch.config_dir,
             home=home,

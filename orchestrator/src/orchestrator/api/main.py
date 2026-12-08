@@ -60,15 +60,15 @@ from orchestrator.api.routes import mcp as mcp_routes
 from orchestrator.api.routes import settings as settings_routes
 from orchestrator.api.services.errors import ServiceError, as_sentence
 from orchestrator.backoff import ConnectionBackoff
-from orchestrator.dashboard import DashboardFallback
 from orchestrator.db.session import dispose_engine, get_sessionmaker
 from orchestrator.factorial.managed_runtime import seed_all_orgs
 from orchestrator.gitlab.client import GitLabError
 from orchestrator.logs import bind
 from orchestrator.mcp_server.app import MCP_PATH, build_mcp_app
 from orchestrator.mcp_server.context import McpDeps
-from orchestrator.plans import load_plans
+from orchestrator.plans import Plans, load_plans
 from orchestrator.settings import APP_PREFIX, Settings, get_settings, mail_problems
+from orchestrator.ui_bundle import DashboardFallback
 
 __all__ = ["RequestIds", "app", "create_app", "create_site"]
 
@@ -168,6 +168,25 @@ def create_app(
     app.state.repository_searches = repositories.RepositorySearches()
     app.state.password_tries = RateLimit(accounts.PASSWORD_TRIES_PER_MINUTE, 60.0)
 
+    _install_cors(app, cors_origins)
+    _include_routers(app, load_plans())
+
+    # Outside /api and its gate: the MCP server checks its own bearer.
+    if mounted is not None:
+        app.mount(MCP_PATH, mounted)
+        app.state.mcp_server = mounted.state.fastmcp_server
+        # An approved proposal runs on the ports the tools use (`routes/assistant.py`).
+        app.state.mcp_deps = mcp
+
+    if dashboard_dir is not None:
+        app.router.default = DashboardFallback(dashboard_dir, app.router.default)
+
+    _install_error_handlers(app)
+
+    return app
+
+
+def _install_cors(app: FastAPI, cors_origins: Sequence[str]) -> None:
     if cors_origins:
         from fastapi.middleware.cors import CORSMiddleware
 
@@ -180,11 +199,12 @@ def create_app(
             allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
         )
 
+
+def _include_routers(app: FastAPI, plans: Plans) -> None:
     # Health is unauthenticated: a probe has no token. So is the webhook — it authenticates by
     # HMAC instead, because GitHub cannot present a bearer token.
     app.include_router(health.router)
     app.include_router(webhooks.router, prefix="/webhooks")
-    plans = load_plans()
     for router in plans.webhook_routers():
         app.include_router(router, prefix="/webhooks")
     # Unauthenticated by construction — these routes CREATE the session credential. Disabled
@@ -231,16 +251,8 @@ def create_app(
             router, prefix=ORG_PREFIX, dependencies=[*guarded, Depends(organization_path)]
         )
 
-    # Outside /api and its gate: the MCP server checks its own bearer.
-    if mounted is not None:
-        app.mount(MCP_PATH, mounted)
-        app.state.mcp_server = mounted.state.fastmcp_server
-        # An approved proposal runs on the ports the tools use (`routes/assistant.py`).
-        app.state.mcp_deps = mcp
 
-    if dashboard_dir is not None:
-        app.router.default = DashboardFallback(dashboard_dir, app.router.default)
-
+def _install_error_handlers(app: FastAPI) -> None:
     # Starlette puts the `Exception` handler below in ServerErrorMiddleware, outside the
     # class-keyed handlers, so a ServiceError reaches this one first.
     app.exception_handler(ServiceError)(service_error_handler)
@@ -293,8 +305,6 @@ def create_app(
         the wire is an information leak the log already holds."""
         log.exception("unhandled error on %s %s", request.method, request.url.path)
         return JSONResponse(status_code=500, content={"detail": "internal server error"})
-
-    return app
 
 
 class RequestIds:

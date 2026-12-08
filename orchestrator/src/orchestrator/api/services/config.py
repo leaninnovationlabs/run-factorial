@@ -100,8 +100,9 @@ from orchestrator.factorial.registry import (
     known_base,
     latest_process_versions,
 )
-from orchestrator.github import ConfigBranchMoved, ContentsNotFound, TreeEntry, TreeTruncated
-from orchestrator.github.client import refusal_reason
+from orchestrator.forge.config_branch import ConfigBranchMoved
+from orchestrator.forge.contents import ContentsNotFound, TreeEntry, TreeTruncated
+from orchestrator.github.errors import refusal_reason
 from orchestrator.gitlab.client import GitLabError
 
 __all__ = [
@@ -118,6 +119,7 @@ __all__ = [
     "RestorePlan",
     "Surface",
     "SyncedConfig",
+    "branch_head",
     "check_config",
     "commit_config",
     "git_blob_sha",
@@ -298,7 +300,7 @@ def _parse_draft(content: str, project: Project) -> ProcessConfig:
         raise Invalid(exc.detail) from exc
 
 
-async def _branch_head(source: RepoConfigSource, project: Project) -> str:
+async def branch_head(source: RepoConfigSource, project: Project) -> str:
     """The config branch's head, or a refusal saying where to create it."""
     try:
         return await source.resolve_ref(project.github_repo, None)
@@ -327,7 +329,7 @@ async def preview_config(
 ) -> Proposal:
     """What a commit of `content` would create, read against the branch head. Writes nothing."""
     config = _parse_draft(content, project)
-    head = await _branch_head(source, project)
+    head = await branch_head(source, project)
     return await _propose_at(source, project, config, head, forge=forge)
 
 
@@ -494,7 +496,7 @@ async def _known_head(
 ) -> str:
     """The config branch's head, refused when it is not the one the caller saw (`moved` says so),
     or not one this install vouches for."""
-    head = await _branch_head(source, project)
+    head = await branch_head(source, project)
     if expected_head is not None and head != expected_head:
         raise Conflict(moved)
     # Building on an agent's push would carry it into a commit the event then vouches for.
@@ -1148,7 +1150,7 @@ async def pinned_file_missing(
 async def _head_file(source: RepoConfigSource, project: Project, path: str) -> FileText:
     """At the head, not at a pin: an edit's `base_sha` must be the blob a commit checks."""
     repo = project.github_repo
-    head = await _branch_head(source, project)
+    head = await branch_head(source, project)
     listed = {entry.path: entry.sha for entry in await source.list_files(repo, head)}
     # Membership, not a prefix test: a path the caller supplies never decides what is read.
     blob = listed.get(path)

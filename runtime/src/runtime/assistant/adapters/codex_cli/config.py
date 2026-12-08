@@ -23,7 +23,7 @@ from runtime.adapters.codex_cli.cli import (
     VALUE_TRUST_UNTRUSTED,
     VALUE_WEB_SEARCH_DISABLED,
 )
-from runtime.adapters.codex_cli.spec import MCP_TABLE, _toml_string, bedrock_provider_lines
+from runtime.adapters.codex_cli.spec import MCP_TABLE, bedrock_provider_lines, toml_string
 
 __all__ = ["ENV_TOOL_SOCKET", "SERVER_NAME", "TOOLS_OFF", "build_assistant_config"]
 
@@ -59,9 +59,9 @@ def build_assistant_config(
     `codex features list` shows them. The event mapper's refusal of a command stays behind it.
     """
     lines = [
-        f"{CONFIG_SANDBOX_MODE} = {_toml_string(VALUE_SANDBOX_WORKSPACE)}",
-        f"{CONFIG_APPROVAL_POLICY} = {_toml_string(VALUE_APPROVAL_NEVER)}",
-        f"{CONFIG_WEB_SEARCH} = {_toml_string(VALUE_WEB_SEARCH_DISABLED)}",
+        f"{CONFIG_SANDBOX_MODE} = {toml_string(VALUE_SANDBOX_WORKSPACE)}",
+        f"{CONFIG_APPROVAL_POLICY} = {toml_string(VALUE_APPROVAL_NEVER)}",
+        f"{CONFIG_WEB_SEARCH} = {toml_string(VALUE_WEB_SEARCH_DISABLED)}",
         "",
     ]
     if auth_mode == AUTH_MODE_BEDROCK:
@@ -78,12 +78,12 @@ def build_assistant_config(
         "",
         f"[{CONFIG_WORKSPACE_TABLE}]",
         f"{CONFIG_NETWORK_ACCESS} = false",
-        f"{CONFIG_WRITABLE_ROOTS} = [{_toml_string(str(writable_root))}]",
+        f"{CONFIG_WRITABLE_ROOTS} = [{toml_string(str(writable_root))}]",
         f"{CONFIG_EXCLUDE_TMPDIR} = true",
         f"{CONFIG_EXCLUDE_SLASH_TMP} = true",
         "",
-        f"[{CONFIG_PROJECTS_TABLE}.{_toml_string(str(worktree))}]",
-        f"{CONFIG_TRUST_LEVEL} = {_toml_string(VALUE_TRUST_UNTRUSTED)}",
+        f"[{CONFIG_PROJECTS_TABLE}.{toml_string(str(worktree))}]",
+        f"{CONFIG_TRUST_LEVEL} = {toml_string(VALUE_TRUST_UNTRUSTED)}",
         "",
     ]
     mcp_lines = _mcp_server_lines(mcp_command, tool_socket)
@@ -94,15 +94,15 @@ def _mcp_server_lines(command: tuple[str, ...], tool_socket: Path) -> list[str]:
     if not command:
         raise ValueError("mcp_command is required for the assistant Codex backend")
     binary, *args = command
-    table = f"{MCP_TABLE}.{_toml_string(SERVER_NAME)}"
-    lines = [f"[{table}]", f"command = {_toml_string(binary)}"]
+    table = f"{MCP_TABLE}.{toml_string(SERVER_NAME)}"
+    lines = [f"[{table}]", f"command = {toml_string(binary)}"]
     if args:
-        rendered = ", ".join(_toml_string(arg) for arg in args)
+        rendered = ", ".join(toml_string(arg) for arg in args)
         lines.append(f"args = [{rendered}]")
     # Codex asks to approve a tool not annotated read-only, and `approval_policy = never` turns
     # that ask into a refusal. Every factorial tool is a read or a proposal the person decides,
     # as the Claude path's `allowed_tools` already says.
-    lines.append(f"{CONFIG_TOOLS_APPROVAL} = {_toml_string(VALUE_TOOLS_APPROVE)}")
+    lines.append(f"{CONFIG_TOOLS_APPROVAL} = {toml_string(VALUE_TOOLS_APPROVE)}")
     # Not required, a server gets one second to start before Codex lists the model's tools
     # without it. Required, Codex waits for it, and fails the turn if it never starts.
     lines.append(f"{CONFIG_REQUIRED} = true")
@@ -111,7 +111,7 @@ def _mcp_server_lines(command: tuple[str, ...], tool_socket: Path) -> list[str]:
     lines += [
         "",
         f"[{table}.env]",
-        f"{_toml_string(ENV_TOOL_SOCKET)} = {_toml_string(str(tool_socket))}",
+        f"{toml_string(ENV_TOOL_SOCKET)} = {toml_string(str(tool_socket))}",
         "",
     ]
     return lines

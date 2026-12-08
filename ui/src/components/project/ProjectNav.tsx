@@ -23,7 +23,7 @@
 import { useEffect } from "react";
 import { useCan } from "../../api/organizationQueries";
 import { useProject, useProjectReadiness } from "../../api/queries";
-import { usePersistentState } from "../../storage";
+import { parseFlag, serializeFlag, usePersistentState } from "../../storage";
 import { useAssistant } from "../assistant/AssistantProvider";
 import { READINESS, readinessOf, sectionRows, UNCHECKED } from "../configuration/readiness";
 import { preloadRoute } from "../shell/routes";
@@ -32,10 +32,6 @@ import { configurationHref, type ProjectPlace, projectHref, projectTicketsHref }
 
 export const CONFIGURATION_OPEN_KEY = "sf-ui:nav-configuration-open";
 const CONFIGURATION_GROUP_ID = "nav-configuration-pages";
-// Module-level, so the setter `usePersistentState` returns keeps its identity: the effect that
-// unfolds the group depends on it, and a new one each render would unfold it on every render.
-const parseFlag = (stored: string | null) => stored === "1";
-const serializeFlag = (on: boolean) => (on ? "1" : "0");
 
 export function ProjectNav({
   place,

@@ -91,7 +91,7 @@ from orchestrator.api.readiness import (
     tracker_webhook_url,
 )
 from orchestrator.api.routes.github_app import DashboardPersonDep
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.admin import (
     AgentDetailOut,
     ComparedCommitOut,
     ComparedFileOut,
@@ -144,7 +144,6 @@ from orchestrator.api.schemas import (
     ProjectPatch,
     ProjectPatched,
     ProjectReadiness,
-    ProjectsUsageOut,
     ReadinessItem,
     RestorePreviewOut,
     SecretDeliveryIn,
@@ -168,6 +167,7 @@ from orchestrator.api.schemas import (
     VocabularyOut,
     checked_repo,
 )
+from orchestrator.api.schemas.dashboard import ProjectsUsageOut
 from orchestrator.api.services import adoption
 from orchestrator.api.services import config as config_service
 from orchestrator.api.services import github_connection as connection_service
@@ -223,14 +223,13 @@ from orchestrator.factorial.runtimes import (
     model_key_of,
     requires_stored_credential,
 )
+from orchestrator.forge.config_branch import ConfigBranchExists
+from orchestrator.forge.contents import ContentsNotFound
 from orchestrator.forge.host import GITHUB_ORIGIN, forge_host_for_settings, github_host
 from orchestrator.forge.hosts import HostRefused, check_base_url, checked_github_host
-from orchestrator.github import (
-    ConfigBranchExists,
-    ContentsNotFound,
-)
-from orchestrator.github.client import APP_PERMISSIONS, AppNotInstalled
 from orchestrator.github.connection import CONNECTION_SECRETS, github_bag
+from orchestrator.github.errors import AppNotInstalled
+from orchestrator.github.scopes import APP_PERMISSIONS
 from orchestrator.gitlab.client import GitLabError
 from orchestrator.gitlab.project_client import SERVER_SECRETS, forget_moved_server, gitlab_bag
 from orchestrator.plans import load_plans

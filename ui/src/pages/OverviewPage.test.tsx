@@ -8,7 +8,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it } from "vitest";
 import { keys } from "../api/queries";
-import type { OverviewResponse } from "../api/types";
+import type { OverviewResponse } from "../api/types/tickets";
 import { byText, click, type Mounted, mount } from "../testDom";
 import { OverviewPage } from "./OverviewPage";
 

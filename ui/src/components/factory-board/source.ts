@@ -6,7 +6,7 @@
  * endpoint gains a field, this is the file that changes.
  */
 
-import type { OverviewResponse } from "../../api/types";
+import type { OverviewResponse } from "../../api/types/tickets";
 import type { IssueNode, ProjectBand } from "./model";
 
 export function toBoard(response: OverviewResponse): {

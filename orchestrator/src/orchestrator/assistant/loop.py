@@ -31,6 +31,7 @@ from typing import Final
 
 from sqlalchemy.exc import IntegrityError
 
+from orchestrator.aio import wait_either
 from orchestrator.api.services.assistant_settings import save_assistant_status
 from orchestrator.assistant.proposals import expire_stale
 from orchestrator.assistant.retention import purge_expired
@@ -122,7 +123,7 @@ async def serve(deps: RunnerDeps, *, stop: asyncio.Event, settings: Settings) ->
                 await _tick(deps, settings, owner=owner, running=running, start=start, stop=stop)
             except Exception:
                 log.exception("assistant tick failed")
-            await _wait(wake, stop, process.tick_seconds)
+            await wait_either(wake, stop, process.tick_seconds)
     finally:
         stop.set()
         listener.cancel()
@@ -229,13 +230,3 @@ async def _drain(
     for task in left:
         task.cancel()
     await asyncio.gather(*left, return_exceptions=True)
-
-
-async def _wait(wake: asyncio.Event, stop: asyncio.Event, seconds: float) -> None:
-    waiters = [asyncio.create_task(wake.wait()), asyncio.create_task(stop.wait())]
-    try:
-        await asyncio.wait(waiters, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        for waiter in waiters:
-            waiter.cancel()
-        await asyncio.gather(*waiters, return_exceptions=True)

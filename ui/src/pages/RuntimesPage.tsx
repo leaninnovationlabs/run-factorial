@@ -13,7 +13,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { useCan } from "../api/organizationQueries";
 import { keys, useManagedRuntime, useRuntimes } from "../api/queries";
-import type { Runtime } from "../api/types";
+import type { Runtime } from "../api/types/runtimes";
 import {
   credentialState,
   RUNTIME_TYPE_LABELS,

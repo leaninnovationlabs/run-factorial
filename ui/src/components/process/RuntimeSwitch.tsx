@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api } from "../../api/client";
 import { useCommitConfig, useRuntimes } from "../../api/queries";
-import type { ConfigCommitResult } from "../../api/types";
+import type { ConfigCommitResult } from "../../api/types/config";
 import { Button, Code, ErrorMessage, Select, ServerText } from "../ui";
 import { runtimeInText, withRuntimeLine } from "./runtimeLine";
 import { runtimeOptions } from "./runtimeOptions";

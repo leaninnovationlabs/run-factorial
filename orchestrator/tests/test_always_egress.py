@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from orchestrator.api.routes.admin import _without_configuration
-from orchestrator.api.schemas import AlwaysEgressOut, ProjectDetail
+from orchestrator.api.schemas.admin import AlwaysEgressOut, ProjectDetail
 from orchestrator.api.services.projects import always_egress_rows
 from orchestrator.db.models import Project, Runtime
 

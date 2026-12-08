@@ -4,16 +4,11 @@ which harness key a credential-free child must still carry."""
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
-from runtime.adapters._cli.environment import (
-    CHILD_ENV_ALLOWED_PREFIX,
-    CHILD_ENV_ALLOWLIST,
-    GITHUB_KEY,
-)
+from runtime.adapters._cli.environment import credential_free_base
 from runtime.adapters.codex_cli.cli import ENV_CODEX_HOME
 
 #: Instance-role material the Codex child must not inherit. The Bedrock bearer is a different
@@ -32,23 +27,9 @@ _AWS_IAM_ENV: Final = frozenset(
 
 
 def _credential_free_environment(secrets: Mapping[str, str], config_dir: Path) -> dict[str, str]:
-    """The complete child environment for a `credential="none"` run — constructed, never merged.
-
-    The host keeps the token for its own clone and probes (which is what lets a blind clone use a
-    token without the workspace retaining one), while the agent process gets neither the GitHub
-    token variables nor the `GIT_CONFIG_*` credential helper that reads them. Filtering an
-    overlay is not enough: `Cli.run`'s default path merges over `host_environment()`, and a
-    merge cannot delete a host-exported `GH_TOKEN`. So this dict is the child's entire environment
-    (`inherit_host_env=False`): `CHILD_ENV_ALLOWLIST`, every non-GitHub secret the spec declared
-    (`GITHUB_KEY` is what a credential looks like here), and the per-run config home.
-    """
-    child = {
-        key: value
-        for key, value in os.environ.items()
-        if key in CHILD_ENV_ALLOWLIST or key.startswith(CHILD_ENV_ALLOWED_PREFIX)
-    }
-    child.update({key: value for key, value in secrets.items() if not GITHUB_KEY.search(key)})
-    # No host-env fallback for the harness key, unlike claude_cli's copy of this function:
+    """`credential_free_base` plus the config home."""
+    child = credential_free_base(secrets)
+    # No host-env fallback for the harness key, unlike claude_cli's `_credential_free_environment`:
     # spawn refuses a spec whose STORE has no key, so by here `secrets` always carries one and a
     # fallback could only ever launch a run the guard meant to refuse.
     child[ENV_CODEX_HOME] = str(config_dir)

@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Final
 
+from runtime.adapters._cli.environment import require_stored_key
 from runtime.adapters.claude_cli.cli import ENV_API_KEY, ENV_OAUTH_TOKEN
 from runtime.contract import SpawnError, SpawnReason
 
@@ -35,15 +36,7 @@ def require_api_key(secrets: Mapping[str, str]) -> str:
     CLAUDE_CONFIG_DIR and so cannot see any operator's OAuth session either: it would answer
     `Not logged in` (tech-stack.md decision 16, verified against 2.1.236).
     """
-    api_key = secrets.get(ENV_API_KEY, "")
-    if not api_key:
-        raise SpawnError(
-            f"No {ENV_API_KEY}. Store it on the Runtime page, for the runtime this process "
-            "names. A process that names no runtime reads it from the project's secrets.",
-            # CREDENTIAL: a secret a human must store. The next tick reads the same store.
-            reason=SpawnReason.CREDENTIAL,
-        )
-    return api_key
+    return require_stored_key(secrets, ENV_API_KEY)
 
 
 def require_oauth_token(secrets: Mapping[str, str]) -> str:

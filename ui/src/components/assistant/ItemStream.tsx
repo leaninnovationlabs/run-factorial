@@ -16,7 +16,7 @@
  */
 
 import { type MutableRefObject, useLayoutEffect, useRef, useState } from "react";
-import type { ChatItem, ChatTurn, ProposalPayload } from "../../api/types";
+import type { ChatItem, ChatTurn, ProposalPayload } from "../../api/types/assistant";
 import { atFoot } from "../activity/follow";
 import { cx, EmptyState, VisuallyHidden } from "../ui";
 import { AssistantAvatar, PersonAvatar } from "./Avatar";
@@ -32,7 +32,7 @@ import { ToolGroup } from "./items/ToolGroup";
 import { namesCard } from "./items/ToolLine";
 import { FileChips, filesIn, PointedChips, pointedIn } from "./PointedChips";
 import { TypingIndicator } from "./TypingIndicator";
-import { isLive } from "./useConversationStream";
+import { isTurnLive } from "./useConversationStream";
 
 type Retry = (text: string, page: string, pointed: Pointed[]) => void;
 
@@ -95,7 +95,7 @@ function blocksOf(items: ChatItem[], replying: boolean): Block[] {
 /** Live, and nothing on screen is moving: no reply yet, or its last part is not text still being
  *  written. */
 function typing(shown: ChatItem[], turn: ChatTurn | null): boolean {
-  if (!isLive(turn)) return false;
+  if (!isTurnLive(turn)) return false;
   const last = shown.at(-1);
   return last?.kind !== "assistant_text" || last.final;
 }
@@ -252,7 +252,7 @@ export function ItemStream({
                         item={part.item}
                         items={items}
                         onRetry={onRetry}
-                        retryDisabled={isLive(turn)}
+                        retryDisabled={isTurnLive(turn)}
                       />
                     ),
                   )}

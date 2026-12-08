@@ -29,6 +29,7 @@ from tests.api_harness import (
     seed_lane_head,
     seed_project,
     seed_ticket,
+    ticket_events,
 )
 from tests.wake_probe import listening, notify
 
@@ -54,12 +55,6 @@ async def _stand_in_pass(
     async with maker() as session:
         assert await leases.release(session, wake["ticket_id"], "stand-in/refresh")
         await session.commit()
-
-
-async def _events(session: AsyncSession, ticket_id: int) -> list[Event]:
-    return list(
-        (await session.execute(select(Event).where(Event.ticket_id == ticket_id))).scalars().all()
-    )
 
 
 async def _next_wake(received: asyncio.Queue[str], database_url: str) -> str:
@@ -135,7 +130,7 @@ async def test_with_no_worker_the_refresh_gives_up_with_202_and_writes_nothing(
         body["requested_at"]
     )
     # A wake, not a write: no event, and no ticket column moved.
-    assert await _events(async_session, ticket.id) == []
+    assert await ticket_events(async_session, ticket.id) == []
     reloaded = (
         await async_session.execute(select(Ticket).where(Ticket.id == ticket.id))
     ).scalar_one()
@@ -522,7 +517,7 @@ async def test_a_request_on_a_failing_ticket_waits_for_the_interval(
     assert response.status_code == 202
     assert response.json()["landed"] is False
     assert answered < 2
-    assert await _events(async_session, ticket_id) != []
+    assert await ticket_events(async_session, ticket_id) != []
 
 
 @pytest.mark.parametrize(

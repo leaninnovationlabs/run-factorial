@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Runtime } from "../../api/types";
+import type { Runtime } from "../../api/types/runtimes";
 import {
   commitButtonState,
   stubbedManifests,

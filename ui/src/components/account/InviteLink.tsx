@@ -3,7 +3,7 @@
  * new invite (`/members/invite`) and a new link for a pending one (the Members page) end here.
  */
 
-import type { InviteCreated } from "../../api/types";
+import type { InviteCreated } from "../../api/types/projects";
 import { CopyButton } from "../ui";
 
 /** The address an invite's link is shared as: the API's own URL, or its path on this origin. */

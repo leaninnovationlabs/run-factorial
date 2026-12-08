@@ -8,7 +8,7 @@
 
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
-import type { StepRunStatus } from "../../api/types";
+import type { StepRunStatus } from "../../api/types/tickets";
 import {
   CONDITION_LABELS,
   CONDITION_TONES,

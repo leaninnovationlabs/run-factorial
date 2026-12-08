@@ -1,4 +1,4 @@
-import type { ReadinessItem } from "../../api/types";
+import type { ReadinessItem } from "../../api/types/config";
 import { RemedyCommand, RowMessage } from "../configuration/RowMessage";
 import { type BranchState, branchState } from "../configuration/readiness";
 import { ServerText } from "../ui";

@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from host_session_support import eventually
 
 import runtime.terminal
 from runtime.adapters.e2b.client import (
@@ -142,14 +143,6 @@ async def attach(
     return await relay.attach(
         to or target(), writable=writable, cols=80, rows=24, on_output=sink.extend
     )
-
-
-async def eventually(check: Callable[[], bool], what: str) -> None:
-    deadline = asyncio.get_running_loop().time() + 2
-    while not check():
-        if asyncio.get_running_loop().time() > deadline:
-            pytest.fail(f"timed out waiting for {what}")
-        await asyncio.sleep(0.01)
 
 
 def _rest(states: dict[str, str]) -> tuple[httpx.MockTransport, list[str]]:
@@ -332,7 +325,12 @@ async def _time_out_attaching(client: FakeTerminalClient) -> None:
 async def test_close_kills_the_pty(path: Callable[[FakeTerminalClient], Any]) -> None:
     client = FakeTerminalClient()
     await path(client)
-    await eventually(lambda: [pty.kills for pty in client.sandbox.ptys] == [1], "one pty killed")
+    await eventually(
+        lambda: [pty.kills for pty in client.sandbox.ptys] == [1],
+        "one pty killed",
+        within=2,
+        interval=0.01,
+    )
     await asyncio.sleep(0.05)
     assert [pty.kills for pty in client.sandbox.ptys] == [1]
 

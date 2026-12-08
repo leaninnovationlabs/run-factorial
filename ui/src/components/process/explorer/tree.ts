@@ -11,7 +11,8 @@
  * renderer must get exactly right without re-deriving them per call site.
  */
 
-import type { ConfigFile, FileProposal } from "../../../api/types";
+import type { FileProposal } from "../../../api/types/config";
+import type { ConfigFile } from "../../../api/types/requests";
 
 export interface ExplorerFile {
   path: string;
@@ -146,8 +147,8 @@ export function changeOf(
   node: TreeNode,
   selected: Set<string>,
   modified: Set<string>,
-  created: Set<string> = EMPTY,
-  deleted: Set<string> = EMPTY,
+  created: Set<string> = NO_PATHS,
+  deleted: Set<string> = NO_PATHS,
 ): ChangeKind | null {
   if (node.kind === "file") {
     if (deleted.has(node.path)) return "deleted";
@@ -184,30 +185,23 @@ export function lanePath(configDir: string, name: string): string {
 }
 
 /** The process whose file `path` is, or null for any other path. */
-export function laneOf(configDir: string, path: string): string | null {
+export function configLaneOf(configDir: string, path: string): string | null {
   const prefix = `${configDir}/${PROCESSES_DIR}/${PROCESS_PREFIX}`;
   if (!path.startsWith(prefix) || !path.endsWith(PROCESS_SUFFIX)) return null;
   const name = path.slice(prefix.length, -PROCESS_SUFFIX.length);
   return name && !name.includes("/") ? name : null;
 }
 
-export const EMPTY: Set<string> = new Set();
+export const NO_PATHS: Set<string> = new Set();
 
-/** Open to the folders, closed to nothing: a `.factorial/` is a dozen files, and an explorer that
- *  opens collapsed makes the reader click three times to see what they came for. */
 /** The folders the explorer opens on: the top level only, so the config folder shows its own
  *  folders and files, each closed until asked for. */
 export function topLevelExpanded(files: ExplorerFile[]): Set<string> {
   return new Set(files.map((file) => file.path.split("/")[0] ?? "").filter(Boolean));
 }
 
-export function defaultExpanded(files: ExplorerFile[]): Set<string> {
-  const dirs = new Set<string>();
-  for (const file of files) {
-    const segments = file.path.split("/");
-    for (let i = 1; i < segments.length; i += 1) dirs.add(segments.slice(0, i).join("/"));
-  }
-  return dirs;
+export function fileName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
 }
 
 export function toggled(set: Set<string>, path: string, on: boolean): Set<string> {

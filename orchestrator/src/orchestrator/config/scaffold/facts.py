@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 
 from orchestrator.config.conditions import PredicateCall, iter_calls
-from orchestrator.config.models import AgentStep, FileInput, ProcessConfig
+from orchestrator.config.models.process import AgentStep, FileInput, ProcessConfig
 
 
 def pr_opens(config: ProcessConfig) -> list[PredicateCall]:

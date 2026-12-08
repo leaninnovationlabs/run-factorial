@@ -7,7 +7,7 @@
  */
 
 import { useNavigate } from "react-router-dom";
-import type { ChatItem } from "../../../api/types";
+import type { ChatItem } from "../../../api/types/assistant";
 import { configurationHref } from "../../project/place";
 import { Button } from "../../ui";
 import { useAssistant } from "../AssistantProvider";

@@ -1,4 +1,4 @@
-import type { StepRun } from "../../api/types";
+import type { StepRun } from "../../api/types/tickets";
 import type { ForgeHost } from "../../forge";
 import { formatCost, formatRunTime, formatTokens } from "../../format";
 import { runShown } from "../../status";
@@ -13,14 +13,15 @@ import {
   StatusLozenge,
   VisuallyHidden,
 } from "../ui";
-import type { ActivitySegment, Spawn } from "./activity";
 import { ForceComplete } from "./ForceComplete";
 import type { ForceCompleteProps } from "./force";
 import { type RedoOffer, RedoStep } from "./RedoStep";
 import { RetryStep } from "./RetryStep";
 import { RunRuntime } from "./RunRuntime";
 import type { RetryOffer } from "./retry";
-import { isLive } from "./runs";
+import type { Spawn } from "./runs";
+import { isRunLive } from "./runs";
+import type { ActivitySegment } from "./segments";
 
 /** What a block's run can open in the Output drawer, a button each: each opens its own section
  *  alone, the other a bar beside it. */
@@ -176,7 +177,7 @@ export function RunFigures({ run }: { run: StepRun }) {
     run.input_tokens !== null || run.output_tokens !== null
       ? formatTokens(run.input_tokens, run.output_tokens)
       : null;
-  const soFar = run.kind === "agent" && (isLive(run) || run.status === "interrupted");
+  const soFar = run.kind === "agent" && (isRunLive(run) || run.status === "interrupted");
   const estimated = Boolean(run.cost_usd) && run.cost_source === "estimated";
   return (
     <dl className="grid grid-cols-[max-content_auto] items-center gap-x-4 gap-y-2 p-3">

@@ -36,7 +36,8 @@ from orchestrator.forge.ca_file import CA_ENV_KEYS, write_run_ca_file
 from orchestrator.forge.host import GITHUB_ORIGIN, ForgeHost, github_host
 from orchestrator.forge.repos import github_source_ref
 from orchestrator.github import GitHubProjector, issues
-from orchestrator.github.client import GitHubClient, refusal_reason
+from orchestrator.github.client import GitHubClient
+from orchestrator.github.errors import refusal_reason
 from orchestrator.github.media import media_refs
 from orchestrator.github.observer import create_repo_label, list_issues, repo_labels
 

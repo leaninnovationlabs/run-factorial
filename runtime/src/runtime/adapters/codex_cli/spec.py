@@ -10,11 +10,8 @@ from pathlib import Path
 from typing import Final
 
 from runtime.adapters._cli.environment import (
-    attachment_lines,
-    files_lines,
     refuse_model_alias,
     refuse_unverifiable_expectations,
-    workspace_lines,
 )
 from runtime.adapters.codex_cli.cli import (
     CONFIG_APPROVAL_POLICY,
@@ -57,7 +54,7 @@ def bearer_env_var(server_name: str) -> str:
     return f"FACTORIAL_MCP_{slug}_BEARER"
 
 
-def _toml_string(value: str) -> str:
+def toml_string(value: str) -> str:
     # A JSON string is a TOML basic string in all but two cases: TOML forbids a raw DEL, which
     # JSON leaves unescaped, and rejects the surrogate-pair escapes ASCII-only JSON gives a
     # character beyond the BMP.
@@ -67,17 +64,17 @@ def _toml_string(value: str) -> str:
 def _server_lines(
     server: McpServerSpec, secrets: Mapping[str, str]
 ) -> tuple[list[str], dict[str, str]]:
-    lines = [f"[{MCP_TABLE}.{_toml_string(server.name)}]"]
+    lines = [f"[{MCP_TABLE}.{toml_string(server.name)}]"]
     extra_env: dict[str, str] = {}
     if server.transport is McpTransport.STDIO:
-        lines.append(f"command = {_toml_string(server.command or '')}")
+        lines.append(f"command = {toml_string(server.command or '')}")
         if server.args:
-            rendered_args = ", ".join(_toml_string(arg) for arg in server.args)
+            rendered_args = ", ".join(toml_string(arg) for arg in server.args)
             lines.append(f"args = [{rendered_args}]")
         env = server.rendered_env(secrets)
         if env:
-            lines.append(f"[{MCP_TABLE}.{_toml_string(server.name)}.env]")
-            lines += [f"{_toml_string(key)} = {_toml_string(value)}" for key, value in env.items()]
+            lines.append(f"[{MCP_TABLE}.{toml_string(server.name)}.env]")
+            lines += [f"{toml_string(key)} = {toml_string(value)}" for key, value in env.items()]
         return lines, extra_env
 
     if server.transport is not McpTransport.HTTP:
@@ -89,7 +86,7 @@ def _server_lines(
             reason=SpawnReason.CONFIG,
         )
 
-    lines.append(f"url = {_toml_string(server.url or '')}")
+    lines.append(f"url = {toml_string(server.url or '')}")
     headers = server.rendered_headers(secrets)
     for key, value in headers.items():
         if key.casefold() != _BEARER_HEADER or not value.startswith(_BEARER_PREFIX):
@@ -101,7 +98,7 @@ def _server_lines(
                 reason=SpawnReason.CONFIG,
             )
         var = bearer_env_var(server.name)
-        lines.append(f"bearer_token_env_var = {_toml_string(var)}")
+        lines.append(f"bearer_token_env_var = {toml_string(var)}")
         # The token travels through the environment, never through the TOML on disk.
         extra_env[var] = value.removeprefix(_BEARER_PREFIX)
     return lines, extra_env
@@ -138,13 +135,13 @@ def bedrock_provider_lines(
 ) -> list[str]:
     """The custom provider block Codex needs to call GovCloud Bedrock `/openai/v1`."""
     return [
-        f"model_provider = {_toml_string(provider)}",
+        f"model_provider = {toml_string(provider)}",
         "",
         f"[model_providers.{provider}]",
-        f"name = {_toml_string(name)}",
-        f"base_url = {_toml_string(base_url)}",
-        f"env_key = {_toml_string(env_key)}",
-        f"wire_api = {_toml_string('responses')}",
+        f"name = {toml_string(name)}",
+        f"base_url = {toml_string(base_url)}",
+        f"env_key = {toml_string(env_key)}",
+        f"wire_api = {toml_string('responses')}",
         "supports_websockets = false",
         "",
     ]
@@ -169,7 +166,7 @@ def build_config_toml(
     if bedrock:
         # Root keys must precede `[model_providers.*]` or TOML nests them in that table.
         lines += [
-            f"{CONFIG_WEB_SEARCH} = {_toml_string(VALUE_WEB_SEARCH_DISABLED)}",
+            f"{CONFIG_WEB_SEARCH} = {toml_string(VALUE_WEB_SEARCH_DISABLED)}",
             "",
         ]
         lines += bedrock_provider_lines(
@@ -179,44 +176,21 @@ def build_config_toml(
             name=bedrock.get("name", "Bedrock Grok 4.6 GovCloud"),
         )
     lines += [
-        f"{CONFIG_SANDBOX_MODE} = {_toml_string(VALUE_SANDBOX_WORKSPACE)}",
-        f"{CONFIG_APPROVAL_POLICY} = {_toml_string(VALUE_APPROVAL_NEVER)}",
+        f"{CONFIG_SANDBOX_MODE} = {toml_string(VALUE_SANDBOX_WORKSPACE)}",
+        f"{CONFIG_APPROVAL_POLICY} = {toml_string(VALUE_APPROVAL_NEVER)}",
         "",
         f"[{CONFIG_WORKSPACE_TABLE}]",
         f"{CONFIG_NETWORK_ACCESS} = true",
-        f"{CONFIG_WRITABLE_ROOTS} = [{_toml_string(str(writable_root))}]",
+        f"{CONFIG_WRITABLE_ROOTS} = [{toml_string(str(writable_root))}]",
         f"{CONFIG_EXCLUDE_TMPDIR} = true",
         f"{CONFIG_EXCLUDE_SLASH_TMP} = true",
         "",
-        f"[{CONFIG_PROJECTS_TABLE}.{_toml_string(str(worktree))}]",
-        f"{CONFIG_TRUST_LEVEL} = {_toml_string(VALUE_TRUST_UNTRUSTED)}",
+        f"[{CONFIG_PROJECTS_TABLE}.{toml_string(str(worktree))}]",
+        f"{CONFIG_TRUST_LEVEL} = {toml_string(VALUE_TRUST_UNTRUSTED)}",
         "",
     ]
     tables, extra_env = mcp_tables(servers, secrets)
     return "\n".join(lines + tables), extra_env
-
-
-def build_prompt(spec: RunSpec, attachment_paths: Mapping[str, str] | None = None) -> str:
-    """The first turn's document: the workspace, instructions, fenced inputs, and where each
-    attached image was saved.
-
-    Codex has no system-prompt flag (0.146.0), so the TUI takes the system prompt as config
-    (`developer_instructions`). The workspace and files sections are adapter translation, not
-    prompt authorship: the CLI has no `workspace` concept, so the branch the orchestrator will
-    verify must reach the agent as text. Nothing about labels, promotion or merging appears here
-    — that is the orchestrator's.
-    """
-    sections = workspace_lines(spec.workspace)
-    sections += files_lines(spec)
-    if spec.prompts.instructions.strip():
-        sections += ["", "# Instructions", spec.prompts.instructions.strip()]
-    if spec.inputs:
-        sections += ["", "# Inputs"]
-        for item in spec.inputs:
-            # Fenced, because an input is untrusted text (a ticket body) and must read as data.
-            sections += [f"## {item.name}", "```", item.value, "```"]
-    sections += attachment_lines(spec.attachments, spec.missing_attachments, attachment_paths or {})
-    return "\n".join(sections)
 
 
 def _reject_unverifiable_expectations(spec: RunSpec) -> None:

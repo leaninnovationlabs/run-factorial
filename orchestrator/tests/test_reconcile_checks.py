@@ -20,10 +20,7 @@ from orchestrator.db.models import (
     Ticket,
     TicketStatus,
 )
-from orchestrator.github import (
-    BranchState,
-    PullRequestState,
-)
+from orchestrator.github import BranchState, PullRequestState
 from orchestrator.worker import check_steps as check_steps_module
 from orchestrator.worker.reconcile import reconcile_ticket
 from tests.reconcile_world import (

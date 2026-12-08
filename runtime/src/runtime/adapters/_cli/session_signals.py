@@ -432,6 +432,10 @@ def json_object(line: str) -> Mapping[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def json_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def log_count(value: Any) -> int:
     """A count read off an agent-written log, or 0. Bounded to what a Postgres bigint holds."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -457,6 +461,12 @@ def require_aware(observed_at: datetime) -> None:
 
 def clip(text: str, limit: int) -> str:
     return truncate(" ".join(text.split()), limit)
+
+
+def encode_event(event: Mapping[str, Any]) -> str:
+    # An escaped lone surrogate decodes back into one, which no state file can hold.
+    line = json.dumps(event, separators=(",", ":"), ensure_ascii=False)
+    return line.encode("utf-8", "replace").decode("utf-8")
 
 
 def truncate(text: str, limit: int) -> str:

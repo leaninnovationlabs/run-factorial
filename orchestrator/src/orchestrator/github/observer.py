@@ -46,16 +46,18 @@ from orchestrator.adapters.state import (
     walks_a_dot_segment,
 )
 from orchestrator.events.types import aware_time
-from orchestrator.github.client import GitHubClient, split_repo
+from orchestrator.forge.config_branch import ConfigBranchRules
+from orchestrator.github.client import GitHubClient
+from orchestrator.github.errors import split_repo
 
 __all__ = [
     "BranchProtection",
-    "ConfigBranchRules",
     "GitHubStateSource",
     "RepoListings",
     "capped_issue_listing",
     "config_branch_rules",
     "create_repo_label",
+    "issue_from_raw",
     "list_issues",
     "repo_branch_protection",
     "repo_labels",
@@ -162,48 +164,6 @@ async def repo_branch_protection(client: GitHubClient, repo: str) -> BranchProte
         dismisses_stale=bool(getattr(reviews, "dismiss_stale_reviews", False)),
         required_checks=frozenset(getattr(checks, "contexts", None) or ()),
     )
-
-
-@dataclass(frozen=True, slots=True)
-class ConfigBranchRules:
-    """The rules GitHub applies to the config branch, against the profile issue #248 needs: no
-    deletion, no force-push, and nothing that stops the builder's own commits."""
-
-    branch: str
-    head_sha: str
-    rule_types: frozenset[str]
-
-    @property
-    def blocking(self) -> tuple[str, ...]:
-        """Rule types that refuse the App's direct `update_ref`, which has no bypass."""
-        return tuple(sorted(self.rule_types & _BLOCKING_RULES))
-
-    @property
-    def unprotected(self) -> bool:
-        return not {"non_fast_forward", "deletion"} <= self.rule_types
-
-    def shortfalls(self) -> tuple[str, ...]:
-        gaps: list[str] = []
-        if blocking := self.blocking:
-            verb = "stops" if len(blocking) == 1 else "stop"
-            gaps.append(f"{', '.join(blocking)} {verb} the builder's commits")
-        if "non_fast_forward" not in self.rule_types:
-            gaps.append("force-push allowed")
-        if "deletion" not in self.rule_types:
-            gaps.append("deletion allowed")
-        return tuple(gaps)
-
-
-_BLOCKING_RULES: Final = frozenset(
-    {
-        "merge_queue",
-        "pull_request",
-        "required_deployments",
-        "required_signatures",
-        "required_status_checks",
-        "update",
-    }
-)
 
 
 async def config_branch_rules(
@@ -349,7 +309,7 @@ async def capped_issue_listing(
         out.extend(
             issue
             for raw in batch
-            if (issue := _issue_from_raw(raw, repo=repo, listing=listing)) is not None
+            if (issue := issue_from_raw(raw, repo=repo, listing=listing)) is not None
         )
         pages += 1
         if pages == max_pages and len(batch) == PER_PAGE:
@@ -363,7 +323,7 @@ async def capped_issue_listing(
     return tuple(out), False
 
 
-def _issue_from_raw(raw: Mapping[str, Any], *, repo: str, listing: str) -> IssueState | None:
+def issue_from_raw(raw: Mapping[str, Any], *, repo: str, listing: str) -> IssueState | None:
     """One raw `GET /issues` entry as an `IssueState`, or None when it is not a ticket: a pull
     request, or an entry with no usable number. A skip is logged, never silent."""
     # Truthiness, not `is not None`: a real PR stub is a non-empty dict, so every falsy

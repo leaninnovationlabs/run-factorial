@@ -6,7 +6,7 @@
 
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { TicketListItem } from "../../api/types";
+import type { TicketListItem } from "../../api/types/tickets";
 import { NO_VALUE } from "../../format";
 import { byText, click, GITHUB_FORGE, GITHUB_TRACKER, type Mounted, mount } from "../../testDom";
 import { TicketCards } from "./TicketCards";

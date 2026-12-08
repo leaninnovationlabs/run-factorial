@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { McpTokenRow } from "../../api/types";
+import type { McpTokenRow } from "../../api/types/requests";
 import { visibleTokens } from "./TokenTable";
 
 const row = (id: number, state: McpTokenRow["state"]) => ({ id, state }) as unknown as McpTokenRow;

@@ -10,7 +10,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
-import type { Organization } from "../api/types";
+import type { Organization } from "../api/types/projects";
 import { AuthProvider } from "../auth";
 import { forgetOrganization, rememberOrganization } from "../org";
 import { byText, click, type Mounted, mount, settle, type } from "../testDom";

@@ -5,7 +5,7 @@
  */
 
 import { useState } from "react";
-import type { AssistantCredential } from "../../api/types";
+import type { AssistantCredential } from "../../api/types/assistant";
 import { ActionError, Button, ConfirmPopup, Field, RelativeTime, TextField } from "../ui";
 
 export function CredentialField({

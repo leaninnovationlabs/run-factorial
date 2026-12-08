@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { AgentDetail } from "../../api/types";
+import type { AgentDetail } from "../../api/types/requests";
 import type { ProcessConfigLike } from "../flow";
 import { ErrorMessage, type Glyph, Icon, Pressable, Tooltip } from "../ui";
 import { stepsByAgent, type ToolChip, toolChips, toolPath } from "./agentSteps";

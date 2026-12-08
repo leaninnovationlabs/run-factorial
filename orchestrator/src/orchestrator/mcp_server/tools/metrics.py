@@ -11,11 +11,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.schemas import VocabularyOut
+from orchestrator.api.schemas.admin import VocabularyOut
 from orchestrator.api.services.refs import resolve_project
 from orchestrator.api.services.vocabulary import config_vocabulary
 from orchestrator.db.models import Project
-from orchestrator.events.read_models import DeliveryMetrics, StepTime, delivery_metrics
+from orchestrator.events.analytics import DeliveryMetrics, StepTime, delivery_metrics
 from orchestrator.mcp_server.context import ToolContext, tool_context
 from orchestrator.mcp_server.registry import ToolSpec, tool
 from orchestrator.mcp_server.results import respond

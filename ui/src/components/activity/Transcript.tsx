@@ -15,15 +15,18 @@
  */
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ApiError } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { useRunActivity } from "../../api/queries";
-import type { ActivityTurn, ChatItem, StepRun } from "../../api/types";
+import type { ChatItem } from "../../api/types/assistant";
+import type { ActivityTurn } from "../../api/types/requests";
+import type { StepRun } from "../../api/types/tickets";
+import { useNow } from "../../useNow";
 import { AssistantText } from "../assistant/items/AssistantText";
 import { ToolGroup } from "../assistant/items/ToolGroup";
 import { Button, EmptyState, ErrorMessage, IconButton, SectionMessage, Spinner } from "../ui";
 import { SpinnerGlyph } from "../ui/SpinnerGlyph";
 import { atFoot } from "./follow";
-import { hasEnded, isLive } from "./runs";
+import { hasEnded, isRunLive } from "./runs";
 
 /**
  * Where this run's session lives, phrased for the substrate that ran it.
@@ -83,7 +86,7 @@ export function transcriptText(turns: ActivityTurn[], milestones: string[]): str
  * key, so the transcript and the drawer's header never fetch the same run twice.
  */
 export function TranscriptBody({ run }: { run: StepRun }) {
-  const live = isLive(run);
+  const live = isRunLive(run);
   const activity = useRunActivity(run.id, Boolean(run.runtime_run_id), live);
   const purged = purgedMessage(activity.error);
   const data = activity.data;
@@ -135,11 +138,7 @@ export function TranscriptBody({ run }: { run: StepRun }) {
 }
 
 function UpdatedAgo({ at }: { at: number }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const now = useNow(1000, true);
   const seconds = Math.max(0, Math.round((now - at) / 1000));
   return (
     <span aria-live="off">

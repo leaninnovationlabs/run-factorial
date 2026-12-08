@@ -11,15 +11,15 @@ from orchestrator.config import (
     ActionStep,
 )
 from orchestrator.db.models import (
+    FAILED_STATUSES,
     StepKind,
     StepRun,
     StepRunStatus,
 )
 from orchestrator.events import EventType
-from orchestrator.github.client import ConnectionRefused
+from orchestrator.github.errors import ConnectionRefused
 from orchestrator.worker.failures import _PERMANENT_CONFIG_ERRORS, _fail_permanently, _fail_run
 from orchestrator.worker.tick_context import (
-    _FAILED_STATUSES,
     LeaseLost,
     _advance,
     _current,
@@ -76,7 +76,7 @@ async def _action_step(tick: _Tick, step: ActionStep) -> None:
             tick, step, attempt=await _next_attempt(tick.session, tick.ticket.id, step.name)
         )
         return
-    if status in _FAILED_STATUSES:
+    if status in FAILED_STATUSES:
         if await _retry_ready(tick, step, latest):
             await _start_action(
                 tick, step, attempt=await _next_attempt(tick.session, tick.ticket.id, step.name)

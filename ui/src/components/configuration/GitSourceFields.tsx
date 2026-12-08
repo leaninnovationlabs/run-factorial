@@ -15,12 +15,8 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useCan, useMultiOrg, useOrganizationDetail } from "../../api/organizationQueries";
 import { useGitHubApp, usePutGitHubConnection } from "../../api/projectQueries";
 import { useGitHubConnection, useGitHubPermissions } from "../../api/queries";
-import type {
-  GitHubConnectionIn,
-  GitHubMode,
-  RepositorySearchIn,
-  TicketSource,
-} from "../../api/types";
+import type { GitHubConnectionIn, GitHubMode, RepositorySearchIn } from "../../api/types/config";
+import type { TicketSource } from "../../api/types/projects";
 import type { ForgeHost } from "../../forge";
 import {
   Button,

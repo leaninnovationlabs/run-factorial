@@ -9,7 +9,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request, status
 
 from orchestrator.api.access import SIGNED_IN, needs
-from orchestrator.api.schemas import McpToolCatalog, McpToolOut
+from orchestrator.api.schemas.mcp import McpToolCatalog, McpToolOut
 from orchestrator.mcp_server.registry import catalogue
 
 router = APIRouter(tags=["mcp"])

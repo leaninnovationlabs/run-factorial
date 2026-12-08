@@ -20,7 +20,7 @@ from orchestrator.assistant.proposals import EXECUTORS, Expired
 from orchestrator.db.models import ChatConversation, ChatProposal, ChatProposalStatus, Project
 from orchestrator.events import EventType, append
 from orchestrator.factorial import CONFIG_BRANCH, RepoConfigSource
-from orchestrator.github.contents import ContentsNotFound
+from orchestrator.forge.contents import ContentsNotFound
 from orchestrator.mcp_server.chat import edits, twins
 from orchestrator.mcp_server.chat.edits import EDITABLE, Moved
 from orchestrator.mcp_server.context import McpDeps, ToolContext

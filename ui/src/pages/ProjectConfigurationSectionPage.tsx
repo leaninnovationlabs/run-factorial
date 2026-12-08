@@ -17,15 +17,13 @@ import { type ComponentType, useState } from "react";
 import { Navigate, useParams } from "react-router-dom";
 import { useCan } from "../api/organizationQueries";
 import { useProjectReadiness, useRuntimes } from "../api/queries";
-import type { ProjectDetail, ReadinessItem } from "../api/types";
+import type { ReadinessItem } from "../api/types/config";
+import type { ProjectDetail } from "../api/types/projects";
 import { PermitsBody, runTimeStatus } from "../components/configuration/PermitsBody";
-import {
-  ProjectDetailsBody,
-  RepositorySetupBody,
-  RuntimeBody,
-  TicketSourceBody,
-} from "../components/configuration/ProjectConfig";
+import { ProjectDetailsBody } from "../components/configuration/ProjectDetailsBody";
+import { RepositorySetupBody } from "../components/configuration/RepositorySetupBody";
 import { PageMessages } from "../components/configuration/RowMessage";
+import { RuntimeBody } from "../components/configuration/RuntimeBody";
 import {
   branchRow,
   CHECKING,
@@ -40,6 +38,7 @@ import {
   UNCHECKED,
 } from "../components/configuration/readiness";
 import { SecretsBody } from "../components/configuration/SecretsBody";
+import { TicketSourceBody } from "../components/configuration/TicketSourceBody";
 import { ProcessSection } from "../components/process/ProcessSection";
 import { configurationHref, ProjectPageState, useProjectRoute } from "../components/project";
 import {

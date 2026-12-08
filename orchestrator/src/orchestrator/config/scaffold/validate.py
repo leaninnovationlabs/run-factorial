@@ -46,7 +46,7 @@ from orchestrator.config.loader import (
     load_processes,
     refuse_legacy_mcp,
 )
-from orchestrator.config.models import AgentStep
+from orchestrator.config.models.process import AgentStep
 from orchestrator.config.scaffold import CONFIG_DIR, ScaffoldBundle
 
 __all__ = ["validate_bundle"]

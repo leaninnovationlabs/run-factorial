@@ -13,20 +13,20 @@
  * its tests.
  */
 
-import type { FileProposal } from "../../../api/types";
+import type { FileProposal } from "../../../api/types/config";
 import { safeGet, safeSet } from "../../../storage";
-import { NEW_PROCESS } from "../processDraft";
+import { draftKey, legacyDraftKey } from "../processDraft";
 
 export interface DraftFile {
   body: string;
   facts: Record<string, string>;
 }
 
-export const key = (projectId: number, processKey: string | null) =>
-  `sf.bundleDraft.${projectId}.${processKey ?? NEW_PROCESS}`;
+export const bundleDraftKey = (projectId: number, processKey: string | null) =>
+  draftKey("bundleDraft", projectId, processKey);
 
 /** Where a draft written before the key grew a process lives — see `processDraft.ts`. */
-const legacyKey = (projectId: number) => `sf.bundleDraft.${projectId}`;
+const legacyKey = (projectId: number) => legacyDraftKey("bundleDraft", projectId);
 
 export function parseDraft(raw: string | null): Record<string, DraftFile> | null {
   if (raw === null) return null;
@@ -71,7 +71,9 @@ export function readBundleDraft(
   projectId: number,
   processKey: string | null,
 ): Record<string, DraftFile> | null {
-  return parseDraft(safeGet(key(projectId, processKey)) ?? safeGet(legacyKey(projectId)));
+  return parseDraft(
+    safeGet(bundleDraftKey(projectId, processKey)) ?? safeGet(legacyKey(projectId)),
+  );
 }
 
 export function writeBundleDraft(
@@ -79,7 +81,7 @@ export function writeBundleDraft(
   processKey: string | null,
   draft: Record<string, DraftFile>,
 ): void {
-  safeSet(key(projectId, processKey), serializeDraft(draft));
+  safeSet(bundleDraftKey(projectId, processKey), serializeDraft(draft));
 }
 
 /**

@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.config import AgentStep, Preview
-from orchestrator.config.models import SECRET_REF
+from orchestrator.config.models.common import SECRET_REF
 from orchestrator.db.models import Event, StepRun, Ticket
 from orchestrator.events import EventType, append
 from orchestrator.events.previews import (

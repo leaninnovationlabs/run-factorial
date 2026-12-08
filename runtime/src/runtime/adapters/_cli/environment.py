@@ -39,10 +39,12 @@ __all__ = [
     "attachment_lines",
     "blind_slug_from_base",
     "build_hidden_globs",
+    "build_prompt",
     "classify_probe_failure",
     "config_env",
     "config_gone",
     "config_lines",
+    "credential_free_base",
     "files_lines",
     "git_env",
     "host_session_environment",
@@ -51,6 +53,7 @@ __all__ = [
     "refuse_blind",
     "refuse_model_alias",
     "refuse_unverifiable_expectations",
+    "require_stored_key",
     "view_git_env",
     "worktree_env",
 ]
@@ -63,7 +66,7 @@ ENV_GH_TOKEN: Final = "GH_TOKEN"
 _BLIND_BASE: Final = re.compile(r"spec/(?P<slug>[A-Za-z0-9][A-Za-z0-9._/-]*)")
 
 #: A secret key naming a GitHub credential: what a `credential="none"` run's agent environment
-#: must not carry (each adapter's `_credential_free_environment`).
+#: must not carry (`credential_free_base`).
 GITHUB_KEY: Final = re.compile(r"^GH_|GITHUB", re.IGNORECASE)
 
 ENV_GIT_DIR: Final = "GIT_DIR"
@@ -127,6 +130,27 @@ _SESSION_TOOL_ROOTS: Final[Mapping[str, str]] = {
 #: - TERM — some CLIs probe it at startup.
 CHILD_ENV_ALLOWLIST: Final = frozenset({"PATH", "HOME", "TMPDIR", "LANG", "TERM"})
 CHILD_ENV_ALLOWED_PREFIX: Final = "LC_"
+
+
+def credential_free_base(secrets: Mapping[str, str]) -> dict[str, str]:
+    """The complete child environment for a `credential="none"` run — constructed, never merged.
+
+    The host keeps the token for its own clone and probes (which is what lets a blind clone use a
+    token without the workspace retaining one), while the agent process gets neither the GitHub
+    token variables nor the `GIT_CONFIG_*` credential helper that reads them. Filtering an
+    overlay is not enough: `Cli.run`'s default path merges over `host_environment()`, and a
+    merge cannot delete a host-exported `GH_TOKEN`. So this dict is the base of the child's
+    entire environment (`inherit_host_env=False`): `CHILD_ENV_ALLOWLIST` and every non-GitHub
+    secret the spec declared (`GITHUB_KEY` is what a credential looks like here). Each adapter
+    adds its config home.
+    """
+    child = {
+        key: value
+        for key, value in os.environ.items()
+        if key in CHILD_ENV_ALLOWLIST or key.startswith(CHILD_ENV_ALLOWED_PREFIX)
+    }
+    child.update({key: value for key, value in secrets.items() if not GITHUB_KEY.search(key)})
+    return child
 
 #: Size aliases resolve to names the API rejects and the agent dies on its first turn. The
 #: manifest already refuses them; refusing here too means a hand-built `RunSpec` in a local test
@@ -560,3 +584,37 @@ def attachment_lines(
         lines.append("Embedded in the text above but not delivered:")
         lines += [f"- {item.origin} ({item.source}): {item.reason}" for item in missing]
     return lines
+
+
+def build_prompt(spec: RunSpec, attachment_paths: Mapping[str, str] | None = None) -> str:
+    """The first turn's text: the workspace, files, instructions, fenced inputs, and where each
+    attached image was saved (`attachment_paths`, name -> path).
+
+    The workspace, files and attachment sections are adapter translation, not prompt authorship:
+    the CLI has no `workspace` concept, so the branch the orchestrator will verify must reach the
+    agent as text. Nothing about labels, promotion or merging appears here — that is the
+    orchestrator's.
+    """
+    sections = workspace_lines(spec.workspace)
+    sections += files_lines(spec)
+    if spec.prompts.instructions.strip():
+        sections += ["", "# Instructions", spec.prompts.instructions.strip()]
+    if spec.inputs:
+        sections += ["", "# Inputs"]
+        for item in spec.inputs:
+            # Fenced, because an input is untrusted text (a ticket body) and must read as data.
+            sections += [f"## {item.name}", "```", item.value, "```"]
+    sections += attachment_lines(spec.attachments, spec.missing_attachments, attachment_paths or {})
+    return "\n".join(sections)
+
+
+def require_stored_key(secrets: Mapping[str, str], name: str) -> str:
+    value = secrets.get(name, "")
+    if not value:
+        raise SpawnError(
+            f"No {name}. Store it on the Runtime page, for the runtime this process "
+            "names. A process that names no runtime reads it from the project's secrets.",
+            # CREDENTIAL: a secret a human must store. The next tick reads the same store.
+            reason=SpawnReason.CREDENTIAL,
+        )
+    return value

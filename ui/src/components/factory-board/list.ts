@@ -165,7 +165,7 @@ export interface Page {
   total: number;
 }
 
-export function pageOf(nodes: IssueNode[], page: number, size: number): Page {
+export function boardPageOf(nodes: IssueNode[], page: number, size: number): Page {
   const pages = Math.max(1, Math.ceil(nodes.length / size));
   const shown = Math.min(Math.max(0, page), pages - 1);
   const start = shown * size;

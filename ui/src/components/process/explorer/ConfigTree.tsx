@@ -24,6 +24,7 @@
  * "deleted".
  */
 
+import { plural } from "../../../format";
 import {
   Button,
   Checkbox,
@@ -42,9 +43,10 @@ import {
   buildTree,
   type ChangeKind,
   changeOf,
-  EMPTY,
   type ExplorerFile,
+  fileName,
   isSelectable,
+  NO_PATHS,
   pathsUnder,
   selectableUnder,
   type TreeNode,
@@ -104,11 +106,11 @@ export function ConfigTree({
   selected,
   edited,
   stale,
-  modified = EMPTY,
-  created = EMPTY,
+  modified = NO_PATHS,
+  created = NO_PATHS,
   folders = [],
-  deleted = EMPTY,
-  deletable = EMPTY,
+  deleted = NO_PATHS,
+  deletable = NO_PATHS,
   openPath,
   onToggle,
   onExpand,
@@ -160,8 +162,6 @@ export function ConfigTree({
 const INDENT = 16;
 
 const NO_PROBLEMS: ReadonlyMap<string, Problem[]> = new Map();
-
-const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
 /** "1 error, 2 warnings": what a set of problems comes to. */
 function tally(found: Problem[]): string {
@@ -218,7 +218,7 @@ function FolderProblems({
       <ul className="space-y-1">
         {byFile.map(([path, found]) => (
           <li key={path} className="text-body-sm">
-            <span className="font-medium">{path.slice(path.lastIndexOf("/") + 1)}</span>{" "}
+            <span className="font-medium">{fileName(path)}</span>{" "}
             <span className="text-subtle">{tally(found)}</span>
           </li>
         ))}

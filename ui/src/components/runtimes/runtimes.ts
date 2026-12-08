@@ -11,7 +11,7 @@
 /** The slug the server seeds the Factorial Managed runtime under. */
 export const MANAGED_SLUG = "factorial-managed";
 
-import type { RuntimeTemplateBuild, RuntimeType } from "../../api/types";
+import type { RuntimeTemplateBuild, RuntimeType } from "../../api/types/runtimes";
 import { formatRelative } from "../../format";
 import type { SelectEntry } from "../ui";
 
@@ -89,7 +89,7 @@ export interface CredentialForm {
 }
 
 /** Every type but the codex bundle, which comes in by device login or a pasted `auth.json`
- *  (`RuntimeDetail`'s `ConnectSubscription` and `PasteBundle`). A type listed here gets the
+ *  (`SubscriptionLogin.tsx`'s `SubscriptionRow` and `PasteBundle`). A type listed here gets the
  *  one-field form the moment `typeAvailable` says so — nothing else has to change for it. */
 const CREDENTIAL_FORMS: Partial<Record<RuntimeType, CredentialForm>> = {
   codex_api: {

@@ -1,4 +1,4 @@
-import type { StepRunStatus, TicketDetail } from "../../api/types";
+import type { StepRunStatus, TicketDetail } from "../../api/types/tickets";
 import {
   CONDITION_TONES,
   conditionOf,

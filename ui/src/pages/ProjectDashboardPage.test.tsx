@@ -14,7 +14,7 @@ import { api } from "../api/client";
 import { holding, MEMBER_PERMISSIONS } from "../api/organization.fixture";
 import { keys, REFRESH_MIN_MS } from "../api/queries";
 import { seedFailure } from "../api/queryTesting";
-import type { ProjectDetail } from "../api/types";
+import type { ProjectDetail } from "../api/types/projects";
 import { dashboard } from "../components/dashboard/dashboard.fixture";
 import { APP_PREFIX } from "../prefix";
 import { byText, click, type Mounted, mount, settle } from "../testDom";

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -32,10 +31,14 @@ from orchestrator.db.models import (
 )
 from orchestrator.events.channels import CHAT_QUEUE_CHANNEL
 from tests.api_harness import build_app, client_for, make_settings
-from tests.assistant_fakes import enable_assistant, seed_conversation, seed_turn, wipe_chat
+from tests.assistant_fakes import enable_assistant, seed_conversation, seed_turn
 from tests.wake_probe import listening
 
-pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.asyncio(loop_scope="session"),
+    pytest.mark.usefixtures("clean_chat"),
+]
 
 API = "/api/assistant"
 #: The list and the create are an organization's; a conversation's own routes keep `API`.
@@ -43,14 +46,6 @@ ORG = "/api/orgs/default"
 CONVERSATIONS = f"{ORG}/assistant/conversations"
 #: Who a bearer-token request is (decision 12): its conversations are `api-token`'s.
 ME = "api-token"
-
-
-@pytest.fixture(autouse=True)
-async def _clean(maker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
-    """These routes commit, and the database outlives the test."""
-    await wipe_chat(maker)
-    yield
-    await wipe_chat(maker)
 
 
 @pytest.fixture

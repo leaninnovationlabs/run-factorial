@@ -4,7 +4,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { errorDetails, errorHint, errorText } from "../format";
 import { api } from "./client";
 import { keys } from "./keys";
-import type { ConfigDelete, ConfigEdit, SelectedFile } from "./types";
+import type { ConfigDelete, ConfigEdit, SelectedFile } from "./types/config";
 
 export function useSyncProcessVersions(id: number) {
   const client = useQueryClient();

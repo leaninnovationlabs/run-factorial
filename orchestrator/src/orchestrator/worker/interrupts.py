@@ -22,7 +22,7 @@ from orchestrator.events import EventType, ResumedVia, append
 from orchestrator.events.read_models import latest_park, latest_run_event
 from orchestrator.events.terminals import stretch_starts
 from orchestrator.events.types import REQUESTED_VIA_WORDS, RequestedVia, requested_via
-from orchestrator.github.media import ItemRef
+from orchestrator.forge.media import ItemRef
 from orchestrator.github.state import CommentState
 from orchestrator.plans import Compute, Credit
 from orchestrator.worker.attachments import TextItem, attachment_details, resolve_attachments

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ProcessVersion } from "../../api/types";
+import type { ProcessVersion } from "../../api/types/projects";
 import { syncedCommits } from "./syncedCommits";
 
 const REPO = "northwind/harbor-invoices";

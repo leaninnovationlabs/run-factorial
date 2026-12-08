@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { StepRun, TimelineEntry } from "../../api/types";
+import type { StepRun, TimelineEntry } from "../../api/types/tickets";
 import { run } from "../../pages/TicketPage.fixture";
 import { cancelledRetries, retryOffer } from "./retry";
 

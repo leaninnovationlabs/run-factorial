@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "../../api/keys";
-import type { Organization } from "../../api/types";
+import type { Organization } from "../../api/types/projects";
 import { ORG_STORAGE_KEY, OrgProvider } from "../../org";
 import { type Mounted, mount } from "../../testDom";
 import { OrganizationGate } from "./OrganizationGate";

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RequestResult, RestartPreview } from "../../api/types";
+import type { RequestResult, RestartPreview } from "../../api/types/tickets";
 import { type ForgeHost, forgeHost } from "../../forge";
 import { byText, click, mount, settle } from "../../testDom";
 import { RestartDialog } from "./RestartDialog";

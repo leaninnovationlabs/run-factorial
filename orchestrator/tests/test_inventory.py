@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from orchestrator.config import ProcessConfig, parse_process
 from orchestrator.factorial import RepoConfigSource
 from orchestrator.factorial.inventory import classify, config_inventory
-from orchestrator.github import TreeEntry, TreeTruncated
+from orchestrator.forge.contents import TreeEntry, TreeTruncated
 from tests.repo_source_fakes import REPO, SAMPLE_PROCESS_PATH, SHA, FakeContents, sample_files
 
 HEAD = "b" * 40

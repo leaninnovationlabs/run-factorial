@@ -9,7 +9,7 @@
 
 import { type RefObject, useEffect, useState } from "react";
 import { useRevokeMcpToken } from "../../api/queries";
-import type { McpTokenRow } from "../../api/types";
+import type { McpTokenRow } from "../../api/types/requests";
 import { formatAbsolute } from "../../format";
 import type { Role } from "../../status";
 import {

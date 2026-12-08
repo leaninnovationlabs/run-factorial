@@ -45,7 +45,7 @@ from orchestrator.factorial.registry import (
     lane_head,
     latest_process_versions,
 )
-from orchestrator.github import MergeProvenance
+from orchestrator.forge.contents import MergeProvenance
 from tests.registry_fakes import (
     HEAD_SHA,
     PINNED_SHA,

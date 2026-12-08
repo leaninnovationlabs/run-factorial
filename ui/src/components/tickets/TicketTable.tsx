@@ -1,5 +1,6 @@
 import { Link } from "react-router-dom";
-import type { TicketListItem, TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
+import type { TicketListItem } from "../../api/types/tickets";
 import type { ForgeHost } from "../../forge";
 import { figureSizers, formatCost, formatTokens, NO_VALUE } from "../../format";
 import { CONDITION_LABELS, conditionOf, LABEL_VARIANTS } from "../../status";

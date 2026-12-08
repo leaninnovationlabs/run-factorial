@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useProcessVersions, useRestoreConfig, useRestorePreview } from "../../api/queries";
-import type { ProjectDetail, RestorePreview } from "../../api/types";
-import { shortSha } from "../../format";
+import type { RestorePreview } from "../../api/types/config";
+import type { ProjectDetail } from "../../api/types/projects";
+import { plural, shortSha } from "../../format";
 import { asSentence } from "../activity/words";
 import {
   Button,
@@ -18,13 +19,11 @@ import {
 } from "../ui";
 import { type SyncedCommit, syncedCommits } from "./syncedCommits";
 
-const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
-
 /** What a restore does, in the words its confirmation carries. */
 function consequence(preview: RestorePreview): string {
   const retires = preview.retires.length > 0 ? ` Retires ${preview.retires.join(", ")}.` : "";
   return (
-    `Rewrites ${files(preview.writes.length)} and deletes ${preview.deletes.length} under ` +
+    `Rewrites ${plural(preview.writes.length, "file")} and deletes ${preview.deletes.length} under ` +
     `.factorial/, in one new commit on the factorial branch, then syncs it.${retires} ` +
     "Tickets already running keep the version they were admitted on."
   );

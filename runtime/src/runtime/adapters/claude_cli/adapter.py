@@ -35,12 +35,13 @@ from runtime.adapters._cli.checkout import (
 )
 from runtime.adapters._cli.environment import git_env, refuse_attachments, refuse_blind
 from runtime.adapters._cli.forge import forge_env
-from runtime.adapters._cli.host_session import HostSession, new_run_id
+from runtime.adapters._cli.host_session import HostSession
 from runtime.adapters._cli.inspect import HostInspect
 from runtime.adapters._cli.paths import (
     CONFIG_DIRNAME,
     RUNS_DIRNAME,
     contained,
+    new_run_id,
     utc_now,
     write_attachments,
 )
@@ -57,7 +58,6 @@ from runtime.adapters.claude_cli.spec import (
     _reject_model_alias,
     _reject_unverifiable_expectations,
     build_mcp_config,
-    build_prompt,
     mcp_tool_patterns,
 )
 from runtime.contract import (
@@ -71,7 +71,6 @@ from runtime.contract import (
 __all__ = [
     "ClaudeCliAdapter",
     "build_mcp_config",
-    "build_prompt",
     "mcp_tool_patterns",
 ]
 
@@ -163,7 +162,7 @@ class ClaudeCliAdapter(HostSession, HostInspect):
         (config_dir / "skills").mkdir(parents=True, exist_ok=True)
 
         # The HOST's environment: it authenticates the clone, the artifact probes and cleanup.
-        # What the agent process launches with is the session's own (`_tui_environment`).
+        # What the agent process launches with is the session's own (`tui_environment`).
         env = {
             **git_env(secrets),
             **secrets,

@@ -32,39 +32,38 @@ import {
   Suspense,
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { useCan } from "../../api/organizationQueries";
-import { useRunTerminal, useTerminalRequests } from "../../api/queries";
-import type { StepRun, TerminalInfo, TerminalParked } from "../../api/types";
+import { useRunTerminal } from "../../api/queries";
+import type { StepRun, TerminalInfo } from "../../api/types/tickets";
 import { useAuth } from "../../auth";
-import { formatAbsolute } from "../../format";
+import { useNow } from "../../useNow";
 import { ReviewApproval } from "../activity/ReviewApproval";
 import { useReviewOffer } from "../activity/review";
-import { isLive } from "../activity/runs";
-import { asSentence, viewClosed } from "../activity/words";
+import { isRunLive } from "../activity/runs";
+import { asSentence } from "../activity/words";
 import {
   Button,
-  Code,
   ConfirmPopup,
   cx,
-  ErrorMessage,
-  Form,
   Icon,
   Lozenge,
   SectionMessage,
   Spinner,
-  TextArea,
   Tooltip,
   VisuallyHidden,
 } from "../ui";
-import { CloseCode, terminalBase, terminalUrl } from "./protocol";
+import { Parked, Question } from "./Parked";
+import { terminalBase, terminalUrl } from "./protocol";
+import { CloseSession, OpenSession, OpenSessionNote, ResumeForm } from "./SessionControls";
+import { type SeatView, seatLine, seatView, typingFor } from "./seat";
 import { type Dial, type SocketState, type Stopped, TerminalSocket } from "./socket";
-import type { Typing, XtermHandle } from "./XtermView";
+import type { XtermHandle } from "./XtermView";
 
 const XtermView = lazy(() => import("./XtermView"));
 
@@ -147,49 +146,6 @@ function Watching({
     </span>
   );
 }
-
-/** The gateway's sentence for an open session (`events/terminals.py::READ_ONLY_VIEW`), for when
- *  the route could not be read. */
-const READ_ONLY_VIEW = "an open session is read-only";
-
-/** What this viewer may do with the writer seat now. */
-type SeatView =
-  | { kind: "unattached" }
-  | { kind: "read-only"; why: string }
-  | { kind: "free"; notice: string | null }
-  | { kind: "claiming"; dropped: boolean }
-  | { kind: "yours"; dropped: boolean }
-  | { kind: "elsewhere" }
-  | { kind: "held"; holder: string; taken: boolean };
-
-function seatView(state: SocketState, readOnly: string | null, me: string): SeatView {
-  if (state.phase !== "open") return { kind: "unattached" };
-  const { seat } = state;
-  const why = readOnly ?? (state.target === "inspect" ? READ_ONLY_VIEW : null);
-  if (why !== null) return { kind: "read-only", why };
-  if (seat.yours) return { kind: "yours", dropped: seat.dropped };
-  if (seat.claiming) return { kind: "claiming", dropped: seat.dropped };
-  if (seat.holder === null) return { kind: "free", notice: seat.notice };
-  // The gateway names a person, not a connection: the same person in another tab.
-  if (seat.holder === me) return { kind: "elsewhere" };
-  return { kind: "held", holder: seat.holder, taken: seat.takenBy === seat.holder };
-}
-
-function typingFor(seat: SeatView): Typing {
-  switch (seat.kind) {
-    case "free":
-    // An Escape held for a slow claim would reach the agent on the grant.
-    case "claiming":
-      return "free";
-    case "yours":
-      return "seated";
-    default:
-      return "off";
-  }
-}
-
-/** The API's own limit on an answer (`ResumeSessionIn`). */
-const MAX_ANSWER = 8000;
 
 /** The API's sentences are clauses, as the gateway's close frames carry them. */
 
@@ -382,7 +338,7 @@ function RunTerminal({
               {approval}
             </>
           ) : info.enabled &&
-            !isLive(run) &&
+            !isRunLive(run) &&
             (info.inspect.startable || info.inspect.status === "starting") ? (
             <>
               <SectionMessage appearance="information" title="This run has ended">
@@ -401,7 +357,7 @@ function RunTerminal({
                 <OpenSession run={run} ticketId={ticketId} info={info} onAsked={onAsked} />
               )}
             </>
-          ) : isLive(run) ? (
+          ) : isRunLive(run) ? (
             // A live run is not attachable only for a moment, so the gateway's reason says why.
             <>
               <TerminalUnavailable why={info.why_not} />
@@ -447,27 +403,6 @@ function ContinuedBy({
     >
       A later attempt continues in this workspace.
     </SectionMessage>
-  );
-}
-
-/** Re-renders every `ms` while `on`, for a figure that counts down between polls. */
-function useNow(ms: number, on: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!on) return;
-    const timer = setInterval(() => setNow(Date.now()), ms);
-    return () => clearInterval(timer);
-  }, [ms, on]);
-  return now;
-}
-
-/** What the agent asked: its own text, shown as text. */
-function Question({ text }: { text: string }) {
-  return (
-    <>
-      The agent asked:
-      <blockquote className="my-1 border-l-2 border-default pl-3 text-default">{text}</blockquote>
-    </>
   );
 }
 
@@ -520,385 +455,6 @@ function Waiting({
               : ` If nobody types, the run ends ${parksIn(idle.parks_at, now)} and its step retries.`)}
       </SectionMessage>
       {approve}
-    </div>
-  );
-}
-
-const PARKED_TITLE: Record<string, string> = {
-  idle: "Waiting for you",
-  user: "Interrupted",
-  exited: "Ended from the terminal",
-  rollover: "Session paused",
-  ceiling: "Session time limit reached",
-};
-
-/** What the session's work still lacks: in words, or as the rules a park from before words
- *  recorded. */
-function stillMissing(parked: TerminalParked): string | null {
-  if (parked.needs?.length) return `Still missing: ${parked.needs.join(", ")}.`;
-  if (parked.unmet?.length) return `Still missing: ${parked.unmet.join("; ")}.`;
-  return null;
-}
-
-function parkedLead(
-  parked: TerminalParked,
-  offered: boolean,
-  whyNot: string | null,
-  ready: boolean,
-): ReactNode {
-  const missing = stillMissing(parked);
-  return (
-    <>
-      {parked.turn_error && !parked.question && (
-        <>
-          The agent's last reply failed:
-          <blockquote className="my-1 whitespace-pre-wrap border-l-2 border-default pl-3 text-default">
-            {parked.turn_error}
-          </blockquote>
-        </>
-      )}
-      {parkedReason(parked, offered, whyNot, ready)}
-      {missing && ` ${missing}`}
-    </>
-  );
-}
-
-function parkedReason(
-  parked: TerminalParked,
-  offered: boolean,
-  whyNot: string | null,
-  ready: boolean,
-): ReactNode {
-  const asked = parked.question ? <Question text={parked.question} /> : null;
-  if (!offered) {
-    // Neither Open session nor the label would continue it: say why instead of offering either.
-    return (
-      <>
-        {asked}
-        {whyNot
-          ? asSentence(whyNot)
-          : "This is an earlier attempt. Only the ticket's current attempt can be resumed."}
-      </>
-    );
-  }
-  if (ready) {
-    return (
-      <>
-        {asked}
-        The agent's work is ready for your review. Press Approve Output, or answer here and press
-        Open session to ask for changes.
-      </>
-    );
-  }
-  switch (parked.reason) {
-    case "idle":
-      return (
-        <>
-          {asked ? (
-            <>
-              {asked}
-              Nobody answered, so the session paused.
-            </>
-          ) : (
-            "The agent waited at its prompt and nobody answered, so the session paused."
-          )}{" "}
-          Answer here and press Open session, or remove the <Code>factorial:waiting</Code> label
-          from the issue.
-        </>
-      );
-    case "user":
-      return (
-        <>
-          Someone stopped this session. Press Open session to continue it, or remove the{" "}
-          <Code>factorial:interrupted</Code> label from the issue.
-        </>
-      );
-    case "exited":
-      return (
-        <>
-          Someone ended this session from its terminal before it was accepted. Press Open session to
-          continue it, or remove the <Code>factorial:interrupted</Code> label from the issue.
-        </>
-      );
-    case "ceiling":
-      return (
-        <>
-          {asked}
-          The session reached its time limit and paused. Press Open session to continue. Removing
-          the <Code>factorial:interrupted</Code> label won't resume it.
-        </>
-      );
-    default:
-      return (
-        <>
-          The session paused and couldn't continue on its own. Press Open session to continue, or
-          remove the <Code>factorial:interrupted</Code> label from the issue.
-        </>
-      );
-  }
-}
-
-/** A parked session: what paused it, Approve when the step awaits review, and the one button. */
-function Parked({
-  run,
-  ticketId,
-  info,
-  parked,
-  resumes,
-  canTerminal,
-  ready,
-  approve,
-  onAsked,
-  onRefused,
-}: {
-  run: StepRun;
-  ticketId: number;
-  info: TerminalInfo;
-  parked: TerminalParked;
-  resumes: boolean;
-  canTerminal: boolean;
-  /** The step awaits review and its branch has a commit to approve. */
-  ready: boolean;
-  approve: ReactNode;
-  onAsked: () => void;
-  onRefused: () => void;
-}) {
-  const readyAtIdle = ready && parked.reason === "idle";
-  return (
-    <>
-      <SectionMessage
-        appearance="warning"
-        title={
-          readyAtIdle
-            ? "Waiting for your review"
-            : (PARKED_TITLE[parked.reason] ?? "Session paused")
-        }
-      >
-        {parkedLead(
-          parked,
-          resumes,
-          info.why_not_code === CloseCode.PARKED ? null : info.why_not,
-          readyAtIdle,
-        )}
-      </SectionMessage>
-      {approve}
-      {resumes ? (
-        <ResumeForm
-          run={run}
-          ticketId={ticketId}
-          info={info}
-          ready={ready}
-          onAsked={onAsked}
-          onRefused={onRefused}
-        />
-      ) : (
-        info.enabled &&
-        canTerminal && <OpenSession run={run} ticketId={ticketId} info={info} onAsked={onAsked} />
-      )}
-    </>
-  );
-}
-
-/** An open session, above its terminal: what it is and how long its workspace stays. */
-function OpenSessionNote({ keptUntil }: { keptUntil: string | null }) {
-  return (
-    <p className="px-3 text-body-sm text-subtle">
-      Read-only view of the agent's session as it ended. It closes when nobody has it open.
-      {keptUntil && ` You can reopen it until ${formatAbsolute(keptUntil)}.`}
-    </p>
-  );
-}
-
-/** Close session: ends the open view for everyone, so a view others are watching asks first. */
-function CloseSession({
-  run,
-  ticketId,
-  viewers,
-}: {
-  run: StepRun;
-  ticketId: number;
-  viewers: number;
-}) {
-  const { closeSession } = useTerminalRequests(run.id, ticketId);
-  const others = viewers - 1;
-  const close = () => closeSession.mutate();
-  // The route answers before the loop ends the view; the view going away unmounts this control.
-  const closing = closeSession.isSuccess;
-  const label = closing ? "Closing…" : "Close session";
-  const disabledReason = closing ? "Closing the session…" : undefined;
-  return (
-    <div className="flex shrink-0 flex-col items-end gap-1">
-      {others > 0 ? (
-        <ConfirmPopup
-          label={label}
-          title="Close the session?"
-          consequence={`${others} ${others === 1 ? "other is" : "others are"} watching. Closing ends it for everyone.`}
-          confirmLabel="Close session"
-          resetKey={String(run.id)}
-          spacing="compact"
-          isPending={closeSession.isPending}
-          disabledReason={disabledReason}
-          onConfirm={close}
-        />
-      ) : (
-        <Button
-          spacing="compact"
-          isLoading={closeSession.isPending}
-          disabledReason={disabledReason}
-          onClick={close}
-        >
-          {label}
-        </Button>
-      )}
-      <ErrorMessage error={closeSession.error} title="Couldn't close the session" />
-    </div>
-  );
-}
-
-/** Open session on a run that can resume: it resumes the session in its kept workspace, the
- *  answer as its next turn. A REQUEST the loop honours on the pass it wakes, so the button holds
- *  until that pass answers; the answer stays in its box until then, since a refused or
- *  already-waiting resume did not send it. */
-function ResumeForm({
-  run,
-  ticketId,
-  info,
-  ready,
-  onAsked,
-  onRefused,
-}: {
-  run: StepRun;
-  ticketId: number;
-  info: TerminalInfo;
-  ready: boolean;
-  onAsked: () => void;
-  /** The resume asked for will bring no connection. */
-  onRefused: () => void;
-}) {
-  const { resume } = useTerminalRequests(run.id, ticketId);
-  const [answer, setAnswer] = useState("");
-  const [note, setNote] = useState<string | null>(null);
-  const noteId = useId();
-  const pending = info.resume_pending;
-  // A resume that stops waiting while the session is still parked here was refused.
-  const wasPending = useRef(pending);
-  useEffect(() => {
-    if (wasPending.current && !pending) {
-      setNote("The session couldn't be resumed. The ticket's activity says why.");
-      onRefused();
-    }
-    wasPending.current = pending;
-  }, [pending, onRefused]);
-  return (
-    <Form
-      aria-label="Open the session"
-      className="space-y-2"
-      onSubmit={() => {
-        if (pending || resume.isPending) return;
-        const sent = answer.trim() ? answer : null;
-        setNote(null);
-        resume.mutate(sent, {
-          onSuccess: (result) => {
-            // `pending`: a resume was already waiting, and the API recorded nothing of this one.
-            if (result.status === "pending") {
-              setNote(
-                sent === null
-                  ? "A resume was already requested."
-                  : "A resume was already requested. Your answer wasn't sent.",
-              );
-            } else {
-              onAsked();
-            }
-          },
-        });
-      }}
-    >
-      <TextArea
-        label="Your answer"
-        helperMessage="Optional. Type an answer for the agent, or leave it empty to reconnect."
-        maxLength={MAX_ANSWER}
-        minimumRows={3}
-        value={answer}
-        readOnly={pending || resume.isPending}
-        onChange={(event) => setAnswer(event.target.value)}
-      />
-      <ErrorMessage error={resume.error} title="Couldn't resume the session" />
-      <div className="flex flex-wrap items-center gap-3">
-        <Button
-          type="submit"
-          // Approve is the step's way on once there is work to approve; this asks for more.
-          appearance={ready ? "default" : "primary"}
-          isLoading={resume.isPending}
-          aria-disabled={pending || undefined}
-          aria-describedby={pending || note ? noteId : undefined}
-        >
-          Open session
-        </Button>
-        <p id={noteId} role="status" className="text-body-sm text-subtle">
-          {note ?? (pending ? "Resuming. The terminal reconnects in a moment." : "")}
-        </p>
-      </div>
-    </Form>
-  );
-}
-
-/** Open session, read-only: a REQUEST the inspect pass honours, read back every 2 seconds while it
- *  starts. */
-function OpenSession({
-  run,
-  ticketId,
-  info,
-  onAsked,
-}: {
-  run: StepRun;
-  ticketId: number;
-  info: TerminalInfo;
-  onAsked: () => void;
-}) {
-  const { openSession } = useTerminalRequests(run.id, ticketId);
-  const progress = useRef<HTMLDivElement>(null);
-  const { status, reason, reason_details: reasonDetails, startable, unavailable } = info.inspect;
-  const starting = status === "starting";
-  // The button goes as the session starts: keep the focus with what replaced it.
-  useEffect(() => {
-    if (starting && openSession.isSuccess) progress.current?.focus();
-  }, [starting, openSession.isSuccess]);
-  if (!startable && !starting && !unavailable && !reason) return null;
-  return (
-    <div ref={progress} tabIndex={-1} className="space-y-2 rounded-md outline-none">
-      {status === "parked" && reason && (
-        <p className="text-body-sm text-subtle">
-          The last open session closed: {viewClosed(reason, reasonDetails).replace(/\.$/, "")}.
-        </p>
-      )}
-      {status === "failed" && reason && (
-        <SectionMessage appearance="warning">
-          The session couldn't open: {viewClosed(reason, reasonDetails).replace(/\.$/, "")}.
-        </SectionMessage>
-      )}
-      {starting ? (
-        <Spinner inline delay={0} label="Opening the session…" />
-      ) : startable ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <Button
-            isLoading={openSession.isPending}
-            onClick={() => openSession.mutate(undefined, { onSuccess: onAsked })}
-          >
-            Open session
-          </Button>
-          {info.kept_until && (
-            <span className="text-body-sm text-subtle">
-              You can open it until {formatAbsolute(info.kept_until)}.
-            </span>
-          )}
-        </div>
-      ) : (
-        unavailable &&
-        unavailable !== info.why_not && (
-          <p className="text-body-sm text-subtle">{asSentence(unavailable)}</p>
-        )
-      )}
-      <ErrorMessage error={openSession.error} title="Couldn't open the session" />
     </div>
   );
 }
@@ -1260,27 +816,6 @@ function SeatControls({
       )}
     </div>
   );
-}
-
-const NOT_SENT = "Some keys you typed while taking over weren't sent.";
-
-function seatLine(seat: SeatView): string {
-  switch (seat.kind) {
-    case "read-only":
-      return asSentence(seat.why);
-    case "free":
-      return seat.notice ? asSentence(seat.notice) : "";
-    case "claiming":
-      return seat.dropped ? `Taking over typing. ${NOT_SENT}` : "Taking over typing…";
-    case "yours":
-      return seat.dropped ? NOT_SENT : "";
-    case "elsewhere":
-      return "You're typing in another tab";
-    case "held":
-      return seat.taken ? `${seat.holder} took over typing` : `${seat.holder} is typing`;
-    default:
-      return "";
-  }
 }
 
 const STOPPED: Record<Stopped, { title: string; tone: "information" | "warning" | "error" }> = {

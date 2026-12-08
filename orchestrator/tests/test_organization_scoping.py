@@ -18,19 +18,17 @@ from orchestrator.api.services.assistant_settings import (
 )
 from orchestrator.api.services.organizations import default_organization_id
 from orchestrator.assistant.config import AssistantSettings
-from orchestrator.db.models import Organization, ProcessVersion, Project, Runtime, RuntimeType
+from orchestrator.db.models import ProcessVersion, Project, Runtime, RuntimeType
 from orchestrator.factorial.registry import _runtime_exists
 from orchestrator.worker.runtime_adapters import load_runtime_by_slug
 from tests.api_harness import seed_project
+from tests.members import new_organization
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
 
 
 async def _organization(session: AsyncSession) -> int:
-    organization = Organization(slug=f"org-{uuid4().hex[:12]}", name="Other", updated_by="test")
-    session.add(organization)
-    await session.flush()
-    return organization.id
+    return (await new_organization(session, name="Other")).id
 
 
 async def _runtime(session: AsyncSession, organization_id: int, slug: str) -> Runtime:

@@ -12,7 +12,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from orchestrator.github.media import Fetched, ItemRef, MediaRef, Unavailable, media_refs
+from orchestrator.forge.media import Fetched, ItemRef, MediaRef, Unavailable
+from orchestrator.github.media import media_refs
 from runtime.contract import MissingAttachment, RunAttachment
 
 __all__ = [

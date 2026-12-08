@@ -3,19 +3,16 @@
 import { type QueryFilters, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import { keys, LIVE_MS } from "./keys";
+import type { GitHubConnectionIn, RepositorySearchIn } from "./types/config";
+import type { SecretDeliveryWrite, SecretWrite } from "./types/projects";
 import type {
-  GitHubConnectionIn,
   PermitsChange,
   ProjectPatch,
-  RepositorySearchIn,
-  SecretDeliveryWrite,
-  SecretWrite,
-  Span,
   TicketSourceIn,
-  TicketStatus,
   TrackerConnectionIn,
   TrackerUsersChange,
-} from "./types";
+} from "./types/requests";
+import type { Span, TicketStatus } from "./types/tickets";
 
 /** `live` is the list page's: admission changes under it. The project switcher in the top bar
  *  reads the same rows and needs no interval — a name changes about never, and it is mounted on
@@ -177,7 +174,7 @@ export function useRefreshFleet(id?: number) {
       : [
           { queryKey: keys.project(id), exact: true },
           { queryKey: keys.board(id) },
-          { queryKey: ["projects", id, "tickets"] },
+          { queryKey: keys.projectTickets(id) },
         ];
   const snapshot = () =>
     watched.flatMap((filters) => client.getQueriesData(filters).map(([, data]) => data));
@@ -197,7 +194,7 @@ export function useRefreshFleet(id?: number) {
         await pause(Math.min(REFRESH_WATCH_MS, left));
       }
       await client.refetchQueries({
-        queryKey: id === undefined ? keys.projectsUsage : ["projects", id, "dashboard"],
+        queryKey: id === undefined ? keys.projectsUsage : keys.projectDashboard(id),
         type: "active",
       });
       return result;
@@ -348,8 +345,4 @@ export function useDeleteSecret(id: number) {
 
 export function useCreateLabels(id: number) {
   return useProjectMutation(id, () => api.createLabels(id));
-}
-
-export function useCreateConfigBranch(id: number) {
-  return useProjectMutation(id, () => api.createConfigBranch(id));
 }

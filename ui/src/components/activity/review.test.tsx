@@ -3,7 +3,8 @@
 
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { Review, StepRunStatus } from "../../api/types";
+import type { Review } from "../../api/types/requests";
+import type { StepRunStatus } from "../../api/types/tickets";
 import type { ProcessConfigLike, ProcessStepLike } from "../flow/processGraph";
 import { ReviewApprovalView } from "./ReviewApproval";
 import { readsReview, reviewButtonState, stepAwaitsReview } from "./review";

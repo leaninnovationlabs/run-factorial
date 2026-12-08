@@ -3,7 +3,7 @@
  */
 
 import type { QueryClient } from "@tanstack/react-query";
-import { ApiError } from "./client";
+import { ApiError } from "./http";
 
 /**
  * A query that has failed, as the cache holds one after its last attempt. `data` is what an

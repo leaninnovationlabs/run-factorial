@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { OverviewResponse, Runtime } from "../../api/types";
+import type { Runtime } from "../../api/types/runtimes";
+import type { OverviewResponse } from "../../api/types/tickets";
 import { JUMP_LIMIT, jumpMatches } from "./jump";
 
 const OVERVIEW = {

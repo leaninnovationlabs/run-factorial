@@ -1,4 +1,4 @@
-"""{slug} carry-forward: `_resolve_slug` against seeded artifacts, and the
+"""{slug} carry-forward: `resolve_slug` against seeded artifacts, and the
 resolved slug flowing end to end through workspace branches and preconditions.
 """
 
@@ -18,12 +18,9 @@ from orchestrator.db.models import (
     StepRunStatus,
     Ticket,
 )
-from orchestrator.github import (
-    BranchState,
-    PullRequestState,
-)
+from orchestrator.github import BranchState, PullRequestState
 from orchestrator.worker import templates as templates_module
-from orchestrator.worker.templates import _resolve_slug
+from orchestrator.worker.templates import resolve_slug
 from runtime.contract import (
     Artifact,
     ArtifactKind,
@@ -42,7 +39,7 @@ from tests.reconcile_world import (
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
 
 
-# ------------------------------------------------------- {slug} carry-forward: _resolve_slug
+# ------------------------------------------------------- {slug} carry-forward: resolve_slug
 
 
 async def _seed_artifact(
@@ -58,7 +55,7 @@ async def _seed_artifact(
     `step_run` plus an `Artifact` row on it, and `also` for a second artifact the SAME run
     observed. Lets a test seed the ticket's observed-name history directly, without driving a
     real agent run through spawn/poll/accept. Which run an artifact hangs off matters:
-    `_resolve_slug` reads the runs in order, so a later call supersedes an earlier one under the
+    `resolve_slug` reads the runs in order, so a later call supersedes an earlier one under the
     same branch shape. `attempt` only needs to be distinct per call on the SAME ticket —
     `step_run`'s own `(ticket_id, step_name, attempt)` uniqueness (the idempotent-spawn key
     everywhere else) applies here too."""
@@ -93,7 +90,7 @@ async def test_resolve_slug_is_none_with_no_artifacts_on_record(
         ticket = await session.get(Ticket, world.ticket_id)
         assert ticket is not None
         values = {"ticket": ticket.external_key}
-        assert await _resolve_slug(session, ticket, _process("resolve-zero"), values) is None
+        assert await resolve_slug(session, ticket, _process("resolve-zero"), values) is None
 
 
 async def test_resolve_slug_resolves_the_one_candidate_a_delivered_branch_carries(
@@ -108,7 +105,7 @@ async def test_resolve_slug_resolves_the_one_candidate_a_delivered_branch_carrie
         assert ticket is not None
         await _seed_artifact(session, ticket.id, ArtifactKind.BRANCH, {"branch": "spec/12-widget"})
         values = {"ticket": ticket.external_key}
-        assert await _resolve_slug(session, ticket, _process("resolve-one"), values) == "widget"
+        assert await resolve_slug(session, ticket, _process("resolve-one"), values) == "widget"
 
 
 async def test_resolve_slug_also_reads_a_pr_artifacts_head(
@@ -127,7 +124,7 @@ async def test_resolve_slug_also_reads_a_pr_artifacts_head(
             {"number": "101", "head": "spec/12-widget"},
         )
         values = {"ticket": ticket.external_key}
-        assert await _resolve_slug(session, ticket, _process("resolve-pr"), values) == "widget"
+        assert await resolve_slug(session, ticket, _process("resolve-pr"), values) == "widget"
 
 
 async def test_resolve_slug_takes_the_newest_run_of_a_branch_shape_over_an_abandoned_one(
@@ -151,7 +148,7 @@ async def test_resolve_slug_takes_the_newest_run_of_a_branch_shape_over_an_aband
             session, ticket.id, ArtifactKind.BRANCH, {"branch": "spec/12-gadget"}, attempt=2
         )
         values = {"ticket": ticket.external_key}
-        slug = await _resolve_slug(session, ticket, _process("resolve-newest"), values)
+        slug = await resolve_slug(session, ticket, _process("resolve-newest"), values)
 
     assert slug == "gadget"
 
@@ -169,7 +166,7 @@ async def test_resolve_slug_with_two_distinct_candidates_in_one_run_is_unresolve
     alembic — so the session-scoped `migrated_database` fixture disabled every OTHER project
     logger, process-wide, from the first Postgres test onward. `caplog` itself works fine now
     (verified live with a scratch probe test); the monkeypatch stays here anyway because it is
-    still the more direct idiom for THIS test — it asserts exactly what `_resolve_slug` handed
+    still the more direct idiom for THIS test — it asserts exactly what `resolve_slug` handed
     the logging call, with no dependency on logger/handler level plumbing at all."""
     calls: list[tuple[Any, ...]] = []
     monkeypatch.setattr(
@@ -187,7 +184,7 @@ async def test_resolve_slug_with_two_distinct_candidates_in_one_run_is_unresolve
             also={"branch": "spec/12-gadget"},
         )
         values = {"ticket": ticket.external_key}
-        slug = await _resolve_slug(session, ticket, _process("resolve-two"), values)
+        slug = await resolve_slug(session, ticket, _process("resolve-two"), values)
 
     assert slug is None
     (call,) = calls  # exactly one debug log, never one per candidate
@@ -210,7 +207,7 @@ async def test_resolve_slug_ignores_an_artifact_that_does_not_match_any_template
             session, ticket.id, ArtifactKind.BRANCH, {"branch": "unrelated/branch-name"}
         )
         values = {"ticket": ticket.external_key}
-        assert await _resolve_slug(session, ticket, _process("resolve-none-match"), values) is None
+        assert await resolve_slug(session, ticket, _process("resolve-none-match"), values) is None
 
 
 async def test_resolve_slug_strips_a_non_empty_suffix(
@@ -230,7 +227,7 @@ async def test_resolve_slug_strips_a_non_empty_suffix(
         assert ticket is not None
         await _seed_artifact(session, ticket.id, ArtifactKind.BRANCH, {"branch": "spec/widget/12"})
         values = {"ticket": ticket.external_key}
-        assert await _resolve_slug(session, ticket, config, values) == "widget"
+        assert await resolve_slug(session, ticket, config, values) == "widget"
 
 
 async def test_resolve_slug_discards_a_degenerate_prefix_suffix_overlap(
@@ -252,7 +249,7 @@ async def test_resolve_slug_discards_a_degenerate_prefix_suffix_overlap(
         assert ticket is not None
         await _seed_artifact(session, ticket.id, ArtifactKind.BRANCH, {"branch": "abc"})
         values = {"ticket": ticket.external_key}
-        assert await _resolve_slug(session, ticket, config, values) is None
+        assert await resolve_slug(session, ticket, config, values) is None
 
 
 async def test_resolve_slug_expands_the_full_base_values_not_just_ticket(
@@ -279,7 +276,7 @@ async def test_resolve_slug_expands_the_full_base_values_not_just_ticket(
             {"branch": f"{world.repo}/spec/12-widget"},
         )
         values = {"ticket": ticket.external_key, "ticket_owner": "operator", "repo": world.repo}
-        assert await _resolve_slug(session, ticket, config, values) == "widget"
+        assert await resolve_slug(session, ticket, config, values) == "widget"
 
 
 async def test_resolve_slug_ignores_an_input_direction_artifact(
@@ -309,7 +306,7 @@ async def test_resolve_slug_ignores_an_input_direction_artifact(
         )
         await session.flush()
         values = {"ticket": ticket.external_key}
-        assert await _resolve_slug(session, ticket, _process("resolve-input"), values) is None
+        assert await resolve_slug(session, ticket, _process("resolve-input"), values) is None
 
 
 async def test_resolve_slug_ignores_a_file_kind_artifact(
@@ -340,7 +337,7 @@ async def test_resolve_slug_ignores_a_file_kind_artifact(
         )
         await session.flush()
         values = {"ticket": ticket.external_key}
-        assert await _resolve_slug(session, ticket, _process("resolve-file"), values) is None
+        assert await resolve_slug(session, ticket, _process("resolve-file"), values) is None
 
 
 # --------------------------------------------------------- {slug} carry-forward: end to end
@@ -412,15 +409,15 @@ async def test_a_resolved_slug_precondition_evaluates_concretely(
 async def test_a_divergent_build_slug_still_gets_a_concrete_pr_url_comment(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """I1 (review regression, reproduced live against real Postgres): `_glob` is a MATCHER over
-    OBSERVED state — "which PR does `{pr_url}` mean?" — never a DIRECTIVE, so it must not consume
-    the ticket-level resolved slug. `plan` delivers `spec/12-widget` (slug resolves to "widget"),
-    but `build`'s own agent legitimately chooses a DIFFERENT slug (`impl/12-other`) — its own
-    postconditions are star-globbed and accept it. Before the `_glob` fix, the resolved "widget"
-    made the `{pr_url}` lookup expand to the exact literal `impl/12-widget`, `_find_pr` missed the
-    REAL `impl/12-other` pull request, `_pr_values` returned no `pr_url`, and the onSuccess
-    comment posted with the LITERAL `{pr_url}` placeholder still in it — permanently, since an
-    outcome fires once. This asserts the comment carries the real, concrete URL."""
+    """I1 (review regression, reproduced live against real Postgres): `glob_template` is a MATCHER
+    over OBSERVED state — "which PR does `{pr_url}` mean?" — never a DIRECTIVE, so it must not
+    consume the ticket-level resolved slug. `plan` delivers `spec/12-widget` (slug resolves to
+    "widget"), but `build`'s own agent legitimately chooses a DIFFERENT slug (`impl/12-other`) — its
+    own postconditions are star-globbed and accept it. Before the `glob_template` fix, the resolved
+    "widget" made the `{pr_url}` lookup expand to the exact literal `impl/12-widget`, `find_pr`
+    missed the REAL `impl/12-other` pull request, `_pr_values` returned no `pr_url`, and the
+    onSuccess comment posted with the LITERAL `{pr_url}` placeholder still in it — permanently,
+    since an outcome fires once. This asserts the comment carries the real, concrete URL."""
     world = await _build_world(maker, config=_process_with_a_build_step("proc"))
     await run_tick(world)  # plan attempt 1 spawns
     world.github.deliver_spec(world.issue_number)

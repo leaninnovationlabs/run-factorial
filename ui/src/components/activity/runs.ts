@@ -1,8 +1,8 @@
-import type { StepRun, TimelineEntry } from "../../api/types";
+import type { StepRun, TimelineEntry } from "../../api/types/tickets";
 import { str } from "./details";
 
 /** An idle run's session is still going: its agent is waiting on a person, and turns resume. */
-export function isLive(run: StepRun): boolean {
+export function isRunLive(run: StepRun): boolean {
   return run.status === "running" || run.status === "idle";
 }
 

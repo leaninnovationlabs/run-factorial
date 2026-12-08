@@ -6,7 +6,7 @@
  * so each of the other two says where it stands.
  */
 
-import type { ProjectListItem, ProjectUsage } from "../../api/types";
+import type { ProjectListItem, ProjectUsage } from "../../api/types/projects";
 import { type IssueNode, laneOf } from "../factory-board";
 
 /** A read a card does not wait for. `failed` draws what `loading` would have hidden as absent. */

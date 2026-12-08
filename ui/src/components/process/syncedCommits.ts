@@ -4,7 +4,7 @@
  * folded into one entry. A restore names any one of those rows; the server reads the commit from it.
  */
 
-import type { ProcessVersion } from "../../api/types";
+import type { ProcessVersion } from "../../api/types/projects";
 
 export interface SyncedCommit {
   sha: string;

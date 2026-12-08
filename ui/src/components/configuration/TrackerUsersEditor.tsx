@@ -13,7 +13,8 @@ import {
   useTrackerPeopleSearch,
   useTrackerUsers,
 } from "../../api/queries";
-import type { ReadinessItem, TrackerOut, TrackerUsersChange } from "../../api/types";
+import type { ReadinessItem } from "../../api/types/config";
+import type { TrackerOut, TrackerUsersChange } from "../../api/types/requests";
 import {
   Button,
   Code,

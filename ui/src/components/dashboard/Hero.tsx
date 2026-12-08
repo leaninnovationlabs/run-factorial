@@ -5,7 +5,7 @@
  * never as a zero.
  */
 
-import type { PeriodFigures, ProjectDashboard } from "../../api/types";
+import type { PeriodFigures, ProjectDashboard } from "../../api/types/tickets";
 import {
   formatCost,
   formatDay,

@@ -18,15 +18,14 @@ import httpx
 import pytest
 from githubkit.exception import RequestFailed
 
-from orchestrator.github.contents import (
+from orchestrator.forge.contents import (
     COMPARE_FILES_MAX,
     ContentsNotFound,
     DirEntry,
     MergeProvenance,
-    RepoContents,
-    RepoNotVisible,
     TreeEntry,
 )
+from orchestrator.github.contents import RepoContents, RepoNotVisible
 
 SHA = "a" * 40
 

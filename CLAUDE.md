@@ -70,7 +70,7 @@ writes an agent's instructions (design.md §4).
 audit trail, and cost-per-issue reporting are read models derived from it, never separately
 maintained state. Per-run token/cost figures live on `step_run`, not on artifacts. The factory board
 on `/overview` is the same thing at factory scale: one row per ticket of one organization's
-projects, from `GET /api/orgs/{org}/overview` (`events/read_models.py::factory_overview`,
+projects, from `GET /api/orgs/{org}/overview` (`events/overview.py::factory_overview`,
 tech-stack.md decision 27). The issue **title** is the one piece of issue text the orchestrator
 stores (`ticket.title`, design.md §2.9) — refreshed from the observation each tick already makes,
 so it costs no extra GitHub call. Everything else about an issue is still read live.
@@ -134,9 +134,9 @@ branch name the agent chooses at runtime, so predicates match with `*` globs
 (`branch_exists("spec/{ticket}-*")`) and templates must stay consistent with them. It resolves
 to the concrete observed name once the orchestrator reads it back from a delivered artifact,
 and reverts to literal if a later artifact makes the name ambiguous — recomputed every tick
-(`worker/templates.py`'s `_resolve_slug`). Resolution feeds template DIRECTIVES only
+(`worker/templates.py`'s `resolve_slug`). Resolution feeds template DIRECTIVES only
 (`workspace.branch`, predicate arguments); the orchestrator's own PR/gate lookups against
-observed state (`_glob`) stay `*`-globbed on purpose — a matcher must only ever widen against
+observed state (`glob_template`) stay `*`-globbed on purpose — a matcher must only ever widen against
 what actually happened.
 
 **Declaring an MCP server does not grant it.** `.factorial/` lives in the repo agents write to, so
@@ -168,7 +168,17 @@ be pinned; `@latest` is refused at parse time.
 - **Tests:** the pinned invocation is `uv run pytest -c pyproject.toml
   orchestrator/tests runtime/tests` (never a bare `uv run pytest`). A test must
   fail for the reason it names — prove a new test by mutating a copy, never the
-  tracked file.
+  tracked file. Add a test only for a regression that would be silent and costly.
+  For one module, pass `-n0` (the default four workers cost seconds to start).
+  Tests marked `postgres` start a container and need Docker; without it, run
+  `-m "not postgres"`.
+- **Lint:** `uv run ruff check --no-cache` — a stale cache has hidden errors CI
+  caught. Never `ruff format`: the repo is not formatted by it, and it rewrites
+  about a hundred files.
+- **Worktrees:** in a second checkout or worktree, never `uv run --active`; it
+  re-points the main checkout's editable installs. Another writer can switch a
+  checkout's branch, so commit from a worktree and check `git status -sb`
+  before every commit and push.
 - **Docs:** `README.md` and most of `docs/` follow Simplified Technical English
   (`docs/writing-rules.md`). After editing `README.md`, run
   `./scripts/check-ste.sh README.md`; it must pass before commit.

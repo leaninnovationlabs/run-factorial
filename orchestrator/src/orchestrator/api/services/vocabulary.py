@@ -16,7 +16,7 @@ from orchestrator.adapters.labels import (
     LABEL_WAITING,
     step_label,
 )
-from orchestrator.api.schemas import PredicateOut, VocabularyOut
+from orchestrator.api.schemas.admin import PredicateOut, VocabularyOut
 from orchestrator.config import (
     ACTION_NAMES,
     BARE_INPUT_SOURCES,

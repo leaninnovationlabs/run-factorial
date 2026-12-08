@@ -9,7 +9,7 @@
  * run, which can move the row's key and mount it again.
  */
 
-import type { ChatItem } from "../../../api/types";
+import type { ChatItem } from "../../../api/types/assistant";
 import { Icon, Pressable } from "../../ui";
 import { SpinnerGlyph } from "../../ui/SpinnerGlyph";
 import { failed, ToolLine, target, words } from "./ToolLine";

@@ -17,11 +17,11 @@ from orchestrator.events import EventType
 from orchestrator.github import BranchState
 from orchestrator.predicates.globs import resolve_refs
 from orchestrator.worker.templates import (
-    _glob,
     _ref_name,
     _slug_between,
     _slug_shape,
     _without_slug,
+    glob_template,
 )
 from orchestrator.worker.tick_context import _observed, _Tick
 from runtime.contract import ArtifactKind
@@ -55,7 +55,7 @@ def named_branches(
     """The branches `template` names: the one `slug` makes it, else every match of its glob."""
     concrete = exact(template, values, slug)
     found = [branch for branch in branches if branch.name == concrete]
-    return found or list(resolve_refs(branches, _glob(template, values)))
+    return found or list(resolve_refs(branches, glob_template(template, values)))
 
 
 def exact(template: str, values: Mapping[str, str], slug: str | None) -> str | None:
@@ -109,7 +109,7 @@ async def branch_heads(tick: _Tick, step: AgentStep) -> list[dict[str, str]]:
     )
     return [
         {"name": branch.name, "sha": branch.sha}
-        for branch in resolve_refs(branches, _glob(step.workspace.branch, tick.values))
+        for branch in resolve_refs(branches, glob_template(step.workspace.branch, tick.values))
     ]
 
 

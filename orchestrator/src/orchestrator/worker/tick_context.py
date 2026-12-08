@@ -44,10 +44,7 @@ from orchestrator.db.models import (
 from orchestrator.db.session import SessionScope
 from orchestrator.events import EventType, append
 from orchestrator.factorial import AgentPins
-from orchestrator.github import (
-    IssueState,
-    StateSource,
-)
+from orchestrator.github import IssueState, StateSource
 from orchestrator.logs import keep, note
 from orchestrator.predicates import EvalContext, Unmet
 from orchestrator.worker.context import ReconcileDeps
@@ -96,7 +93,7 @@ async def _observed[T](reading: Awaitable[T], *, what: str) -> T:
 
     Not wrapped, deliberately: WRITE acts (`_approve`'s merge), which keep whole-tick
     rollback-and-retry rather than half-applying; `_build_run_spec`'s input resolution, inside a
-    spawn already under way; and the Postgres-only reads (`_resolve_slug`, `_runs_for`) — a
+    spawn already under way; and the Postgres-only reads (`resolve_slug`, `_runs_for`) — a
     session that cannot SELECT could not append `_project`'s events either, so falling through
     would just move the abort into projection.
 
@@ -109,17 +106,6 @@ async def _observed[T](reading: Awaitable[T], *, what: str) -> T:
         return await reading
     except Exception as exc:
         raise _EvaluationUnavailable(what) from exc
-
-
-#: Agent-run statuses that the retry/escalate path consumes.
-#:
-#: `INTERRUPTED` is deliberately absent. A human who stopped a run to redirect it has not
-#: experienced a failure the step should recover from, and retrying ten minutes later is the
-#: precise opposite of what they asked for (decision 26). An interrupted run parks its ticket
-#: instead, and a human releases it.
-_FAILED_STATUSES: Final = frozenset(
-    {StepRunStatus.FAILED, StepRunStatus.TIMEOUT, StepRunStatus.CANCELLED}
-)
 
 
 _RUN_STATUS: Final[Mapping[RunStatus, StepRunStatus]] = {

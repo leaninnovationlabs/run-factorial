@@ -22,7 +22,7 @@ from orchestrator.adapters.labels import LabelRule
 from orchestrator.adapters.people import IDENTITY, People
 from orchestrator.adapters.split import CompositeStateSource, Forge, Tracker
 from orchestrator.adapters.state import CommentState, IssueState, StateSource
-from orchestrator.github.media import (
+from orchestrator.forge.media import (
     Fetched,
     ItemRef,
     MediaLimits,
@@ -43,6 +43,7 @@ __all__ = [
     "TrackerCheck",
     "TrackerPerson",
     "TrackerPort",
+    "last_line",
     "marker_line",
 ]
 
@@ -56,6 +57,12 @@ def marker_line(marker: str) -> str:
     """The HTML comment that carries `marker` as a ticket body's last line: hidden on the
     rendered ticket, and exact to compare."""
     return f"<!-- {marker} -->"
+
+
+def last_line(body: str) -> str | None:
+    """A ticket body's last line, which is where `marker_line` goes."""
+    lines = body.rstrip().splitlines()
+    return lines[-1] if lines else None
 
 
 class TicketWrites(Protocol):

@@ -13,7 +13,8 @@ from __future__ import annotations
 
 from githubkit.exception import RequestFailed
 
-from orchestrator.github.client import GitHubClient, split_repo
+from orchestrator.github.client import GitHubClient
+from orchestrator.github.errors import split_repo
 
 __all__ = ["GitHubContractOps"]
 

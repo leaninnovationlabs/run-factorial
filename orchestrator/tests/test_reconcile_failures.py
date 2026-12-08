@@ -33,10 +33,9 @@ from orchestrator.factorial import (
     PermissionNotAllowed,
     ResolvedAgent,
 )
-from orchestrator.github import (
-    TokenScopeNotGranted,
-)
-from orchestrator.github.client import AppCredentialError, RateLimited
+from orchestrator.github import TokenScopeNotGranted
+from orchestrator.github.client import RateLimited
+from orchestrator.github.errors import AppCredentialError
 from orchestrator.worker.failures import first_paragraph, spoken
 from orchestrator.worker.loop import _reconcile_leased
 from runtime.contract import (
@@ -687,7 +686,7 @@ async def test_unblock_books_the_attempt_it_grants(
     """`UNBLOCKED` must name the attempt it GRANTS, not only the one that failed.
 
     The ticket page groups the timeline into one block per `step#attempt`
-    (`ui/.../activity.ts::segmentsFrom`), keyed off the event's own attempt number. Filed under
+    (`ui/.../segments.ts::segmentsFrom`), keyed off the event's own attempt number. Filed under
     the exhausted attempt alone, the un-block row joins the FAILED block and the granted attempt
     has nothing on the page at all until `step_started` lands — a full poll interval at best, and
     the rest of the failed run's backoff at worst (`_agent_step` still gates on `_retry_due`,

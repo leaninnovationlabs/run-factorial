@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AgentDetail } from "../../api/types";
+import type { AgentDetail } from "../../api/types/requests";
 import type { ProcessConfigLike } from "../flow";
 import { agentOfStep, laneCounts, stepsByAgent, toolChips, toolPath } from "./agentSteps";
 

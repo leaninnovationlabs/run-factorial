@@ -1,8 +1,8 @@
 """The closed action library (design.md §4) — `kind: action`'s only executable meaning.
 
 Mirrors the predicate library's two-table discipline (`orchestrator.predicates.library`):
-`config.models.ACTION_NAMES` is what config validation checks an `action:` name against at parse
-time, and `ACTIONS` below is what runs it. The consistency check at the bottom of this module
+`config.models.process.ACTION_NAMES` is what config validation checks an `action:` name against at
+parse time, and `ACTIONS` below is what runs it. The consistency check at the bottom of this module
 fails at import if the two drift — a name in one table only is either config accepting a call
 nothing can execute, or dead code.
 
@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Protocol
 
-from orchestrator.config.models import ACTION_NAMES
+from orchestrator.config.models.process import ACTION_NAMES
 from orchestrator.github.state import StateSource
 from orchestrator.predicates.globs import resolve_refs
 
@@ -40,8 +40,8 @@ __all__ = [
 
 class UnknownActionError(LookupError):
     """An `action:` name reached the executor that the library cannot serve — a programming error:
-    `config.models.ActionStep._check_registry` already refuses an unregistered name at parse time,
-    so reaching here means the two tables drifted apart, not that config is wrong."""
+    `config.models.process.ActionStep._check_registry` already refuses an unregistered name at
+    parse time, so reaching here means the two tables drifted apart, not that config is wrong."""
 
 
 class ContractGitHub(Protocol):
@@ -160,7 +160,7 @@ async def fix_the_contract(ctx: ActionContext) -> ActionResult:
             ok=False,
             reason=f"no tests pull request for {tests_branch!r}, so the contract was never written",
         )
-    # Newest wins (PR numbers are monotonic per repo), not `worker.templates._find_pr`'s
+    # Newest wins (PR numbers are monotonic per repo), not `worker.templates.find_pr`'s
     # open-first tie-break: gate 1 always closes the tests PR it fixes, so state cannot break the
     # tie the way it can for an ordinary head/base match.
     pr = max(tests_prs, key=lambda candidate: candidate.number)

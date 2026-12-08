@@ -14,7 +14,7 @@
 
 import { useState } from "react";
 import { useTicketIssue } from "../../api/queries";
-import type { TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
 import { type ForgeHost, forgeName, ticketHref } from "../../forge";
 import { capitalized, ticketLabel } from "../../ticketKey";
 import { Button, cx, Drawer, ErrorMessage, Icon, IconButton, LinkButton, Spinner } from "../ui";

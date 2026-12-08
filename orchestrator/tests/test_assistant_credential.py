@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from uuid import uuid4
 
 import httpx
 import pytest
@@ -24,7 +23,7 @@ from orchestrator.db.models import Organization
 from orchestrator.settings import APP_PREFIX, AssistantProcessSettings
 from tests.api_harness import TOKEN, build_app, client_for, make_settings
 from tests.log_probe import probing
-from tests.members import ensure_member
+from tests.members import ensure_member, new_organization
 
 pytestmark = [
     pytest.mark.postgres,
@@ -46,9 +45,7 @@ async def _organization(
     credential: str | None = "sk-ant-ours",
     **settings: object,
 ) -> Organization:
-    organization = Organization(slug=f"org-{uuid4().hex[:12]}", name="Acme", updated_by="test")
-    session.add(organization)
-    await session.flush()
+    organization = await new_organization(session)
     saved = AssistantSettings.model_validate({"enabled": True, **settings})
     await svc.save_assistant_settings(session, organization.id, saved, by="test")
     if credential is not None:

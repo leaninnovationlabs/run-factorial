@@ -10,7 +10,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import type { ProjectDetail, ProjectReadiness, ReadinessItem, ReadinessKey } from "../../api/types";
+import type { ReadinessItem, ReadinessKey } from "../../api/types/config";
+import type { ProjectDetail, ProjectReadiness } from "../../api/types/projects";
 import { ConfigurationLedger } from "./ReadinessLedger";
 import {
   CHECKING,

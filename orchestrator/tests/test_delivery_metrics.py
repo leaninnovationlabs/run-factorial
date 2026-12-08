@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.db.models import Event, StepKind, StepRun, StepRunStatus, TicketStatus
-from orchestrator.events.read_models import delivery_metrics
+from orchestrator.events.analytics import delivery_metrics
 from orchestrator.events.types import EventType
 from tests.api_harness import seed_project, seed_ticket
 

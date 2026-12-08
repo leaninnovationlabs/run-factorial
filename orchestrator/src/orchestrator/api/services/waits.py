@@ -11,7 +11,7 @@ from typing import Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.schemas import TerminalIdleOut, TerminalParkedOut
+from orchestrator.api.schemas.tickets import TerminalIdleOut, TerminalParkedOut
 from orchestrator.api.services.outputs import pinned_review_step
 from orchestrator.db.models import Event, StepRun, StepRunStatus, Ticket
 from orchestrator.events import EventType, ResumedVia

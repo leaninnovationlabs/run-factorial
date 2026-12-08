@@ -6,7 +6,7 @@
 
 import { useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AgentDetail } from "../../api/types";
+import type { AgentDetail } from "../../api/types/requests";
 import { byText, click, type Mounted, mount } from "../../testDom";
 import type { ProcessConfigLike } from "../flow";
 import { LaneView } from "./LaneView";

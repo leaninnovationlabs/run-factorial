@@ -12,7 +12,7 @@ import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import { holding } from "../../api/organization.fixture";
-import type { ProjectDetail } from "../../api/types";
+import type { ProjectDetail } from "../../api/types/projects";
 import { SecretsBody } from "./SecretsBody";
 
 const PROJECT_ID = 9042;

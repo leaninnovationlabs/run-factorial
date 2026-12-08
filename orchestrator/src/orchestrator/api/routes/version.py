@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter
 
 from orchestrator.api.access import SIGNED_IN, needs
-from orchestrator.api.schemas import VersionOut
+from orchestrator.api.schemas.common import VersionOut
 
 router = APIRouter(tags=["version"])
 

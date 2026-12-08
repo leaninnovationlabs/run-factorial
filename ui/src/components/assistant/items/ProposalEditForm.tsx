@@ -19,7 +19,7 @@ import {
   useState,
 } from "react";
 import { useEditableProposal, useEditProposal } from "../../../api/queries";
-import type { EditableField } from "../../../api/types";
+import type { EditableField } from "../../../api/types/assistant";
 import { ActionError, Button, CodeEditor, QueryBoundary, TextArea, TextField } from "../../ui";
 
 function FieldControl({

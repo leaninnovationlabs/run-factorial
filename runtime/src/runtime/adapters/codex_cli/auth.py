@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
+from runtime.adapters._cli.environment import require_stored_key
 from runtime.adapters.codex_cli.cli import AUTH_FILE, ENV_API_KEY
 from runtime.contract import SpawnError, SpawnReason
 
@@ -70,15 +71,7 @@ def require_api_key(secrets: Mapping[str, str]) -> str:
     A run pointed at a fresh CODEX_HOME cannot see any operator's login, so a stored key is
     the only auth that works unattended in this mode (decision 34).
     """
-    api_key = secrets.get(ENV_API_KEY, "")
-    if not api_key:
-        raise SpawnError(
-            f"No {ENV_API_KEY}. Store it on the Runtime page, for the runtime this process "
-            "names. A process that names no runtime reads it from the project's secrets.",
-            # CREDENTIAL: a secret a human must store. The next tick reads the same store.
-            reason=SpawnReason.CREDENTIAL,
-        )
-    return api_key
+    return require_stored_key(secrets, ENV_API_KEY)
 
 
 def require_bedrock_bearer(secrets: Mapping[str, str]) -> str:

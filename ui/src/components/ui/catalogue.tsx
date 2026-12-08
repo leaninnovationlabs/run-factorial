@@ -1,7 +1,7 @@
 /** The catalogue's parts (`pages/CataloguePage.tsx`): the design primitives, one section each. */
 
 import { type ReactNode, useState } from "react";
-import { ApiError, SERVER_FAILED } from "../../api/client";
+import { ApiError, SERVER_FAILED } from "../../api/http";
 import { CONDITION_TONES, type Role, type TicketCondition } from "../../status";
 import { Button, ButtonGroup, IconButton, LinkButton } from "./Button";
 import { Code } from "./Code";

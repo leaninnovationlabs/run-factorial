@@ -8,7 +8,8 @@
  * listed once.
  */
 
-import type { DraftCheck, LintWarning, ProcessValidateResult } from "../../api/types";
+import type { DraftCheck } from "../../api/types/config";
+import type { LintWarning, ProcessValidateResult } from "../../api/types/requests";
 
 export type ProblemTone = "error" | "warning";
 

@@ -26,8 +26,8 @@ HISTORY: Final[dict[str, str]] = {
         "keyed on live status; a redo ends every run it sets aside"
     ),
     "events/read_models.py:in_flight_runs": "live status, as above",
-    "events/read_models.py:open_gates": "WAITING status, as above",
-    "events/read_models.py:_not_sent_back": (
+    "events/analytics.py:open_gates": "WAITING status, as above",
+    "events/analytics.py:_not_sent_back": (
         "a predicate on an outer query that selects its own runs; it reads no run by itself"
     ),
     "events/terminals.py:terminal_admission": "one run by id",
@@ -42,26 +42,26 @@ HISTORY: Final[dict[str, str]] = {
     ),
     "billing/compute.py:sandbox_seconds": "sandbox hours; a redo refunds nothing (decision 102)",
     "billing/credit.py:used_breakdown": "the Claude credit; a redo refunds nothing (decision 105)",
-    "events/read_models.py:_span_runs": _SPEND,
+    "events/analytics.py:_span_runs": _SPEND,
     "events/read_models.py:_ticket_estimated": _SPEND,
     "events/read_models.py:_ticket_runs": _SPEND,
     "events/read_models.py:_ticket_sum": _SPEND,
     "events/read_models.py:cost_per_ticket": _SPEND,
-    "events/read_models.py:delivery_metrics": _SPEND,
-    "events/read_models.py:done_ticket_cost": _SPEND,
-    "events/read_models.py:factory_overview": (
+    "events/analytics.py:delivery_metrics": _SPEND,
+    "events/analytics.py:done_ticket_cost": _SPEND,
+    "events/overview.py:factory_overview": (
         "its own read is the minutes a ticket has spent, every run included (deviation 10); "
         "the attempt it shows comes from _current_attempt, which reads current runs"
     ),
-    "events/read_models.py:project_costs": _SPEND,
+    "events/analytics.py:project_costs": _SPEND,
     "events/read_models.py:project_spend": _SPEND,
-    "events/read_models.py:projects_usage": _SPEND,
-    "events/read_models.py:run_extremes": _SPEND,
-    "events/read_models.py:spend_by_outcome": _SPEND,
-    "events/read_models.py:spend_by_ticket": _SPEND,
+    "events/analytics.py:projects_usage": _SPEND,
+    "events/analytics.py:run_extremes": _SPEND,
+    "events/analytics.py:spend_by_outcome": _SPEND,
+    "events/analytics.py:spend_by_ticket": _SPEND,
     "events/read_models.py:step_run_history": _SPEND,
-    "events/read_models.py:ticket_step_costs": _SPEND,
-    "events/read_models.py:time_split": _SPEND,
+    "events/analytics.py:ticket_step_costs": _SPEND,
+    "events/analytics.py:time_split": _SPEND,
 }
 
 

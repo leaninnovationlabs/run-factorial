@@ -14,7 +14,7 @@ import type {
   Runtime,
   RuntimeProject,
   RuntimeTemplateBuild,
-} from "../../api/types";
+} from "../../api/types/runtimes";
 import { click, type Mounted, mount, settle } from "../../testDom";
 import { RuntimeDetail } from "./RuntimeDetail";
 

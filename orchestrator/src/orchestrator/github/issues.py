@@ -15,10 +15,11 @@ from typing import Final
 
 from githubkit.exception import RequestFailed
 
-from orchestrator.adapters.bindings import MarkerUnconfirmed, marker_line
+from orchestrator.adapters.bindings import MarkerUnconfirmed, last_line, marker_line
 from orchestrator.adapters.state import IssueState
-from orchestrator.github.client import GitHubClient, split_repo
-from orchestrator.github.observer import _issue_from_raw, capped_issue_listing
+from orchestrator.github.client import GitHubClient
+from orchestrator.github.errors import split_repo
+from orchestrator.github.observer import capped_issue_listing, issue_from_raw
 
 __all__ = ["MarkerUnconfirmed", "can_assign", "find_marked", "marker_line", "open_issue"]
 
@@ -55,7 +56,7 @@ async def open_issue(
     response = await api.rest.issues.async_create(
         owner, name, title=title, body=body, labels=list(labels), assignees=list(assignees)
     )
-    issue = _issue_from_raw(json.loads(response.content), repo=repo, listing="issue-create")
+    issue = issue_from_raw(json.loads(response.content), repo=repo, listing="issue-create")
     if issue is None:
         raise RuntimeError(f"GitHub answered an issue create in {repo} with no issue number")
     return issue
@@ -78,14 +79,9 @@ async def find_marked(
         oldest_first=True,
         max_pages=_RECOVERY_PAGES,
     )
-    marked = [issue for issue in issues if _last_line(issue.body) == line]
+    marked = [issue for issue in issues if last_line(issue.body) == line]
     if marked:
         return min(marked, key=lambda issue: int(issue.key))
     if capped:
         raise MarkerUnconfirmed(f"{repo}: no marked issue in the first {_RECOVERY_PAGES} pages")
     return None
-
-
-def _last_line(body: str) -> str | None:
-    lines = body.rstrip().splitlines()
-    return lines[-1] if lines else None

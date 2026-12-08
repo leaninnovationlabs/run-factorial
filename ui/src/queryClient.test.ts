@@ -6,7 +6,7 @@
 
 import { MutationObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "./api/client";
+import { ApiError } from "./api/http";
 import { showFlag } from "./components/ui/Flag";
 import { createQueryClient } from "./queryClient";
 

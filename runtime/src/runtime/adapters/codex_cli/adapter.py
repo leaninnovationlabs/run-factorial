@@ -38,15 +38,13 @@ from runtime.adapters._cli.environment import (
     refuse_blind,
 )
 from runtime.adapters._cli.forge import forge_env
-from runtime.adapters._cli.host_session import (
-    HostSession,
-    new_run_id,
-)
+from runtime.adapters._cli.host_session import HostSession
 from runtime.adapters._cli.inspect import HostInspect
 from runtime.adapters._cli.paths import (
     CONFIG_DIRNAME,
     RUNS_DIRNAME,
     contained,
+    new_run_id,
     utc_now,
     write_attachments,
 )
@@ -67,7 +65,6 @@ from runtime.adapters.codex_cli.spec import (
     _reject_model_alias,
     _reject_unverifiable_expectations,
     build_config_toml,
-    build_prompt,
     mcp_tables,
 )
 from runtime.contract import (
@@ -88,7 +85,6 @@ SESSION_POLL: Final = 1.0
 __all__ = [
     "CodexCliAdapter",
     "build_config_toml",
-    "build_prompt",
 ]
 
 

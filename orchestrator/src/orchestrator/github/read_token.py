@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from orchestrator.github.client import GitHubClient, ReadToken, split_repo
+from orchestrator.github.client import GitHubClient, ReadToken
+from orchestrator.github.errors import split_repo
 from orchestrator.github.observer import PER_PAGE, raw_pages
 
 __all__ = ["NoReachableRepo", "installation_repos", "read_token_for"]

@@ -6,7 +6,7 @@
  */
 import { useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ApiError, SERVER_FAILED } from "../../api/client";
+import { ApiError, SERVER_FAILED } from "../../api/http";
 import { click, type Mounted, mount } from "../../testDom";
 import { ActionError, ErrorMessage, SectionMessage, useDismissible } from "./messages";
 

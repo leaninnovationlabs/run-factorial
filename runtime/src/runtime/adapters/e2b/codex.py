@@ -51,8 +51,8 @@ from runtime.adapters.codex_cli.cli import (
 )
 from runtime.adapters.codex_cli.spec import (
     _reject_model_alias,
-    _toml_string,
     mcp_tables,
+    toml_string,
 )
 from runtime.adapters.codex_cli.stream import NO_TURN, NO_USAGE, StreamReader
 from runtime.adapters.codex_cli.transcript import (
@@ -119,12 +119,12 @@ def _config(
     header value is set by the proxy instead. `workspace` is the checkout's path as codex will
     key it."""
     lines = [
-        f"{CONFIG_SANDBOX_MODE} = {_toml_string(VALUE_SANDBOX_FULL)}",
-        f"{CONFIG_APPROVAL_POLICY} = {_toml_string(VALUE_APPROVAL_NEVER)}",
+        f"{CONFIG_SANDBOX_MODE} = {toml_string(VALUE_SANDBOX_FULL)}",
+        f"{CONFIG_APPROVAL_POLICY} = {toml_string(VALUE_APPROVAL_NEVER)}",
         "",
         # The checkout's `.codex/` would otherwise be trusted and loaded (`codex_cli/cli.py`).
-        f"[{CONFIG_PROJECTS_TABLE}.{_toml_string(workspace)}]",
-        f"{CONFIG_TRUST_LEVEL} = {_toml_string(VALUE_TRUST_UNTRUSTED)}",
+        f"[{CONFIG_PROJECTS_TABLE}.{toml_string(workspace)}]",
+        f"{CONFIG_TRUST_LEVEL} = {toml_string(VALUE_TRUST_UNTRUSTED)}",
         "",
     ]
     tables, env = mcp_tables(mcp, _Placeholders())

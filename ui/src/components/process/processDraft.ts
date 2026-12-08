@@ -24,15 +24,19 @@ export interface StoredDraft {
  *  there is no key to file it under and every unsaved new process shares this one. */
 export const NEW_PROCESS = "\u0000new";
 
-export const key = (projectId: number, processKey: string | null) =>
-  `sf.processDraft.${projectId}.${processKey ?? NEW_PROCESS}`;
+export const draftKey = (store: string, projectId: number, processKey: string | null) =>
+  `sf.${store}.${projectId}.${processKey ?? NEW_PROCESS}`;
+export const legacyDraftKey = (store: string, projectId: number) => `sf.${store}.${projectId}`;
+
+export const processDraftKey = (projectId: number, processKey: string | null) =>
+  draftKey("processDraft", projectId, processKey);
 
 /** Where a draft written before the key grew a process lives. Read once, then rewritten under
  *  the new key by the first save, so nobody loses work on the upgrade. */
-const legacyKey = (projectId: number) => `sf.processDraft.${projectId}`;
+const legacyKey = (projectId: number) => legacyDraftKey("processDraft", projectId);
 
 export function readDraft(projectId: number, processKey: string | null): StoredDraft | null {
-  const stored = safeGet(key(projectId, processKey)) ?? safeGet(legacyKey(projectId));
+  const stored = safeGet(processDraftKey(projectId, processKey)) ?? safeGet(legacyKey(projectId));
   if (stored === null) return null;
   try {
     const parsed = JSON.parse(stored);
@@ -57,11 +61,11 @@ export function writeDraft(
   sha: string | null,
   text: string,
 ): void {
-  safeSet(key(projectId, processKey), JSON.stringify({ sha, text }));
+  safeSet(processDraftKey(projectId, processKey), JSON.stringify({ sha, text }));
 }
 
 export function clearDraft(projectId: number, processKey: string | null): void {
-  safeSet(key(projectId, processKey), null);
+  safeSet(processDraftKey(projectId, processKey), null);
   safeSet(legacyKey(projectId), null);
 }
 

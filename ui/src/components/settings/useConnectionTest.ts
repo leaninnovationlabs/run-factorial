@@ -6,8 +6,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
-import type { ChatItem, ChatTurn } from "../../api/types";
-import { isLive, useConversationStream } from "../assistant/useConversationStream";
+import type { ChatItem, ChatTurn } from "../../api/types/assistant";
+import { isTurnLive, useConversationStream } from "../assistant/useConversationStream";
 
 const GIVE_UP_MS = 60_000;
 
@@ -61,7 +61,7 @@ export function useConnectionTest() {
   }, []);
 
   useEffect(() => {
-    if (!following || !turn || isLive(turn)) return;
+    if (!following || !turn || isTurnLive(turn)) return;
     setFollowing(null);
     setState({
       phase: "finished",

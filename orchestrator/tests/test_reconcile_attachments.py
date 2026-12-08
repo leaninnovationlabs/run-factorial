@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orchestrator.db.models import StepRunStatus, TicketStatus
 from orchestrator.events import EventType
-from orchestrator.github.media import MediaTransient
+from orchestrator.forge.media import MediaTransient
 from orchestrator.github.state import CommentState
 from tests.reconcile_world import (
     BOT_LOGIN,

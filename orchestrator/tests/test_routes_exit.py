@@ -5,25 +5,19 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.db.models import Event, TicketStatus
-from tests.api_harness import build_app, client_for, make_settings, seed_project, seed_ticket
+from orchestrator.db.models import TicketStatus
+from tests.api_harness import (
+    build_app,
+    client_for,
+    make_settings,
+    seed_project,
+    seed_ticket,
+    ticket_events,
+)
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
-
-
-async def _events(session: AsyncSession, ticket_id: int) -> list[Event]:
-    return list(
-        (
-            await session.execute(
-                select(Event).where(Event.ticket_id == ticket_id).order_by(Event.id)
-            )
-        )
-        .scalars()
-        .all()
-    )
 
 
 async def test_exit_is_a_request_the_loop_honours(
@@ -40,7 +34,7 @@ async def test_exit_is_a_request_the_loop_honours(
     assert response.status_code == 202
     # No worker behind this API, so the pass the request woke never lands.
     assert response.json() == {"status": "requested", "landed": False}
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert event.type == "exit_requested"
     assert event.step_run_id is None
     # `step`/`attempt` carried for the ticket page: `segmentsFrom` keys a timeline block on
@@ -65,7 +59,7 @@ async def test_close_and_exit_asks_the_loop_to_close_the_issue_too(
         )
 
     assert response.status_code == 202
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert event.type == "exit_requested"
     assert event.details["close_issue"] is True
 
@@ -82,7 +76,7 @@ async def test_exit_is_refused_where_the_loop_could_not_honour_it(
 
     assert response.status_code == 409
     assert status in response.json()["detail"]
-    assert await _events(async_session, ticket.id) == []
+    assert await ticket_events(async_session, ticket.id) == []
 
 
 async def test_exit_is_refused_while_the_ticket_is_quarantined(
@@ -100,7 +94,7 @@ async def test_exit_is_refused_while_the_ticket_is_quarantined(
 
     assert response.status_code == 409
     assert response.json()["code"] == "quarantined"
-    assert await _events(async_session, ticket.id) == []
+    assert await ticket_events(async_session, ticket.id) == []
 
 
 async def test_reenter_is_refused_while_the_ticket_is_quarantined(
@@ -116,7 +110,7 @@ async def test_reenter_is_refused_while_the_ticket_is_quarantined(
 
     assert response.status_code == 409
     assert response.json()["code"] == "quarantined"
-    assert await _events(async_session, ticket.id) == []
+    assert await ticket_events(async_session, ticket.id) == []
 
 
 async def test_reenter_records_the_request(
@@ -129,7 +123,7 @@ async def test_reenter_records_the_request(
         response = await client.post(f"/api/tickets/{ticket.id}/reenter", headers=auth)
 
     assert response.status_code == 202
-    [event] = await _events(async_session, ticket.id)
+    [event] = await ticket_events(async_session, ticket.id)
     assert event.type == "reentry_requested"
     assert event.details == {
         "requested_by": "api-token",

@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { keys } from "../../api/queries";
-import type { Review } from "../../api/types";
+import type { Review } from "../../api/types/requests";
 import { type Mounted, mount, settle } from "../../testDom";
 import { useReviewOffer } from "./review";
 

@@ -11,7 +11,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from orchestrator.github.media import (
+from orchestrator.forge.media import (
     NOT_AN_IMAGE,
     Fetched,
     ItemRef,

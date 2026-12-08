@@ -194,7 +194,7 @@ def test_a_present_agent_absent_from_the_catalog_gets_no_stub():
 )
 def test_an_unsafe_agent_name_is_refused(name):
     """`assemble()` builds the stub path from `AgentStep.agent` itself rather than looking it up
-    (`config/models.py`'s `agent` field carries no pattern), so this is the one path the
+    (`config/models/process.py`'s `agent` field carries no pattern), so this is the one path the
     server-computed-proposal membership guarantee does not reach."""
     text = UNSTACKED.replace("plan-agent", name)
     config = parse_process(text, origin="t")

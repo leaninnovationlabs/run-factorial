@@ -43,7 +43,7 @@ from orchestrator.api.services import membership
 from orchestrator.api.services.organizations import default_organization_id
 from orchestrator.api.sessions import SESSION_COOKIE, mint_session, verify_session
 from orchestrator.db.models import AppUser, OrganizationInvite, OrganizationMember, Role
-from orchestrator.settings import AuthSettings, MultiOrgSettings, Settings
+from orchestrator.settings import AuthSettings, Settings
 from tests.api_harness import TOKEN, build_app, client_for, make_settings
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
@@ -70,12 +70,6 @@ DASH = "https://dash.example.ts.net"
 
 def _email() -> str:
     return f"Person-{uuid4().hex[:10]}@Example.com"
-
-
-def _settings(*, multi_org: bool = True, auth: AuthSettings | None = None) -> Settings:
-    settings = make_settings(auth=auth)
-    settings.multi_org = MultiOrgSettings(enabled=multi_org)
-    return settings
 
 
 # --- the service --------------------------------------------------------------
@@ -299,7 +293,7 @@ async def _role_in_default(session: AsyncSession, email: str) -> str | None:
 async def test_with_one_organization_signup_needs_an_invite(async_session: AsyncSession) -> None:
     # Nobody signs in with the API token any more, so accounts exist with the flag off too
     # (design.md §7.19); signing up is what the flag still keeps closed.
-    app = _app(_settings(multi_org=False), async_session)
+    app = _app(make_settings(multi_org=False), async_session)
     body = {"email": _email(), "name": "Operator", "password": PASSWORD}
     known = _email()
     await create_account(async_session, email=known, name="Teammate", password=PASSWORD, now=NOW)
@@ -337,7 +331,7 @@ async def test_with_one_organization_an_invite_lets_its_email_sign_up(
         )
     )
     await async_session.flush()
-    app = _app(_settings(multi_org=False), async_session)
+    app = _app(make_settings(multi_org=False), async_session)
     body = {"email": email, "name": "Operator", "password": PASSWORD}
     async with client_for(app) as client:
         no_token = await client.post("/auth/signup", json=body)
@@ -361,7 +355,7 @@ async def test_the_first_signup_on_an_empty_install_owns_default(
         return True
 
     monkeypatch.setattr(membership, "install_is_empty", empty)
-    app = _app(_settings(multi_org=multi_org), async_session)
+    app = _app(make_settings(multi_org=multi_org), async_session)
     email = _email()
     async with client_for(app) as client:
         assert (await client.get("/auth/providers")).json()["signup"] is True
@@ -382,7 +376,7 @@ async def test_with_a_setup_token_only_its_holder_owns_an_empty_install(
         return True
 
     monkeypatch.setattr(membership, "install_is_empty", empty)
-    settings = _settings(
+    settings = make_settings(
         multi_org=False,
         auth=AuthSettings(
             google_client_id="cid",
@@ -434,7 +428,7 @@ async def test_with_a_setup_token_a_stranger_s_organization_cannot_shut_its_hold
 
     monkeypatch.setattr(membership, "install_is_empty", _INSTALL_IS_EMPTY)
     monkeypatch.setattr(membership, "default_has_owner", no_owner)
-    settings = _settings(
+    settings = make_settings(
         multi_org=True,
         auth=AuthSettings(external_url=DASH, bootstrap_token=SecretStr("the-setup-token")),
     )
@@ -459,7 +453,7 @@ async def test_with_a_setup_token_a_stranger_s_organization_cannot_shut_its_hold
 
 
 async def test_a_signup_on_an_install_with_data_owns_nothing(async_session: AsyncSession) -> None:
-    app = _app(_settings(), async_session)
+    app = _app(make_settings(multi_org=True), async_session)
     email = _email()
     async with client_for(app) as client:
         created = await client.post(
@@ -470,7 +464,7 @@ async def test_a_signup_on_an_install_with_data_owns_nothing(async_session: Asyn
 
 
 async def test_signup_signs_the_browser_in(async_session: AsyncSession) -> None:
-    app = _app(_settings(), async_session)
+    app = _app(make_settings(multi_org=True), async_session)
     email = _email()
     async with client_for(app) as client:
         assert (await client.get("/auth/providers")).json()["signup"] is True
@@ -493,7 +487,7 @@ async def test_signup_signs_the_browser_in(async_session: AsyncSession) -> None:
 async def test_a_sign_in_posted_from_another_site_is_refused(
     async_session: AsyncSession,
 ) -> None:
-    app = _app(_settings(), async_session)
+    app = _app(make_settings(multi_org=True), async_session)
     email = _email()
     cross = {"Sec-Fetch-Site": "cross-site"}
     async with client_for(app) as client:
@@ -516,7 +510,7 @@ async def test_a_sign_in_posted_from_another_site_is_refused(
 async def test_password_tries_from_one_address_are_limited(async_session: AsyncSession) -> None:
     """Each try costs an argon2 hash, unknown email or not. Unlimited, a few dozen requests a
     second from one address stalled the loop every tenant shares."""
-    app = _app(_settings(), async_session)
+    app = _app(make_settings(multi_org=True), async_session)
     body = {"password": "wrong password!"}
     async with client_for(app) as client:
         for _ in range(PASSWORD_TRIES_PER_MINUTE):
@@ -621,7 +615,7 @@ async def test_with_the_flag_on_sso_admits_any_domain_and_creates_the_account(
         allowed_domains=["leaninnovationlabs.com"],
         external_url=DASH,
     )
-    app = _app(_settings(auth=auth), async_session)
+    app = _app(make_settings(auth=auth, multi_org=True), async_session)
     email = _email()
 
     async def identity():
@@ -649,7 +643,7 @@ async def test_sso_ends_the_sessions_of_whoever_registered_the_address_first(
     auth = AuthSettings(
         google_client_id="cid", google_client_secret=SecretStr("secret"), external_url=DASH
     )
-    app = _app(_settings(auth=auth), async_session)
+    app = _app(make_settings(auth=auth, multi_org=True), async_session)
     email = _email()
 
     async def identity():
@@ -678,7 +672,7 @@ async def test_sso_ends_the_sessions_of_whoever_registered_the_address_first(
 
 async def test_signing_out_everywhere_ends_a_copied_cookie(async_session: AsyncSession) -> None:
     """A signed cookie could not be revoked: a copy kept working after its owner signed out."""
-    app = _app(_settings(), async_session)
+    app = _app(make_settings(multi_org=True), async_session)
     email = _email()
     await create_account(async_session, email=email, name="Operator", password=PASSWORD, now=NOW)
     async with client_for(app) as owner, client_for(app) as thief:
@@ -701,7 +695,7 @@ async def test_a_copied_cookie_alone_cannot_give_an_sso_account_a_password(
 ) -> None:
     """The password would outlive the cookie and every sign-out. A fresh sign-in may set one,
     and that ends every other session."""
-    settings = _settings()
+    settings = make_settings(multi_org=True)
     app = _app(settings, async_session)
     email = _email().lower()
     await sso_sign_in(async_session, email=email, now=NOW)
@@ -732,7 +726,7 @@ async def test_the_session_cookie_is_secure_behind_https_without_an_external_url
 ) -> None:
     """A password-only deployment sets no external URL, and its proxy speaks plain HTTP to the
     app: the forwarded scheme is what says the browser is on https."""
-    app = _app(_settings(), async_session)
+    app = _app(make_settings(multi_org=True), async_session)
     email = _email()
     await create_account(async_session, email=email, name="Operator", password=PASSWORD, now=NOW)
     body = {"email": email, "password": PASSWORD}

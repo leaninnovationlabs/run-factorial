@@ -342,7 +342,7 @@ import asyncio
 from sqlalchemy import select
 from orchestrator.db.models import Project
 from orchestrator.db.session import session_scope
-from orchestrator.github.client import APP_PERMISSIONS
+from orchestrator.github.scopes import APP_PERMISSIONS
 from orchestrator.github.pool import pool
 repo = "<owner>/<repo>"
 async def mint():

@@ -62,10 +62,10 @@ import {
 import { useIsPhone } from "../ui/media";
 import { describeFocus, type Focus } from "./focus";
 import {
+  boardPageOf,
   defaultSort,
   issueNumber,
   naturalDir,
-  pageOf,
   pageOfNode,
   ROW_PX,
   ROW_PX_TOUCH,
@@ -176,10 +176,10 @@ export function IssueList({
     () => sortIssues(searchIssues(nodes, query), sort, metric, (id) => names.get(id) ?? String(id)),
     [nodes, query, sort, metric, names],
   );
-  const view = pageOf(shown, page, body.rows);
+  const view = boardPageOf(shown, page, body.rows);
 
   // Back to the first page whenever the QUESTION changes, rather than whenever the answer does.
-  // `pageOf` already clamps a page past the end, so this is only about not stranding a reader on
+  // `boardPageOf` already clamps a page past the end, so this is only about not stranding a reader on
   // page nine of a search they just started. Adjusting during render is the documented way; an
   // effect would paint the wrong page first.
   const question = `${query}|${sort.key}:${sort.dir}|${focusParam(focus) ?? "-"}`;

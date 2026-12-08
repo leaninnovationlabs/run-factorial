@@ -8,13 +8,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { keys } from "../../api/keys";
 import { holding } from "../../api/organization.fixture";
 import { JIRA_TRACKER, TRACKERS } from "../../api/trackers.fixture";
-import type { ProjectDetail, TicketSource, TrackerConnectionOut } from "../../api/types";
+import type { ProjectDetail, TicketSource } from "../../api/types/projects";
+import type { TrackerConnectionOut } from "../../api/types/requests";
 import { byText, choose, click, type Mounted, mount, settle, type } from "../../testDom";
-import { TicketSourceBody } from "./ProjectConfig";
+import { TicketSourceBody } from "./TicketSourceBody";
 
 let view: Mounted | null = null;
 

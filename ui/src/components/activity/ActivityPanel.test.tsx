@@ -14,20 +14,20 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
-import type { StepRun, TimelineEntry } from "../../api/types";
+import type { StepRun, TimelineEntry } from "../../api/types/tickets";
 import { run as fixtureRun } from "../../pages/TicketPage.fixture";
 import { ROLE_BOLD, ROLE_SUBTLE, ROLE_TEXT } from "../../status";
 import { byText, click, GITHUB_FORGE, mount, pointerDown } from "../../testDom";
 import { ActivityPanel, type Waiting } from "./ActivityPanel";
+import type { RetryOffer } from "./retry";
+import { type OutputOpeners, RunFigures } from "./SegmentHeader";
 import {
   type ActivityOrder,
   type ActivitySegment,
   type Held,
   segmentsFrom,
   sortSegments,
-} from "./activity";
-import type { RetryOffer } from "./retry";
-import { type OutputOpeners, RunFigures } from "./SegmentHeader";
+} from "./segments";
 
 const REPO = "northwind/harbor-invoices";
 

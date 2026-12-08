@@ -13,7 +13,8 @@ from fastapi import APIRouter, Query
 from orchestrator.access import Permission
 from orchestrator.api.access import needs
 from orchestrator.api.deps import SessionDep
-from orchestrator.api.schemas import ProjectDashboardOut, Span
+from orchestrator.api.schemas.common import Span
+from orchestrator.api.schemas.dashboard import ProjectDashboardOut
 from orchestrator.api.services.dashboard import project_dashboard
 
 router = APIRouter(tags=["dashboard"])

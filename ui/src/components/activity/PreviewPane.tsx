@@ -4,7 +4,7 @@
  * other service, Start and Stop when the run's own sandbox serves it (decision 54); on the latest
  * attempt it starts by itself the first time its tab is shown, warns before an idle close with
  * Keep running, and offers Restart. Then each file its step declares (decision 71), a summary as
- * much as a spec, each framed by `FilePane`. One entry draws no tabs. Also the form that sends the
+ * much as a spec, each framed by `RunFilePane`. One entry draws no tabs. Also the form that sends the
  * attempt back for changes while its review gate is deciding it.
  *
  * The live tab mounts when it is first shown and stays mounted, hidden, behind another tab, so its
@@ -35,9 +35,11 @@ import {
   useRunOutputs,
   useRunPreview,
 } from "../../api/queries";
-import type { OutputEntry, StepRun } from "../../api/types";
+import type { OutputEntry } from "../../api/types/requests";
+import type { StepRun } from "../../api/types/tickets";
 import { type ForgeHost, forgeName, pullName } from "../../forge";
 import { shortSha } from "../../format";
+import { useNow } from "../../useNow";
 import {
   Button,
   Code,
@@ -59,26 +61,16 @@ import {
   tabId,
   useFitsInRow,
 } from "../ui";
-import { FilePane } from "./FilePane";
-import { hasEnded, isLive } from "./runs";
+import { RunFilePane } from "./FilePane";
+import { hasEnded, isRunLive } from "./runs";
 import { asSentence, changesRefused, previewStop } from "./words";
 
 /** What the frame may do. Top navigation, downloads, popups and modal dialogs stay out: a
  *  preview must not take the dashboard's tab somewhere else or draw over it (design.md §7.9). */
 const SANDBOX = "allow-scripts allow-same-origin allow-forms";
 
-/** The API's own limit (`api/schemas.py::ChangeRequestIn`). */
+/** The API's own limit (`api/schemas/tickets.py::ChangeRequestIn`). */
 const MAX_FEEDBACK = 8000;
-
-/** The time, refreshed every `everyMs`, for the idle-close warning. */
-function useNow(everyMs: number): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), everyMs);
-    return () => clearInterval(id);
-  }, [everyMs]);
-  return now;
-}
 
 /** How long before an idle close the pane warns, and offers Keep running. */
 const WARN_MS = 5 * 60_000;
@@ -87,7 +79,7 @@ const WARN_MS = 5 * 60_000;
  *  so no file's key can be it. */
 const LIVE = ":live";
 
-/** The kinds `FilePane` frames. Any other is shown by its label and its links. */
+/** The kinds `RunFilePane` frames. Any other is shown by its label and its links. */
 const FRAMED = new Set(["file"]);
 
 /** The pattern an entry came from: its key before `#`, which no declared path can hold. */
@@ -124,7 +116,7 @@ export function PreviewPane({
   onSelect: (key: string) => void;
 }) {
   const preview = useRunPreview(run.id);
-  const outputs = useRunOutputs(run.id, isLive(run));
+  const outputs = useRunOutputs(run.id, isRunLive(run));
   const [liveMounted, setLiveMounted] = useState(false);
   const ids = useId();
   const data = preview.data;
@@ -247,7 +239,7 @@ export function PreviewPane({
           )}
           <CappedNotice entry={entry} entries={entries} forge={forge} />
           {FRAMED.has(entry.kind) ? (
-            <FilePane
+            <RunFilePane
               key={`${entry.key}:${entry.status}:${entry.commit ?? ""}`}
               file={entry}
               run={run}
@@ -408,7 +400,7 @@ function LivePreview({
     action.start.mutate();
   }, [autoStart, data, action.start]);
 
-  const now = useNow(15_000);
+  const now = useNow(15_000, true);
   const stopsAt = data?.stops_at ? new Date(data.stops_at) : null;
   const stoppingSoon =
     data?.status === "ready" && stopsAt !== null && stopsAt.getTime() - now <= WARN_MS;

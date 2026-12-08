@@ -20,12 +20,7 @@ from orchestrator.db.models import (
 )
 from orchestrator.events import EventType
 from orchestrator.events.previews import change_request_outcome
-from orchestrator.github import (
-    CHANGE_REQUEST_MARKER,
-    BranchState,
-    MergeRefused,
-    PullRequestState,
-)
+from orchestrator.github import CHANGE_REQUEST_MARKER, BranchState, MergeRefused, PullRequestState
 from orchestrator.github.state import RepoPermission, ReviewVerdict
 from orchestrator.worker.gates import ChangesRefusal
 from runtime.contract import (
@@ -754,7 +749,7 @@ async def test_gate_stale_approval_then_merge_advances(
 async def test_gate_reads_approval_off_its_own_pr_not_any_glob_match(world: World) -> None:
     """The pre-existing residual the resolve-first shape closes: two OPEN PRs match the gate's
     glob, the older approved, the newer not. The old existential `pr_approved` read said
-    "approved" off #101 while `_approve` merged `_find_pr`'s pick — #102, the newer, UNAPPROVED
+    "approved" off #101 while `_approve` merged `find_pr`'s pick — #102, the newer, UNAPPROVED
     one: a human review skipped. Verdict and action must be read off the same, single PR: the
     gate waits until the pick itself is approved, then merges the pick."""
     await advance_to_gate(world)
@@ -774,7 +769,7 @@ async def test_gate_reads_approval_off_its_own_pr_not_any_glob_match(world: Worl
 
     await run_tick(world)
 
-    # `_find_pr` prefers open-then-newest -> #102; it carries no approval -> keep waiting.
+    # `find_pr` prefers open-then-newest -> #102; it carries no approval -> keep waiting.
     assert (await ticket_row(world)).status == TicketStatus.WAITING_GATE
     assert "merge_pr" not in world.projector.kinds()
 
@@ -787,7 +782,7 @@ async def test_gate_reads_approval_off_its_own_pr_not_any_glob_match(world: Worl
 
 
 async def test_gate_advances_when_only_the_pick_is_approved(world: World) -> None:
-    """The inverse pick corner: the approval sits on the NEWER open PR — `_find_pr`'s pick —
+    """The inverse pick corner: the approval sits on the NEWER open PR — `find_pr`'s pick —
     while the older open #101 has none. The gate advances and what merges is the pick."""
     await advance_to_gate(world)
     world.github.pulls.append(
@@ -819,7 +814,7 @@ async def test_gate_advances_when_only_the_pick_is_approved(world: World) -> Non
 async def test_gate_waits_on_the_7_3_shape_and_merges_nothing(world: World) -> None:
     """The frozen-approval reproduction pinned at GATE level, not just in the predicate: PR #101
     merged with its approval frozen, PR #100 open and unapproved — the gate waits and nothing
-    merges. `_find_pr`'s open-preference is now the load-bearing protector of that fix: arm 1
+    merges. `find_pr`'s open-preference is now the load-bearing protector of that fix: arm 1
     accepts a merged pick (the approve-and-merge race fix), so the frozen #101 approval would
     advance the gate if #101 could ever BE the pick while an open PR exists. The open PR
     deliberately carries the LOWER number: newest-preference alone would pick the merged #101

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ConfigFile } from "../../../api/types";
+import type { ConfigFile } from "../../../api/types/requests";
 import {
   parseRepoEdits,
   repoLockReason,

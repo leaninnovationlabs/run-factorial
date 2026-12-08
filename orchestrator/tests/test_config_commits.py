@@ -61,18 +61,16 @@ from orchestrator.events import EventType, append
 from orchestrator.events.types import RequestedVia
 from orchestrator.factorial import CONFIG_BRANCH, DEFAULT_CONFIG_DIR, RepoConfigSource
 from orchestrator.factorial.registry import WALK_LIMIT
-from orchestrator.github import (
+from orchestrator.forge.contents import (
     ComparedCommit,
     ComparedFile,
     Comparison,
     ContentsNotFound,
     DirEntry,
     MergeProvenance,
-    RepoContents,
     TreeEntry,
-    commit_config_files,
-    seed_config_branch,
 )
+from orchestrator.github import RepoContents, commit_config_files, seed_config_branch
 from orchestrator.gitlab.client import GitLabError
 from orchestrator.settings import AuthSettings, Settings
 from tests.api_harness import (

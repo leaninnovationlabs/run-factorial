@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { TimelineEntry, TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
+import type { TimelineEntry } from "../../api/types/tickets";
 import { type ForgeHost, forgeName } from "../../forge";
 import { formatAbsolute, formatElapsed, formatRelative } from "../../format";
 import {
@@ -12,16 +13,10 @@ import {
   TONE_ROLE,
 } from "../../status";
 import { cx, Icon, IconButton, InlineMessage, RelativeTime } from "../ui";
-import {
-  type EventFacts,
-  type EventLink,
-  factsFor,
-  type Held,
-  type LinkPulse,
-  type LongContent,
-  linkFor,
-  linkPulse,
-} from "./activity";
+import type { EventFacts, LongContent } from "./eventFacts/shared";
+import { factsFor } from "./facts";
+import { type EventLink, type LinkPulse, linkFor, linkPulse } from "./links";
+import type { Held } from "./segments";
 
 export function EventRow({
   entry,

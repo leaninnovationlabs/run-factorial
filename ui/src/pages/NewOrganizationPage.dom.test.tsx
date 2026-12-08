@@ -9,7 +9,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import { keys } from "../api/keys";
-import type { Organization } from "../api/types";
+import type { Organization } from "../api/types/projects";
 import { byText, click, type Mounted, mount, settle, type } from "../testDom";
 import NewOrganizationPage from "./NewOrganizationPage";
 

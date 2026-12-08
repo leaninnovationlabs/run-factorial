@@ -2,7 +2,7 @@
 /** The Drawer's header: New chat, and the history of every conversation to move between or delete. */
 
 import { afterEach, describe, expect, test, vi } from "vitest";
-import type { ChatConversation } from "../../api/types";
+import type { ChatConversation } from "../../api/types/assistant";
 import { byText, click, type Mounted, mount, press, type } from "../../testDom";
 import { ConversationSwitcher } from "./ConversationSwitcher";
 

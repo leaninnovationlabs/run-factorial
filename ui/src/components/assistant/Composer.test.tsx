@@ -4,8 +4,8 @@
 
 import { act, createRef } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { ApiError } from "../../api/client";
-import type { ChatTurn } from "../../api/types";
+import { ApiError } from "../../api/http";
+import type { ChatTurn } from "../../api/types/assistant";
 import { click, type Mounted, mount, press, settle, type } from "../../testDom";
 import { Composer } from "./Composer";
 import type { Draft } from "./draft";

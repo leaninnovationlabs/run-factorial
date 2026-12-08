@@ -13,7 +13,11 @@ from dataclasses import replace
 from typing import Final
 
 from runtime.adapters._claude.flags import ENV_NONESSENTIAL as ENV_NONESSENTIAL
-from runtime.adapters._cli.environment import attachment_lines, refuse_unverifiable_expectations
+from runtime.adapters._cli.environment import (
+    attachment_lines,
+    build_prompt,
+    refuse_unverifiable_expectations,
+)
 from runtime.adapters._cli.session_reader import LogSignals, SessionTranscript
 from runtime.adapters._cli.session_signals import CostState
 from runtime.adapters.claude_cli.auth import AUTH_MODE_SUBSCRIPTION, SECRET_OAUTH_TOKEN
@@ -24,10 +28,7 @@ from runtime.adapters.claude_cli.cli import (
     MCP_ROOT_KEY,
     PINNED_VERSION,
 )
-from runtime.adapters.claude_cli.spec import (
-    _reject_model_alias,
-    build_prompt,
-)
+from runtime.adapters.claude_cli.spec import _reject_model_alias
 from runtime.adapters.claude_cli.stream import NO_TURN, StreamReader
 from runtime.adapters.claude_cli.transcript import (
     TRANSCRIPT_VERSION,

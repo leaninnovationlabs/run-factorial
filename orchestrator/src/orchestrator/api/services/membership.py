@@ -12,7 +12,6 @@ The rules no role grants live here, whatever permission the route checked:
 
 from __future__ import annotations
 
-import hashlib
 import re
 import secrets
 from dataclasses import dataclass
@@ -27,6 +26,7 @@ from orchestrator.access import MEMBER, OWNER, Permission
 from orchestrator.access.accounts import InvalidAccountInput, normalize_email, user_by_email
 from orchestrator.access.decision import OPERATOR_PRINCIPAL, Caller
 from orchestrator.access.permissions import granted
+from orchestrator.access.verification import token_digest
 from orchestrator.api.services.errors import Conflict, Forbidden, Invalid, NotFound
 from orchestrator.api.services.organizations import DEFAULT_ORGANIZATION
 from orchestrator.db.models import (
@@ -544,10 +544,6 @@ async def _revoke_issued(
     )
 
 
-def _digest(token: str) -> bytes:
-    return hashlib.sha256(token.encode()).digest()
-
-
 @dataclass(frozen=True, slots=True)
 class NewInvite:
     invite: OrganizationInvite
@@ -601,7 +597,7 @@ async def _issue_invite(
         organization_id=organization_id,
         email=address,
         role_id=role.id,
-        token_hash=_digest(token),
+        token_hash=token_digest(token),
         created_by=by,
         created_at=now,
         expires_at=now + INVITE_LIFETIME,
@@ -664,7 +660,7 @@ async def _invite(
         select(OrganizationInvite, Organization, Role.key)
         .join(Organization, Organization.id == OrganizationInvite.organization_id)
         .join(Role, Role.id == OrganizationInvite.role_id)
-        .where(OrganizationInvite.token_hash == _digest(token))
+        .where(OrganizationInvite.token_hash == token_digest(token))
     )
     if lock:
         query = query.with_for_update(of=OrganizationInvite)

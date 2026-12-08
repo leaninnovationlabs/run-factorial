@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.adapters.registry import display_of, project_display, project_forge
 from orchestrator.api.services.actor import Actor
-from orchestrator.api.services.config import SyncedConfig, sync_config
+from orchestrator.api.services.config import SyncedConfig, branch_head, sync_config
 from orchestrator.api.services.errors import (
     Conflict,
     Forbidden,
@@ -36,9 +36,9 @@ from orchestrator.factorial.registry import (
     is_known_commit,
     known_base,
 )
+from orchestrator.forge.contents import Comparison, ContentsNotFound
 from orchestrator.forge.host import github_host
-from orchestrator.github import Comparison, ContentsNotFound
-from orchestrator.github.client import refusal_reason
+from orchestrator.github.errors import refusal_reason
 from orchestrator.gitlab.client import GitLabError
 from orchestrator.gitlab.urls import gitlab_compare_url
 
@@ -64,13 +64,6 @@ class Adopted:
     adopted: bool
     sync: SyncedConfig | None
     sync_error: str | None
-
-
-async def _head(source: RepoConfigSource, project: Project) -> str:
-    try:
-        return await source.resolve_ref(project.github_repo, None)
-    except ContentsNotFound as exc:
-        raise Conflict(str(exc)) from exc
 
 
 _EMPTY_COMPARISON = Comparison(status="ahead", total_commits=0, commits=(), files=())
@@ -111,7 +104,7 @@ async def preview_unknown_head(
     session: AsyncSession, source: RepoConfigSource, project: Project
 ) -> UnknownHead:
     """What adopting the head would vouch for. Writes nothing."""
-    head = await _head(source, project)
+    head = await branch_head(source, project)
     if await is_known_commit(session, source, project, head):
         raise Conflict(
             f"The `{CONFIG_BRANCH}` head {head[:7]} is already known, so there is nothing to adopt."
@@ -160,7 +153,7 @@ async def adopt_head(
         )
     if not _FULL_SHA.match(sha):
         raise Invalid("Name the head by its full 40-character SHA.")
-    head = await _head(source, project)
+    head = await branch_head(source, project)
     if head != sha:
         raise Conflict(
             f"The `{CONFIG_BRANCH}` branch moved to {head[:7]} since you reviewed {sha[:7]}. "

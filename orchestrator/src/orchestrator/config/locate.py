@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import yaml
 
 from orchestrator.config.loader import MAX_CONFIG_CHARS, ConfigIssue
-from orchestrator.config.models import ConfigLoc
+from orchestrator.config.models.process import ConfigLoc
 
 __all__ = ["LocatedIssue", "Locator", "locate_issues", "parse_loc"]
 

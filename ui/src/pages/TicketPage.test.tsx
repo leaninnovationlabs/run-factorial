@@ -13,7 +13,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "../api/queries";
 import { seedFailure } from "../api/queryTesting";
-import type { Review } from "../api/types";
+import type { Review } from "../api/types/requests";
 import { FOCUSED_STORAGE_KEY, TicketPage } from "./TicketPage";
 import {
   CONFIG,

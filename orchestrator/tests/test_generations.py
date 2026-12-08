@@ -26,7 +26,8 @@ from orchestrator.db.models import (
     TicketStatus,
 )
 from orchestrator.events import EventType, append
-from orchestrator.events.read_models import factory_overview, latest_run
+from orchestrator.events.overview import factory_overview
+from orchestrator.events.read_models import latest_run
 from orchestrator.events.terminals import is_current_run
 from orchestrator.events.workspaces import kept_workspaces
 from orchestrator.factorial.registry import lane_head

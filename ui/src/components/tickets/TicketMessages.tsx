@@ -1,5 +1,6 @@
 import { useTicketIssue } from "../../api/queries";
-import type { StepRun, TicketDetail, TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
+import type { StepRun, TicketDetail } from "../../api/types/tickets";
 import { type ForgeHost, forgeName, pullHref, pullNoun, ticketHref } from "../../forge";
 import { plural, resetDateText, resetText } from "../../format";
 import type { TicketCondition } from "../../status";

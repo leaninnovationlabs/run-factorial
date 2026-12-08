@@ -4,7 +4,7 @@
  * nothing is drawn, so the messages around it can hide when they are empty.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import type { ProcessSync } from "../../api/types";
+import type { ProcessSync } from "../../api/types/projects";
 import { click, type Mounted, mount } from "../../testDom";
 import { useDismissible } from "../ui";
 import { SyncResults } from "./SyncResults";

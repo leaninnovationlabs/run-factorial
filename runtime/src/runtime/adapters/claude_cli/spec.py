@@ -7,11 +7,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from runtime.adapters._cli.environment import (
-    attachment_lines,
-    files_lines,
     refuse_model_alias,
     refuse_unverifiable_expectations,
-    workspace_lines,
 )
 from runtime.adapters.claude_cli.cli import (
     MCP_KEY_ARGS,
@@ -68,28 +65,6 @@ def mcp_tool_patterns(spec: RunSpec) -> tuple[str, ...]:
         else:
             patterns.append(f"mcp__{server.name}")
     return tuple(patterns)
-
-
-def build_prompt(spec: RunSpec, attachment_paths: Mapping[str, str] | None = None) -> str:
-    """The first turn's text: the manifest's instructions, the resolved inputs, the workspace,
-    and where each attached image was saved (`attachment_paths`, name -> path).
-
-    The workspace, files and attachment sections are adapter translation, not prompt authorship:
-    the CLI has no `workspace` concept, so the branch the orchestrator will verify must reach the
-    agent as text. Nothing about labels, promotion or merging appears here — that is the
-    orchestrator's.
-    """
-    sections = workspace_lines(spec.workspace)
-    sections += files_lines(spec)
-    if spec.prompts.instructions.strip():
-        sections += ["", "# Instructions", spec.prompts.instructions.strip()]
-    if spec.inputs:
-        sections += ["", "# Inputs"]
-        for item in spec.inputs:
-            # Fenced, because an input is untrusted text (a ticket body) and must read as data.
-            sections += [f"## {item.name}", "```", item.value, "```"]
-    sections += attachment_lines(spec.attachments, spec.missing_attachments, attachment_paths or {})
-    return "\n".join(sections)
 
 
 def _reject_unverifiable_expectations(spec: RunSpec) -> None:

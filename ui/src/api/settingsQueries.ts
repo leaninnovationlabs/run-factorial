@@ -4,7 +4,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import { keys } from "./keys";
-import type { AssistantSettings } from "./types";
+import type { AssistantSettings } from "./types/assistant";
 
 /** Where a credential is stored: a backend and one of its auth modes. */
 export interface CredentialPlace {

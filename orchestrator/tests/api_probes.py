@@ -32,16 +32,9 @@ from orchestrator.db.models import (
     TicketSourceKind,
 )
 from orchestrator.factorial import RepoConfigSource
-from orchestrator.github import (
-    BranchProtection,
-    ConfigBranchRules,
-    ContentsNotFound,
-    DirEntry,
-    InstallationAccess,
-    MergeProvenance,
-    RepoContents,
-    TreeEntry,
-)
+from orchestrator.forge.config_branch import ConfigBranchRules
+from orchestrator.forge.contents import ContentsNotFound, DirEntry, MergeProvenance, TreeEntry
+from orchestrator.github import BranchProtection, InstallationAccess, RepoContents
 from tests.api_harness import build_app, make_settings, seed_connected, seed_project
 
 MINI_SHA = "d" * 40  # the pinned sha; the fake serves the same bytes for any sha

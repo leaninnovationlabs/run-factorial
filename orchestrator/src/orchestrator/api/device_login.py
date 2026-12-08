@@ -22,7 +22,7 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 
 from orchestrator.api.deps import LoginRunner, LoginSessions
-from orchestrator.api.schemas import RuntimeLoginOut
+from orchestrator.api.schemas.runtimes import RuntimeLoginOut
 from orchestrator.api.services.errors import as_sentence
 from orchestrator.secrets import store
 from runtime.adapters.codex_cli.cli import AUTH_FILE

@@ -1,7 +1,8 @@
 /** The problems panel's rows: one per problem, each once, in file and line order. */
 
 import { describe, expect, it } from "vitest";
-import type { DraftCheck, ProcessValidateResult } from "../../api/types";
+import type { DraftCheck } from "../../api/types/config";
+import type { ProcessValidateResult } from "../../api/types/requests";
 import { editorProblems, problemsByFile } from "./problems";
 
 const PROCESS = ".factorial/processes/process-standard.yaml";

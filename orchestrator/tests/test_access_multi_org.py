@@ -52,7 +52,7 @@ from orchestrator.db.models import (
 )
 from orchestrator.mcp_server.auth import FactorialTokenVerifier, McpAccessToken
 from orchestrator.plans import Unmetered
-from orchestrator.settings import AuthSettings, MultiOrgSettings, Settings
+from orchestrator.settings import AuthSettings
 from tests.api_harness import (
     DASHBOARD,
     MCP_BASE,
@@ -71,12 +71,6 @@ from tests.members import viewer_role
 from tests.reconcile_world import _process
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
-
-
-def _settings(*, multi_org: bool = True) -> Settings:
-    settings = make_settings()
-    settings.multi_org = MultiOrgSettings(enabled=multi_org)
-    return settings
 
 
 @dataclass
@@ -191,7 +185,7 @@ def _operator(app: FastAPI) -> AsyncClient:
 async def test_a_person_lists_only_their_organizations_and_the_operator_lists_all(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     async with _as(app, people.member) as client:
         listed = (await client.get("/api/orgs")).json()
     async with _as(app, people.stranger) as client:
@@ -208,7 +202,7 @@ async def test_a_person_lists_only_their_organizations_and_the_operator_lists_al
 async def test_a_stranger_gets_404_where_a_member_reads(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     project = await seed_project(async_session, organization_id=people.acme.id)
     await async_session.commit()
     async with _as(app, people.beta_owner) as client:
@@ -229,7 +223,7 @@ async def test_a_stranger_gets_404_where_a_member_reads(
 async def test_a_member_without_the_permission_gets_403(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     project = await seed_project(async_session, organization_id=people.acme.id)
     await async_session.commit()
     async with _as(app, people.member) as client:
@@ -252,7 +246,7 @@ async def test_a_member_reads_project_config_but_no_other_settings(
     """Silent and costly: runtime credentials, the assistant's settings and the member list
     answered a member before revision 0037. A project's configuration is the member's to read
     since 0038, and still refused to a role without `projects:read`."""
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     project = await seed_project(async_session, organization_id=people.acme.id)
     await async_session.commit()
     org = f"/api/orgs/{people.acme.slug}"
@@ -300,7 +294,7 @@ async def test_a_member_reads_project_config_but_no_other_settings(
 async def test_a_role_without_projects_read_gets_a_project_without_its_configuration(
     people: People, async_session: AsyncSession
 ) -> None:
-    settings = _settings()
+    settings = make_settings(multi_org=True)
     settings.runtime.allowed_egress = ["pypi.org"]
     app = build_app(settings, async_session)
     project = await seed_project(async_session, organization_id=people.acme.id)
@@ -332,7 +326,7 @@ async def test_a_role_without_projects_read_gets_a_project_without_its_configura
 async def test_a_member_lists_and_revokes_only_their_own_mcp_tokens(
     people: People, async_session: AsyncSession
 ) -> None:
-    settings = _settings()
+    settings = make_settings(multi_org=True)
     # A revoke is a dashboard gesture: its Origin must be one the dashboard is served on.
     settings.auth = AuthSettings(external_url="http://api.test")
     app = build_app(settings, async_session)
@@ -360,7 +354,7 @@ async def test_a_member_lists_and_revokes_only_their_own_mcp_tokens(
 async def test_a_role_without_tickets_terminal_cannot_open_a_terminal_or_a_session(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     project = await seed_project(async_session, organization_id=people.acme.id)
     ticket = await seed_ticket(async_session, project)
     run = StepRun(
@@ -395,7 +389,7 @@ async def test_no_route_opens_a_sandbox_by_a_callers_identifier(
     """A member of Beta names Acme's run and runtime: every route that reaches a sandbox or its
     transcript answers 404. Acme's owner gets past the access check on each one, so the 404 is
     the organization fence's and not a missing resource's."""
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     project = await seed_project(async_session, organization_id=people.acme.id)
     ticket = await seed_ticket(async_session, project, step="plan")
     version = await async_session.get(ProcessVersion, ticket.process_version_id)
@@ -450,7 +444,7 @@ async def test_a_token_without_projects_read_cannot_read_a_project_s_config(
         async_session, created_by=people.viewer.email, organization_id=people.acme.id
     )
     await async_session.commit()
-    app = build_mcp_app(_settings(), maker)
+    app = build_mcp_app(make_settings(multi_org=True), maker)
     async with mcp_client(app, jwt) as client:
         with pytest.raises(ToolError, match="projects:read"):
             await client.call_tool("factorial_config_read", {"project": project.name})
@@ -461,7 +455,7 @@ async def test_with_the_flag_off_membership_still_decides_and_nobody_creates_an_
 ) -> None:
     # The flag decides only signup and new organizations (design.md §7.19): off, a member still
     # reads their organization, a stranger still gets 404, and the operator still reads it all.
-    app = build_app(_settings(multi_org=False), async_session)
+    app = build_app(make_settings(multi_org=False), async_session)
     async with _as(app, people.owner) as client:
         member = await client.get(f"/api/orgs/{people.acme.slug}")
         created = await client.post("/api/orgs", json={"name": "X", "slug": "xyz-org"})
@@ -485,7 +479,7 @@ async def test_a_change_made_by_cookie_must_come_from_the_dashboard(
 ) -> None:
     """`SameSite=Lax` still sends the cookie with a form POST from another host of the same
     site. The reserved slug refuses past the guard, so a 422 is a request that reached the route."""
-    settings = _settings()
+    settings = make_settings(multi_org=True)
     settings.cors_origins = ["https://app.example.com"]
     app = build_app(settings, async_session)
     body = {"name": "New", "slug": "signup"}
@@ -505,7 +499,7 @@ async def test_a_change_made_by_cookie_must_come_from_the_dashboard(
 async def test_a_person_creates_an_organization_and_owns_it(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     slug = f"new-{uuid4().hex[:8]}"
     async with _as(app, people.stranger) as client:
         created = await client.post("/api/orgs", json={"name": "New", "slug": slug})
@@ -540,7 +534,7 @@ async def _created(maker: async_sessionmaker[AsyncSession], user: AppUser, slug:
             slug=slug,
             setup_token=False,
             plans=Unmetered(),
-            settings=_settings(),
+            settings=make_settings(multi_org=True),
         )
         await session.commit()
         return organization.free_compute
@@ -595,7 +589,7 @@ async def test_an_admin_removes_a_member_but_not_another_admin(
     second_admin = await _user(async_session, "admin2")
     await _join(async_session, people.acme, second_admin, ADMIN)
     await async_session.commit()
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     base = f"/api/orgs/{people.acme.slug}/members"
     async with _as(app, people.admin) as client:
         admin = await client.delete(f"{base}/{second_admin.id}")
@@ -637,7 +631,7 @@ async def test_a_removal_is_recorded_and_kills_the_person_s_pending_invite(
         )
     )
     await async_session.commit()
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     async with _as(app, people.admin) as client:
         removed = await client.delete(f"/api/orgs/{people.acme.slug}/members/{people.member.id}")
     async with _as(app, people.member) as client:
@@ -654,7 +648,7 @@ async def test_a_removal_is_recorded_and_kills_the_person_s_pending_invite(
 async def test_leaving_is_recorded_and_a_new_invite_lets_them_back(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     async with _as(app, people.member) as client:
         left = await client.delete(f"/api/orgs/{people.acme.slug}/members/{people.member.id}")
     assert left.status_code == 204
@@ -682,7 +676,7 @@ async def test_a_removed_or_demoted_admin_s_invites_stop_working(
 ) -> None:
     """Silent and costly: accepting an invite never asks whether its sender still may invite,
     so an admin's pending link would hand their role back after they lost it."""
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     alt = f"alt-{uuid4().hex[:8]}@example.com"
     async with _as(app, people.admin) as client:
         invited = await client.post(
@@ -718,7 +712,7 @@ async def test_an_invite_to_a_higher_role_promotes_a_member(
 ) -> None:
     """The owner's invite `grant-owner` printed, accepted after an SSO sign-in already joined
     the person as a member; an invite to no more than they hold still says they are in."""
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
 
     async def accept(role: str) -> tuple[int, OrganizationInvite]:
         token = uuid4().hex
@@ -747,7 +741,7 @@ async def test_an_invite_to_a_higher_role_promotes_a_member(
 
 
 async def test_the_last_owner_stays(people: People, async_session: AsyncSession) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     base = f"/api/orgs/{people.acme.slug}/members"
     async with _as(app, people.owner) as client:
         leave = await client.delete(f"{base}/{people.owner.id}")
@@ -761,7 +755,7 @@ async def test_the_last_owner_stays(people: People, async_session: AsyncSession)
 
 
 async def test_only_an_owner_changes_roles(people: People, async_session: AsyncSession) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     async with _as(app, people.admin) as client:
         response = await client.patch(
             f"/api/orgs/{people.acme.slug}/members/{people.member.id}", json={"role": ADMIN}
@@ -772,7 +766,7 @@ async def test_only_an_owner_changes_roles(people: People, async_session: AsyncS
 async def test_every_member_reads_what_each_role_may_do(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     async with _as(app, people.member) as client:
         roles = (await client.get("/api/roles")).json()
         permissions = (await client.get("/api/permissions")).json()
@@ -788,7 +782,7 @@ async def test_every_member_reads_what_each_role_may_do(
 async def test_an_invite_joins_only_the_account_it_names(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     async with _as(app, people.admin) as client:
         created = await client.post(
             f"/api/orgs/{people.acme.slug}/invites",
@@ -822,7 +816,7 @@ async def test_an_invite_joins_only_the_account_it_names(
 async def test_nobody_invites_to_a_role_above_their_own(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     url = f"/api/orgs/{people.acme.slug}/invites"
     async with _as(app, people.admin) as client:
         owner = await client.post(url, json={"email": people.stranger.email, "role": OWNER})
@@ -837,7 +831,7 @@ async def test_nobody_invites_to_a_role_above_their_own(
 async def test_a_new_invite_replaces_the_pending_one_and_a_revoked_one_is_dead(
     people: People, async_session: AsyncSession
 ) -> None:
-    app = build_app(_settings(), async_session)
+    app = build_app(make_settings(multi_org=True), async_session)
     url = f"/api/orgs/{people.acme.slug}/invites"
     async with _as(app, people.owner) as client:
         first = (await client.post(url, json={"email": people.stranger.email, "role": MEMBER}))
@@ -866,7 +860,7 @@ async def test_a_removed_member_s_token_stops_on_the_next_request(
         organization_id=people.acme.id,
     )
     await async_session.commit()
-    verifier = FactorialTokenVerifier(mcp_deps_for(_settings(), maker))
+    verifier = FactorialTokenVerifier(mcp_deps_for(make_settings(multi_org=True), maker))
     token = await verifier.verify_token(jwt)
     assert isinstance(token, McpAccessToken)
     assert "tickets:operate" in token.permissions
@@ -890,7 +884,7 @@ async def test_a_member_s_write_token_cannot_do_what_their_role_cannot(
         organization_id=people.acme.id,
     )
     await async_session.commit()
-    app = build_mcp_app(_settings(), maker)
+    app = build_mcp_app(make_settings(multi_org=True), maker)
     async with mcp_client(app, jwt) as client:
         with pytest.raises(ToolError, match="projects:manage"):
             await client.call_tool(
@@ -948,7 +942,7 @@ async def test_a_person_approves_only_what_they_could_do_themselves(
     )
     async_session.add(proposal)
     await async_session.commit()
-    settings = _settings()
+    settings = make_settings(multi_org=True)
     # Proposals are decided from the dashboard's origin only.
     settings.auth = AuthSettings(external_url=MCP_BASE)
     app = build_app(settings, async_session)

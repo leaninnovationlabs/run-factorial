@@ -47,7 +47,7 @@ from orchestrator.config.loader import (
     PROCESSES_DIR,
     process_file_name,
 )
-from orchestrator.config.models import AgentStep, ProcessConfig
+from orchestrator.config.models.process import AgentStep, ProcessConfig
 from orchestrator.config.scaffold import CONFIG_DIR, ScaffoldBundle
 from orchestrator.config.scaffold.catalog import TEMPLATE_ROOT
 from orchestrator.config.scaffold.facts import derive_agent_facts
@@ -62,12 +62,12 @@ __all__ = [
     "process_bundle_path",
 ]
 
-#: An agent name, and now a process name, becomes a path segment this function builds itself
-#: rather than looks up, so these are the one place the "every path is a member of a
-#: server-computed proposal" guarantee does not reach — `AgentStep.agent` carries no pattern
-#: (`config/models.py`), so a config could otherwise name an agent `../../.github/workflows` and
-#: walk the stub write outside `.factorial/`, onto exactly the path the App is never granted
-#: `workflows: write` to protect (design.md §7).
+#: An agent name, and now a process name, becomes a path segment this function builds itself rather
+#: than looks up, so these are the one place the "every path is a member of a server-computed
+#: proposal" guarantee does not reach — `AgentStep.agent` carries no pattern
+#: (`config/models/process.py`), so a config could otherwise name an agent
+#: `../../.github/workflows` and walk the stub write outside `.factorial/`, onto exactly the path
+#: the App is never granted `workflows: write` to protect (design.md §7).
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 

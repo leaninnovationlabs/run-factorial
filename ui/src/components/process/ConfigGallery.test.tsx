@@ -9,7 +9,9 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "../../api/keys";
 import { ADMIN_PERMISSIONS, holding } from "../../api/organization.fixture";
-import type { ProcessTemplate, ProjectDetail, Runtime } from "../../api/types";
+import type { ProjectDetail } from "../../api/types/projects";
+import type { ProcessTemplate } from "../../api/types/requests";
+import type { Runtime } from "../../api/types/runtimes";
 import { byText, choose, click, type Mounted, mount, settle } from "../../testDom";
 import { ConfigGallery, type GalleryChoice, type GalleryMode } from "./ConfigGallery";
 

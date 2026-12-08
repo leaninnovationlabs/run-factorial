@@ -22,8 +22,14 @@ from orchestrator.access import Permission, decision
 from orchestrator.access.decision import Caller
 from orchestrator.api.access import SIGNED_IN, CallerDep, GrantDep, needs
 from orchestrator.api.auth import PrincipalDep
-from orchestrator.api.deps import OrganizationDep, SessionDep, SettingsDep, organization_path
-from orchestrator.api.schemas import (
+from orchestrator.api.deps import (
+    NO_STORE,
+    OrganizationDep,
+    SessionDep,
+    SettingsDep,
+    organization_path,
+)
+from orchestrator.api.schemas.admin import (
     InviteAccepted,
     InviteCreated,
     InviteIn,
@@ -333,7 +339,7 @@ async def create_invite(
     )
     await session.commit()
     # The link is a credential until it is used.
-    response.headers["Cache-Control"] = "no-store"
+    response.headers.update(NO_STORE)
     path = f"{APP_PREFIX}/invite/{created.token}"
     origin = settings.auth.external_url.rstrip("/")
     invite = created.invite

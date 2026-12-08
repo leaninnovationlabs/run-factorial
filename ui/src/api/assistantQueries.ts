@@ -7,7 +7,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import { keys } from "./keys";
-import type { ChatAttachmentIn, ChatPointed } from "./types";
+import type { ChatAttachmentIn, ChatPointed } from "./types/assistant";
 
 /** Most recent first: the API orders them by their last item. */
 export function useConversations() {

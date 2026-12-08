@@ -12,7 +12,9 @@ translators extract reaches the mirror or the state.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import asyncio
+import logging
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -28,9 +30,19 @@ __all__ = [
     "SessionReader",
     "SessionTranscript",
     "TornPoll",
+    "crash_reporter",
     "login_refused",
     "turn_cap_reason",
 ]
+
+
+def crash_reporter(log: logging.Logger) -> Callable[[asyncio.Task[None]], None]:
+    def report(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            # The run stays non-terminal on disk, so the next `status()` supervises it again.
+            log.error("supervising %s crashed", task.get_name(), exc_info=exc)
+
+    return report
 
 
 class TornPoll(AgentRuntimeError):

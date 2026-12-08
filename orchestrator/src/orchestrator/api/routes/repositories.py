@@ -19,7 +19,7 @@ from orchestrator.api.deps import OrganizationDep, SessionDep
 from orchestrator.api.guards import NoEchoRoute
 from orchestrator.api.ratelimit import RateLimit
 from orchestrator.api.routes.github_app import DashboardPersonDep
-from orchestrator.api.schemas import RepositorySearchIn, RepositorySearchOut
+from orchestrator.api.schemas.admin import RepositorySearchIn, RepositorySearchOut
 from orchestrator.api.services.errors import Forbidden
 from orchestrator.api.services.repository_search import (
     HttpFactory,

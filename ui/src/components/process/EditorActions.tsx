@@ -1,5 +1,5 @@
 import { type ReactNode, type RefObject, useId, useState } from "react";
-import type { ProcessTemplate, ProcessValidateResult } from "../../api/types";
+import type { ProcessTemplate, ProcessValidateResult } from "../../api/types/requests";
 import {
   Button,
   cx,

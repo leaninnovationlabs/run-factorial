@@ -14,7 +14,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import { keys } from "../../api/queries";
 import { seedFailure } from "../../api/queryTesting";
-import type { OverviewResponse } from "../../api/types";
+import type { OverviewResponse } from "../../api/types/tickets";
 import { OverviewPage } from "../../pages/OverviewPage";
 import { describe as describeSlot, VacantBand } from "./Band";
 import { Board, bandCapacity } from "./Board";

@@ -14,7 +14,8 @@
  * Details has no row of its own, and Runtime adds the project's permits to its runtime rows.
  */
 
-import type { ProjectDetail, ProjectReadiness, ReadinessItem, ReadinessKey } from "../../api/types";
+import type { ReadinessItem, ReadinessKey } from "../../api/types/config";
+import type { ProjectDetail, ProjectReadiness } from "../../api/types/projects";
 import type { Role } from "../../status";
 import type { Glyph } from "../ui";
 
@@ -39,7 +40,7 @@ export const ROW_TITLES: Record<ReadinessKey, string> = {
 
 /**
  * A readiness state in words, colour and shape. Four states, four treatments: `unknown` looks
- * like neither a pass nor a failure (see `ReadinessItem` in `api/types.ts`), and `blocked` and
+ * like neither a pass nor a failure (see `ReadinessItem` in `api/types/config.ts`), and `blocked` and
  * `warn` do not share a mark — one stops an activation, the other does not.
  */
 export const READINESS: Record<

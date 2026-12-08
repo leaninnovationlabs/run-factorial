@@ -3,7 +3,7 @@
 `ck_step_run_status` has permitted the same eight values since `0001_initial.py`. A human
 stopping a run to redirect it is a ninth state, and it has to be its own rather than reusing
 `cancelled`, because the orchestrator does opposite things with them (tech-stack.md decision 26):
-a cancelled step is in `worker.tick_context._FAILED_STATUSES` and is retried by the loop, while an
+a cancelled step is in `db.models.FAILED_STATUSES` and is retried by the loop, while an
 interrupted one parks its ticket and waits for a human to release it.
 
 Nothing is backfilled. Every existing row was written under the old vocabulary and is still
@@ -52,7 +52,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     # Refuse rather than rewrite. A row saying `interrupted` describes a run a human stopped and
     # a ticket parked waiting for them; mapping it to `cancelled` on the way down would put it
-    # back in `_FAILED_STATUSES` and let the loop retry work someone deliberately halted.
+    # back in `FAILED_STATUSES` and let the loop retry work someone deliberately halted.
     # Failing loudly leaves the operator to decide what those runs should become.
     stranded = (
         op.get_bind()

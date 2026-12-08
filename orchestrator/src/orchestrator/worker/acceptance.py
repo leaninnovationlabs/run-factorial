@@ -32,7 +32,7 @@ from orchestrator.worker.rework import (
     _rejecting_gates,
     conflict_window,
 )
-from orchestrator.worker.templates import _glob, _pr_for, _pr_values, _ref_name
+from orchestrator.worker.templates import _pr_for, _pr_values, _ref_name, glob_template
 from orchestrator.worker.tick_context import _advance, _move_to, _observed, _Tick
 from runtime.contract import Artifact as RunArtifact
 from runtime.contract import ArtifactKind
@@ -178,7 +178,7 @@ async def _review_context(tick: _Tick, step: AgentStep, run: StepRun) -> EvalCon
         return tick.ctx
     approval = await latest_approval(tick.session, tick.ticket.id, run.id)
     review = ReviewFacts(
-        branch=_glob(step.workspace.branch, tick.values),
+        branch=glob_template(step.workspace.branch, tick.values),
         approved_sha=None if approval is None else approval.head_sha,
     )
     return replace(tick.ctx, review=review)
@@ -204,7 +204,7 @@ async def _unmoved_rejections(tick: _Tick, step: AgentStep, attempt: int) -> tup
     commit, no such pull request open now, or one on a branch the step does not push, which in a
     stacked lane moves only after the step is accepted. The PR counts as moved once its branch
     has, since GitHub updates a PR's head after the push lands on the branch."""
-    own_branch = _glob(step.workspace.branch, tick.values)
+    own_branch = glob_template(step.workspace.branch, tick.values)
     reasons: list[str] = []
     for rejection in await _rejecting_gates(tick, step, attempt):
         rejected = await _latest_details(tick, rejection.run, EventType.GATE_REJECTED)

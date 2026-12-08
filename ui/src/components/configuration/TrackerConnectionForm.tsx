@@ -9,7 +9,7 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 import { useCan } from "../../api/organizationQueries";
 import { usePutTrackerConnection, useTrackerConnection } from "../../api/queries";
-import type { SettingFieldOut, TrackerConnectionOut, TrackerOut } from "../../api/types";
+import type { SettingFieldOut, TrackerConnectionOut, TrackerOut } from "../../api/types/requests";
 import {
   Button,
   CopyButton,

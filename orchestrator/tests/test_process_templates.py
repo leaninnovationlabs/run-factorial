@@ -31,7 +31,7 @@ from orchestrator.config import (
     placeholders,
 )
 from orchestrator.config.lint import lint_process
-from orchestrator.config.models import AgentStep, GateStep
+from orchestrator.config.models.process import AgentStep, GateStep
 from orchestrator.config.process_templates import CONFIG_SHELLS, PROCESS_TEMPLATES
 from orchestrator.config.scaffold.assemble import assemble
 from orchestrator.config.scaffold.catalog import TEMPLATE_ROOT, Forge

@@ -32,7 +32,7 @@ test:               ## the pinned suite, as CI runs it
 	uv run pytest -c pyproject.toml orchestrator/tests runtime/tests
 
 check: test         ## everything a pull request to main must pass
-	uv run ruff check .
+	uv run ruff check --no-cache .
 	uv run pyright
 	pnpm --dir ui build
 	pnpm --dir ui test

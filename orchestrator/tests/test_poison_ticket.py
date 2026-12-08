@@ -43,7 +43,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orchestrator.db.models import Event, StepRun, StepRunStatus, Ticket, TicketStatus
 from orchestrator.events import EventType, append
-from orchestrator.github.client import AppCredentialError, RateLimited, RepositoryNotProven
+from orchestrator.github.client import RateLimited
+from orchestrator.github.errors import AppCredentialError, RepositoryNotProven
 from orchestrator.settings import Settings, WorkerSettings
 from orchestrator.worker.leases import acquire_lease, acquire_leases, release
 from orchestrator.worker.loop import _MAX_ERROR_CHARS, _clear_failures, _record_failure, tick

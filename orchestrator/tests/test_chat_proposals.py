@@ -75,7 +75,7 @@ from tests.api_harness import (
     seed_running_chat,
     seed_ticket,
 )
-from tests.assistant_fakes import FakeBackend, seed_conversation, wipe_chat
+from tests.assistant_fakes import FakeBackend, seed_conversation
 from tests.reconcile_world import (
     BOT_LOGIN,
     World,
@@ -97,19 +97,16 @@ from tests.test_config_commits import (
     writer_for,
 )
 
-pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.asyncio(loop_scope="session"),
+    # Approve queues turns, and a claim anywhere takes the oldest.
+    pytest.mark.usefixtures("clean_chat"),
+]
 
 API = "/api/assistant"
 #: Who a bearer-token request is (decision 12), so whose conversations these are.
 ME = "api-token"
-
-
-@pytest.fixture(autouse=True)
-async def _clean(maker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
-    """Approve queues turns, and a claim anywhere takes the oldest."""
-    await wipe_chat(maker)
-    yield
-    await wipe_chat(maker)
 
 
 def _per_request(

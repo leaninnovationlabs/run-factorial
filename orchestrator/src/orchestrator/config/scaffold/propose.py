@@ -34,7 +34,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from orchestrator.config.loader import AGENTS_DIR, MCP_ANY, SKILLS_DIR
-from orchestrator.config.models import AgentStep, ProcessConfig
+from orchestrator.config.models.process import AgentStep, ProcessConfig
 from orchestrator.config.scaffold import CONFIG_DIR
 from orchestrator.config.scaffold.catalog import (
     CatalogEntry,

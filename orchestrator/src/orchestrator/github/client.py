@@ -50,11 +50,31 @@ from githubkit.cache import MemCacheStrategy
 from githubkit.exception import GitHubException, RateLimitExceeded, RequestError, RequestFailed
 from githubkit.retry import RetryOption, RetryServerError
 from githubkit_schemas.latest.types import AppPermissionsType
-from pydantic import BaseModel, SecretStr
+from pydantic import SecretStr
 
 from orchestrator.backoff import ConnectionBackoff
 from orchestrator.forge.host import GITHUB_ORIGIN, github_host, tls_verify
 from orchestrator.github.connection import GitHubConnection, copied_deployment_app
+from orchestrator.github.errors import (
+    AppCredentialError,
+    AppNotInstalled,
+    ConnectionRefused,
+    NotTheAppOwners,
+    RepositoryNotProven,
+    TokenScopeNotGranted,
+    refusal_reason,
+    split_repo,
+)
+from orchestrator.github.scopes import (
+    APP_PERMISSIONS,
+    MAX_TOKEN_REPOS,
+    READ_PERMISSIONS,
+    check_granted,
+    check_repositories,
+    format_scopes,
+    granted_permissions,
+    parse_expiry,
+)
 
 #: github.com's API. A project on GitHub Enterprise Server reads its own from `connection.host`.
 GITHUB_API_URL: Final = "https://api.github.com"
@@ -64,151 +84,22 @@ GITHUB_API_URL: Final = "https://api.github.com"
 GH_TOKEN_KEY: Final = "GH_TOKEN"
 
 __all__ = [
-    "APP_PERMISSIONS",
     "GH_TOKEN_KEY",
     "GITHUB_API_URL",
-    "MAX_TOKEN_REPOS",
-    "PERMISSION_LEVEL_RANK",
-    "READ_PERMISSIONS",
-    "AppCredentialError",
-    "AppNotInstalled",
     "ConnectionBackoff",
-    "ConnectionRefused",
     "GitHubClient",
     "InstallationAccess",
-    "NotTheAppOwners",
     "RateLimited",
     "ReadToken",
-    "RepositoryNotProven",
     "RunToken",
-    "TokenScopeNotGranted",
-    "check_granted",
     "is_rate_limited",
-    "refusal_reason",
-    "split_repo",
 ]
 
 logger = logging.getLogger(__name__)
 
 
-# The orchestrator's own installation profile, and the default profile for an agent run: what a
-# manifest with no `permissions:` key requests, and what an unset `permission_ceiling` permits
-# (design.md §7.1 item 5; `factorial/permission_policy.py`). A manifest may request less — S7
-# threads the request through `mint_run_token` as an argument.
-#
-# `workflows: write` is NEVER requested (design.md §7.2): agents push branches to the *same*
-# repository and `ci_green` is a postcondition, so CI runs agent-authored code with repository
-# secrets before any human sees it. Write access to `.github/workflows/` would turn an injected
-# ticket body into arbitrary code execution in CI, upstream of the human gate every other
-# guarantee rests on. Do not add it, and do not add deploy-class permissions either until the App
-# Runtime phase (§7.1.4).
-#
-# `checks: read` is what makes `ci_green` observable at all: check-run reads ride the
-# orchestrator's own installation token, and an installation access token carries only what the
-# mint REQUESTS — granting `checks` in GitHub's UI does nothing on its own, so without this entry
-# every check-run read 403s and `ci_green` can never hold. Keeping one shared profile (design.md
-# §7.1) means the agents' default request widens with it, by one read-only scope; weigh that
-# against forking a second profile before narrowing it. Requesting `read` against an installation
-# granting `write` is correct, not a mismatch: GitHub caps the minted token at the request, and
-# `check_granted` compares the reply against that request.
-APP_PERMISSIONS: Final[AppPermissionsType] = {
-    "contents": "write",
-    "pull_requests": "write",
-    "issues": "write",
-    "metadata": "read",
-    "checks": "read",
-}
-
-#: How the two permission levels order, in the one place both layers read it from:
-#: `factorial.permission_policy` compares a *request* against an operator ceiling, `check_granted`
-#: below compares the same request against what GitHub handed back. Two tables would be two
-#: chances to disagree about where `write` sits relative to `read`.
-PERMISSION_LEVEL_RANK: Final[Mapping[str, int]] = {"read": 1, "write": 2}
-
-#: The one scope GitHub attaches to an installation token nobody asked for, and therefore the one
-#: unrequested grant `check_granted` tolerates. A pair, not a bare name: `metadata: write` was
-#: never implicit and is a real violation. Another implicit grant gets added here by hand, with a
-#: design.md §7.1 item 6 note.
-_IMPLICIT_GRANT: Final[tuple[str, str]] = ("metadata", "read")
-
 #: Refresh this long before GitHub's one-hour expiry. Covers clock skew plus a slow tick.
 TOKEN_SAFETY_MARGIN: Final = timedelta(minutes=5)
-
-#: The assistant's token (design.md §7.18): every scope its tools read, none of them at `write`.
-#: No chat tool writes to GitHub; a proposal's write runs in the API, on the App's own token.
-READ_PERMISSIONS: Final[Mapping[str, str]] = {
-    "contents": "read",
-    "issues": "read",
-    "pull_requests": "read",
-    "checks": "read",
-    "metadata": "read",
-}
-#: GitHub's cap on `repositories` in one mint.
-MAX_TOKEN_REPOS: Final = 500
-
-
-class AppCredentialError(RuntimeError):
-    """The App credentials cannot mint a token, and no retry will change that.
-
-    A present-but-wrong App credential passes `_require_app` (the connection is complete) and
-    fails later, on the mint call, where githubkit reports every failure as one exception family —
-    read as retryable, the orchestrator would spin at attempt 1 forever. Two faults, each with its
-    own evidence; the exception class alone is never enough.
-
-    1. The key will not sign. githubkit wraps every non-timeout exception out of `client.send`
-       into `RequestError`, so a PyJWT failure and a dropped TCP connection arrive as the same
-       class. The discriminator is `__cause__`: a garbage PEM yields a PyJWT `InvalidKeyError`
-       cause, a network fault an `httpx.HTTPError` one.
-    2. The key signs and GitHub rejects it. A valid PEM belonging to a different App gets a 401; a
-       wrong installation id gets a 404. Both arrive as `RequestFailed` (a
-       `RequestError` subclass) with `__cause__` None, so the evidence is the HTTP status on the
-       mint route. Both are deterministic — the next tick signs the identical JWT and is refused
-       identically.
-
-    Deliberately NOT classified, because escalating it would misdirect the fix: 403 on that route
-    (a suspended installation or an org policy — an operator fixes it in GitHub's UI, not in the
-    connection; the deployment's own App says when it is suspended, and that is held), 5xx and
-    timeouts (ordinary transient failure), and any failure on a route that
-    is not the installation access-tokens endpoint.
-
-    A `RuntimeError` subclass because `_PERMANENT_CONFIG_ERRORS` already carries bare
-    `RuntimeError` for this family, so no failure boundary needs changing.
-    """
-
-
-class ConnectionRefused(AppCredentialError):
-    """GitHub refuses the project's connection, not the ticket: the worker holds the ticket
-    instead of counting it toward quarantine, and it resumes once the connection works again."""
-
-
-class AppNotInstalled(AppCredentialError):
-    """The App has no installation on `owner`."""
-
-    def __init__(self, app_id: str, owner: str) -> None:
-        super().__init__(f"the GitHub App {app_id} is not installed on {owner}")
-        self.owner = owner
-
-
-class NotTheAppOwners(AppNotInstalled, ConnectionRefused):
-    """A project's own connection holds the deployment's App, whose key reaches every customer,
-    and `repo` is not on the account that owns the App."""
-
-    def __init__(self, repo: str, owner: str) -> None:
-        RuntimeError.__init__(
-            self,
-            f"{repo} is not on {owner}, which owns this deployment's GitHub App. A project that "
-            "holds the App's own key reaches that account alone. Choose the Factorial GitHub App "
-            "on Git source",
-        )
-        self.owner = split_repo(repo)[0]
-
-
-class RepositoryNotProven(ConnectionRefused):
-    """The deployment's App may not act on this repository for this project."""
-
-    def __init__(self, why: str) -> None:
-        super().__init__(f"{why}. Choose the repository again on Git source.")
-
 
 #: The module path every PyJWT exception lives under. Matched by module rather than by importing
 #: `jwt`: PyJWT arrives as githubkit's `auth-app` extra, not as a dependency this layer declares,
@@ -309,96 +200,6 @@ def _app_credential_faults_named(*, shared: bool = False) -> Iterator[None]:
             "project's GitHub connection on Git source. Retrying won't help, because the same "
             "key fails the same way"
         ) from exc
-
-
-class TokenScopeNotGranted(RuntimeError):
-    """GitHub minted a token that is not the one the run asked for — failed, never degraded.
-
-    Raised by `mint_run_token` when the reply's `permissions` block does not MATCH the request, in
-    either direction (`check_granted`). Both are 201s carrying a perfectly usable token:
-
-    * too narrow — an App missing a scope simply gets a token without it (documented behaviour),
-      and the run dies deep inside a container on a 403 nobody can attribute;
-    * too wide — the agent holds authority the project's ceiling never granted, and nothing
-      downstream would notice. A ceiling that can be exceeded without stopping the run is not a
-      ceiling, so this is a failure rather than a warning.
-    """
-
-
-def check_granted(requested: Mapping[str, str], granted: Mapping[str, str]) -> list[str]:
-    """Every way the token GitHub minted differs from the one that was asked for. Empty == ok.
-
-    Two-directional, unlike `permission_policy.check_permissions`, which treats a ceiling wider
-    than the request as fine: a token wider than the request is what S7 exists to prevent. A
-    project capped at `contents: read` must not end up holding a `contents: write` token because
-    the App's installation happened to have one — nothing downstream would notice, and the ceiling
-    would have bought nothing. So the granted set must EQUAL the requested set, and three kinds of
-    violation are all collected and named:
-
-    * a requested scope missing, or granted below the level asked for — the run cannot do its job;
-    * a requested scope granted ABOVE the level asked for — the run can do more than the ceiling
-      allowed;
-    * a granted scope NAME nobody requested — same reason, and `metadata: write` counts.
-
-    One carve-out: `metadata: read`, which GitHub attaches to every installation token whether or
-    not it was asked for. Another implicit grant gets added here deliberately, with a note in
-    design.md §7.1 item 6 — never by widening this to "extras are fine".
-
-    Pure: the caller owns the exception and the logging, so the comparison is testable against a
-    hand-written response with no App, no network and no key.
-    """
-    problems: list[str] = []
-    for scope, level in sorted(requested.items()):
-        actual = granted.get(scope)
-        if actual is None:
-            problems.append(f"{scope}: requested {level}, not granted at all")
-            continue
-        # Total lookups, failing closed in both directions: an unrecognized level ranks 0 when it
-        # stands for what was granted (covers nothing) and 3 when it stands for what was requested
-        # (nothing covers it), so an unknown level can never compare as an exact match.
-        granted_rank = PERMISSION_LEVEL_RANK.get(actual, 0)
-        wanted_rank = PERMISSION_LEVEL_RANK.get(level, 3)
-        if granted_rank < wanted_rank:
-            problems.append(f"{scope}: requested {level}, granted only {actual}")
-        elif granted_rank > wanted_rank:
-            problems.append(f"{scope}: requested {level}, granted {actual} (more than requested)")
-    for scope, level in sorted(granted.items()):
-        if scope in requested or (scope, level) == _IMPLICIT_GRANT:
-            continue
-        problems.append(f"{scope}: granted {level}, never requested")
-    return problems
-
-
-def split_repo(repo: str) -> tuple[str, str]:
-    """`"owner/name"` → `("owner", "name")`. The repo string is `project.github_repo`."""
-    owner, _, name = repo.partition("/")
-    if not owner or not name:
-        raise ValueError(f"repo must be 'owner/name', got {repo!r}")
-    return owner, name
-
-
-def refusal_reason(exc: RequestFailed) -> str:
-    """GitHub's own words for a refusal, read out of the response body.
-
-    `str(exc)` is httpx's generic "Request failed" and the repr names only the status, so every
-    422 read identically and told the operator nothing about which call refused or why.
-    """
-    fallback = f"HTTP {exc.response.status_code}"
-    try:
-        body = exc.response.json()
-    except Exception:  # a refusal with no JSON body still has to produce a message
-        return fallback
-    if not isinstance(body, dict):
-        return fallback
-    parts = [str(body.get("message") or fallback)]
-    errors = body.get("errors")
-    if isinstance(errors, list):
-        parts += [
-            str(detail)
-            for item in errors
-            if isinstance(item, dict) and (detail := item.get("message") or item.get("code"))
-        ]
-    return "; ".join(parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -769,8 +570,8 @@ class GitHubClient:
                 )
         minted = resp.parsed_data
         if self._shared:
-            _check_repositories(proven, minted.repositories)
-        self._tokens[installation] = (minted.token, _parse_expiry(minted.expires_at))
+            check_repositories(proven, minted.repositories)
+        self._tokens[installation] = (minted.token, parse_expiry(minted.expires_at))
         return minted.token
 
     async def _token_for(self, repo: str) -> str:
@@ -1001,62 +802,19 @@ class GitHubClient:
                 )
         minted = resp.parsed_data
         if self._shared:
-            _check_repositories(proven, minted.repositories)
-        granted = _granted_permissions(minted.permissions)
+            check_repositories(proven, minted.repositories)
+        granted = granted_permissions(minted.permissions)
         if violations := check_granted(permissions, granted):
             raise TokenScopeNotGranted(
                 f"GitHub minted a token for {target} that does not match the request: "
                 + "; ".join(violations)
-                + f" (requested: {_format_scopes(permissions)};"
-                + f" granted: {_format_scopes(granted)})"
+                + f" (requested: {format_scopes(permissions)};"
+                + f" granted: {format_scopes(granted)})"
             )
         logger.debug(
             "minted a token for %s: requested %s, granted %s",
             target,
-            _format_scopes(permissions),
-            _format_scopes(granted),
+            format_scopes(permissions),
+            format_scopes(granted),
         )
-        return SecretStr(minted.token), _parse_expiry(minted.expires_at)
-
-
-def _granted_permissions(granted: Any) -> dict[str, str]:
-    """The scope → level map out of an `InstallationToken.permissions` field.
-
-    That field is typed `Missing[AppPermissions]`, and all three union members are reachable: the
-    model itself (optional fields defaulting to `UNSET`), githubkit's `UNSET` sentinel when the
-    reply carried no `permissions` key, and `None` when it carried `"permissions": null` —
-    githubkit models every optional property as nullable, so a null is parsed, not rejected. The
-    `isinstance(granted, BaseModel)` guard covers the last two, both yielding `{}`; inside the
-    model, `isinstance(level, str)` separates a real level from the per-field `UNSET` enum member
-    and from a scope-level null.
-
-    An empty map is never a pass: `check_granted` then names every requested scope as ungranted
-    and the mint fails — no token facts arrived, so nothing about the token was verified.
-    """
-    if not isinstance(granted, BaseModel):
-        return {}
-    return {scope: level for scope, level in granted.model_dump().items() if isinstance(level, str)}
-
-
-def _check_repositories(requested: Mapping[str, int], granted: object) -> None:
-    """The repositories a shared App's token covers must be the proven ones, by ID and by name: a
-    repository renamed, or its name taken by a new one, is held until a person chooses again."""
-    found = (
-        {str(repo.full_name).lower(): int(repo.id) for repo in granted}
-        if isinstance(granted, list)
-        else {}
-    )
-    if found != dict(requested):
-        raise RepositoryNotProven(
-            f"GitHub's token does not cover exactly {', '.join(sorted(requested))}"
-        )
-
-
-def _format_scopes(scopes: Mapping[str, str]) -> str:
-    return ", ".join(f"{scope}:{level}" for scope, level in sorted(scopes.items())) or "(none)"
-
-
-def _parse_expiry(value: str) -> datetime:
-    """GitHub returns `2026-08-19T12:00:00Z`; `fromisoformat` handles the `Z` on 3.11+."""
-    parsed = datetime.fromisoformat(value)
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        return SecretStr(minted.token), parse_expiry(minted.expires_at)

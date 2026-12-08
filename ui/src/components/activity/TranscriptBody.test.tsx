@@ -7,8 +7,10 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
-import type { RunActivityResponse, StepRun } from "../../api/types";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
+import type { RunActivityResponse } from "../../api/types/requests";
+import type { StepRun } from "../../api/types/tickets";
 import { run } from "../../pages/TicketPage.fixture";
 import { type Mounted, mount, settle } from "../../testDom";
 import { TranscriptBody } from "./Transcript";

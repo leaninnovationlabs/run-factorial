@@ -18,19 +18,18 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "../../api/keys";
 import { ADMIN_PERMISSIONS, holding, MEMBER_PERMISSIONS } from "../../api/organization.fixture";
+import type { EditorDraftPayload } from "../../api/types/assistant";
 import type {
   ConfigCommitResult,
   ConfigEdit,
-  ConfigFile,
   ConfigPreview,
-  EditorDraftPayload,
   FileProposal,
-  ProcessVersion,
-  ProjectDetail,
   ReadinessItem,
-  Runtime,
   SelectedFile,
-} from "../../api/types";
+} from "../../api/types/config";
+import type { ProcessVersion, ProjectDetail } from "../../api/types/projects";
+import type { ConfigFile } from "../../api/types/requests";
+import type { Runtime } from "../../api/types/runtimes";
 import {
   byText,
   choose,

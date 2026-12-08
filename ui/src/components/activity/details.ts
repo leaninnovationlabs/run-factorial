@@ -1,4 +1,4 @@
-import type { TimelineEntry } from "../../api/types";
+import type { TimelineEntry } from "../../api/types/tickets";
 
 /** Reading an event's `details`, which are `dict[str, Any]` on the wire: every value is checked
  *  for its type before it is used, and anything else reads as absent. */

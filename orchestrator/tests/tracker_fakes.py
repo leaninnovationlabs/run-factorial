@@ -36,9 +36,9 @@ from orchestrator.adapters.state import (
     ReviewState,
     ReviewVerdict,
 )
+from orchestrator.forge.contents import TreeEntry
 from orchestrator.github.client import GitHubClient
 from orchestrator.github.connection import GitHubConnection
-from orchestrator.github.contents import TreeEntry
 from orchestrator.gitlab.client import GitLabClient
 from orchestrator.settings import GitLabSettings
 

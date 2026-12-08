@@ -12,9 +12,9 @@ import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { useOrg } from "../../org";
 import { usePageTransition } from "../../pageTransition";
-import { usePersistentState } from "../../storage";
+import { parseFlag, serializeFlag, usePersistentState } from "../../storage";
 import { AssistantDock, AssistantProvider } from "../assistant/AssistantProvider";
-import { formToReturnTo, OUTCOME_WORDS, outcomeOf } from "../configuration/githubReturn";
+import { formToReturnTo, githubOutcomeOf, OUTCOME_WORDS } from "../configuration/githubReturn";
 import { cx, ErrorBoundary, FlagGroup, Spinner, showFlag } from "../ui";
 import { BELOW_LG, PHONE, useMedia } from "../ui/media";
 import { ConnectionBanner } from "./ConnectionBanner";
@@ -32,7 +32,7 @@ const COMPACT_STORAGE_KEY = "sf-ui:nav-compact";
 export function Home() {
   const org = useOrg();
   const { search } = useLocation();
-  const outcome = outcomeOf(search);
+  const outcome = githubOutcomeOf(search);
   const form = outcome ? formToReturnTo(org) : null;
   const lost = outcome !== null && outcome !== "connected" && form === null ? outcome : null;
   useEffect(() => {
@@ -45,8 +45,6 @@ export function Home() {
   }, [lost]);
   return <Navigate to={form ?? "/overview"} replace />;
 }
-
-const serializeFlag = (on: boolean) => (on ? "1" : "0");
 
 /**
  * Which of the navigation's four forms to draw, and what its menu button says it does. On a wide
@@ -134,11 +132,7 @@ export function AppShell({
   const route = routeFor(page.pathname);
   const narrow = useMedia(PHONE);
   const medium = useMedia(BELOW_LG);
-  const [compact, setCompact] = usePersistentState(
-    COMPACT_STORAGE_KEY,
-    (stored) => stored === "1",
-    serializeFlag,
-  );
+  const [compact, setCompact] = usePersistentState(COMPACT_STORAGE_KEY, parseFlag, serializeFlag);
   const [overlayOpen, setOverlayOpen] = useState(false);
   /** A page holding all of `main` (`useFocusMode`), or a route drawn that way from the start:
    *  the side navigation steps away. The route is the painted page's, so the navigation goes as

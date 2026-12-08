@@ -14,7 +14,7 @@ import {
   useRuntimeProjects,
   useUpdateRuntime,
 } from "../../api/queries";
-import type { Runtime } from "../../api/types";
+import type { Runtime } from "../../api/types/runtimes";
 import { forgeHost, repoHref } from "../../forge";
 import { formatAbsolute } from "../../format";
 import {

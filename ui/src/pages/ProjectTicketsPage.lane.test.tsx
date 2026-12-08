@@ -12,7 +12,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import { keys } from "../api/queries";
-import type { TicketListItem } from "../api/types";
+import type { TicketListItem } from "../api/types/tickets";
 import { byText, choose, click, type Mounted, mount, settle } from "../testDom";
 import { ProjectTicketsPage, TICKETS_LAYOUT_KEY } from "./ProjectTicketsPage";
 import { PROJECT_ID, project } from "./project.fixture";

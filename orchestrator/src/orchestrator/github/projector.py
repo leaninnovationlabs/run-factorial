@@ -40,7 +40,8 @@ from orchestrator.adapters.labels import (
     step_label,
 )
 from orchestrator.adapters.merges import MergeRefused, refusal_message
-from orchestrator.github.client import GitHubClient, split_repo
+from orchestrator.github.client import GitHubClient
+from orchestrator.github.errors import split_repo
 
 __all__ = [
     "BLOCKED_LABELS",

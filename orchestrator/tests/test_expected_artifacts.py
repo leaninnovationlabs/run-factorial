@@ -118,7 +118,7 @@ def test_a_glob_that_already_spells_the_wildcard_is_untouched() -> None:
 
 
 def test_a_resolved_slug_leaves_nothing_for_globbed_to_wildcard() -> None:
-    """Once `worker/templates._resolve_slug` has put a concrete `slug` in `tick.values`,
+    """Once `worker/templates.resolve_slug` has put a concrete `slug` in `tick.values`,
     `expand` resolves `{slug}` exactly like `{ticket}` — `spec/{ticket}-{slug}` expands FULLY, so
     `globbed` (which only replaces placeholders still standing after `expand`) has nothing left
     to turn into `*`. The derived expectation is the concrete branch name, not a wildcard glob."""

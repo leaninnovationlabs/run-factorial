@@ -8,7 +8,8 @@
 import { Link } from "react-router-dom";
 import { useCan } from "../../api/organizationQueries";
 import { useRuntimes } from "../../api/queries";
-import type { ProjectDetail, ProjectReadiness, ReadinessItem } from "../../api/types";
+import type { ReadinessItem } from "../../api/types/config";
+import type { ProjectDetail, ProjectReadiness } from "../../api/types/projects";
 import { configurationHref } from "../project/place";
 import { Icon, Lozenge, Panel, ServerText } from "../ui";
 import { runTimeStatus } from "./PermitsBody";

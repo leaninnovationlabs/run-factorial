@@ -27,7 +27,7 @@ from orchestrator.adapters.registry import (
 )
 from orchestrator.adapters.state import BranchState
 from orchestrator.api.deps import RunObserver
-from orchestrator.api.schemas import ApprovalOut, ReviewOut
+from orchestrator.api.schemas.tickets import ApprovalOut, ReviewOut
 from orchestrator.api.services.actor import Actor
 from orchestrator.api.services.errors import (
     Conflict,
@@ -47,6 +47,7 @@ from orchestrator.api.services.tickets import (
 from orchestrator.api.wakes import wake_and_wait
 from orchestrator.config import AgentStep, CheckStep, GateStep, ProcessConfig, Retry
 from orchestrator.db.models import (
+    FAILED_STATUSES,
     Event,
     ProcessVersion,
     Project,
@@ -75,9 +76,8 @@ from orchestrator.worker.failures import spoken
 from orchestrator.worker.interrupts import pending_resume_request
 from orchestrator.worker.reconcile import escalated_since, pending_unblock_request
 from orchestrator.worker.retries import RetryRefusal, pending_step_retry, retry_refusal
-from orchestrator.worker.templates import _glob, ticket_values
+from orchestrator.worker.templates import glob_template, ticket_values
 from orchestrator.worker.tick_context import (
-    _FAILED_STATUSES,
     _next_attempt,
     latest_current_run,
 )
@@ -212,7 +212,7 @@ async def request_retry(session: AsyncSession, run: StepRun, actor: Actor) -> Re
         or latest.id != run.id
         or run.generation != ticket.generation
         or run.step_name != ticket.current_step
-        or run.status not in _FAILED_STATUSES
+        or run.status not in FAILED_STATUSES
         or ticket.status != TicketStatus.RUNNING
     ):
         raise Conflict(f"Attempt {run.attempt} of {run.step_name} isn't waiting to be retried.")
@@ -860,7 +860,7 @@ async def _branch_head(
     values = ticket_values(
         ticket, repo=project.github_repo, people=await project_people(session, project)
     )
-    glob = _glob(step.workspace.branch, values)
+    glob = glob_template(step.workspace.branch, values)
     head = sole_ref(branches, glob)
     if head is None:
         raise Conflict(_BRANCHES if resolve_refs(branches, glob) else _NO_BRANCH, code="no_branch")

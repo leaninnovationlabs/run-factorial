@@ -10,6 +10,8 @@ from urllib.parse import quote
 
 import httpx
 
+from orchestrator.forge.host import ssl_context_for
+from orchestrator.http_close import DeferredCloseHttp
 from orchestrator.settings import GitLabSettings
 
 __all__ = ["GitLabClient", "GitLabError", "quote_project"]
@@ -37,25 +39,16 @@ def tls_verify(settings: GitLabSettings) -> ssl.SSLContext | bool:
     if path is not None and path.exists() and path.read_text().strip().startswith("-----BEGIN"):
         pem = f"{pem}\n{path.read_text()}".strip() if pem else path.read_text()
         path = None
-    if not pem and path is None:
-        return True
-    ctx = ssl.create_default_context()
-    if pem:
-        ctx.load_verify_locations(cadata=pem)
-    if path is not None:
-        ctx.load_verify_locations(cafile=str(path.expanduser()))
-    return ctx
+    return ssl_context_for(pem, path)
 
 
-class GitLabClient:
+class GitLabClient(DeferredCloseHttp):
     """One project's client (`project_client.client_for_project`). The PAT is read from its
     settings; it is never a human Okta session."""
 
     def __init__(self, settings: GitLabSettings) -> None:
         self._settings = settings
-        self._http: httpx.AsyncClient | None = None
-        self._in_flight = 0
-        self._closing = False
+        self._init_http()
 
     @property
     def settings(self) -> GitLabSettings:
@@ -80,25 +73,14 @@ class GitLabClient:
             )
         return self._http
 
-    async def aclose(self) -> None:
-        """Close the HTTP client now, or when the last request in flight ends. A caller still
-        holding this client afterwards gets a connection for each request, closed as it ends."""
-        self._closing = True
-        if not self._in_flight:
-            await self._close_http()
-
-    async def _close_http(self) -> None:
-        http, self._http = self._http, None
-        if http is not None:
-            await http.aclose()
+    async def _open(self) -> httpx.AsyncClient:
+        return await self.http()
 
     @asynccontextmanager
     async def _held(self) -> AsyncIterator[httpx.AsyncClient]:
-        """The HTTP client for one request, which `aclose` waits for."""
-        http = await self.http()
-        self._in_flight += 1
         try:
-            yield http
+            async with super()._held() as http:
+                yield http
         except httpx.ConnectError as exc:
             raise GitLabError(
                 f"cannot reach GitLab at {self._settings.base_url}: {exc}. "
@@ -106,10 +88,6 @@ class GitLabClient:
                 "only on a single-organization deployment) or set FACTORIAL_GITLAB__CA_BUNDLE.",
                 status_code=None,
             ) from exc
-        finally:
-            self._in_flight -= 1
-            if self._closing and not self._in_flight:
-                await self._close_http()
 
     async def request(
         self,

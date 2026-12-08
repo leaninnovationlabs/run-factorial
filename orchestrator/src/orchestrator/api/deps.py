@@ -49,9 +49,9 @@ from orchestrator.db.models import (
 from orchestrator.db.session import session_scope
 from orchestrator.factorial import CONFIG_BRANCH, DEFAULT_CONFIG_DIR, RepoConfigSource
 from orchestrator.factorial.runtimes import SLUG_RE
+from orchestrator.forge.config_branch import ConfigBranchRules
 from orchestrator.forge.host import tls_verify as forge_tls_verify
 from orchestrator.github import (
-    ConfigBranchRules,
     GitHubClient,
     InstallationAccess,
     IssueState,
@@ -63,8 +63,9 @@ from orchestrator.github import (
     seed_config_branch,
 )
 from orchestrator.github.app_owner import AppOwner, deployment_app_owner
-from orchestrator.github.client import ReadToken, split_repo
+from orchestrator.github.client import ReadToken
 from orchestrator.github.connection import GitHubConnection, github_repos, project_bot_login
+from orchestrator.github.errors import split_repo
 from orchestrator.github.pool import pool
 from orchestrator.github.read_token import read_token_for
 from orchestrator.gitlab.client import GitLabClient, tls_verify
@@ -83,6 +84,7 @@ from runtime.contract import AdapterUnavailable, RuntimeAdapter
 __all__ = [
     "GITHUB_NOT_CONNECTED",
     "GITLAB_NOT_CONFIGURED",
+    "NO_STORE",
     "AccessReader",
     "AccessReaderDep",
     "AccountSessions",
@@ -176,6 +178,7 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
+NO_STORE: Final[Mapping[str, str]] = {"Cache-Control": "no-store"}
 PROXY_TIMEOUT_SECONDS: Final = 30.0
 
 

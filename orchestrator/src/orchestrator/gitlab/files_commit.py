@@ -10,8 +10,11 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from urllib.parse import quote
 
-from orchestrator.github import ConfigBranchRules
-from orchestrator.github.files_pr import ConfigBranchExists, ConfigBranchMoved
+from orchestrator.forge.config_branch import (
+    ConfigBranchExists,
+    ConfigBranchMoved,
+    ConfigBranchRules,
+)
 from orchestrator.gitlab.client import GitLabClient, GitLabError, quote_project
 
 __all__ = ["commit_config_files", "config_branch_rules", "seed_config_branch"]

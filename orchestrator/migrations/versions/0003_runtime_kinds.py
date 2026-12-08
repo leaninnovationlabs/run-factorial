@@ -3,8 +3,8 @@
 Two independent, unrelated-in-cause-but-shipped-together changes (design.md §4):
 
 (a) `ck_step_run_kind` widens to permit `'action'`. `0001_initial.py` only ever permitted
-    `'agent'` / `'human_gate'`; `kind: action` (`config.models.ActionStep`) is a third step kind,
-    dispatched to a registered action rather than an agent or a human gate.
+    `'agent'` / `'human_gate'`; `kind: action` (`config.models.process.ActionStep`) is a third
+    step kind, dispatched to a registered action rather than an agent or a human gate.
 
 (b) `step_run.runtime_kind` — nullable TEXT, CHECK-constrained to the same value set as
     `ck_agent_runtime_kind` (`0001_initial.py`). The design doc expects this column and 0001 never

@@ -14,7 +14,8 @@
 
 import { useEffect, useState } from "react";
 import { useAssistantDraft } from "../../api/queries";
-import type { EditorDraftPayload, ProjectDetail } from "../../api/types";
+import type { EditorDraftPayload } from "../../api/types/assistant";
+import type { ProjectDetail } from "../../api/types/projects";
 import { useViewParams } from "../../searchParams";
 import { configRelativePath } from "../assistant/configFileLink";
 import type { DraftFile } from "./explorer/bundleDraft";

@@ -7,9 +7,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { holding } from "../../api/organization.fixture";
-import type { ProjectDetail } from "../../api/types";
+import type { ProjectDetail } from "../../api/types/projects";
 import { byText, choose, click, type Mounted, mount, settle, type } from "../../testDom";
 import { SecretsBody } from "./SecretsBody";
 

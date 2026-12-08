@@ -12,8 +12,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from orchestrator.adapters.display import HostDisplay
+from orchestrator.adapters.keys import issue_number
 from orchestrator.adapters.registry import display_of, host_failure
-from orchestrator.api.schemas import PinOut
+from orchestrator.api.schemas.tickets import PinOut
 from orchestrator.api.services.actor import Actor
 from orchestrator.api.services.errors import NotFound, Unavailable, UpstreamFailed
 from orchestrator.api.services.intake import CreatedTicket, create_ticket
@@ -29,6 +30,7 @@ from orchestrator.api.services.refs import (
 from orchestrator.api.services.restarts import pin_of
 from orchestrator.api.services.waits import session_waits
 from orchestrator.db.models import (
+    FAILED_STATUSES,
     Event,
     ProcessVersion,
     StepRun,
@@ -62,12 +64,10 @@ from orchestrator.mcp_server.tools.projects import (
     PendingOut,
     ProjectRepos,
     awaiting_pass,
-    number_of,
     pending_out,
     project_repos,
 )
 from orchestrator.worker.admission import pending_issue
-from orchestrator.worker.tick_context import _FAILED_STATUSES
 
 __all__ = [
     "TOOLS",
@@ -386,7 +386,7 @@ def next_actions(
     if (
         row.status == TicketStatus.RUNNING
         and current is not None
-        and current.status in _FAILED_STATUSES
+        and current.status in FAILED_STATUSES
     ):
         return ["factorial_ticket_retry"]
     return []
@@ -557,7 +557,7 @@ def _created_out(created: CreatedTicket) -> TicketCreateOut:
     return TicketCreateOut(
         ref=spell_ref(created.repo, created.key),
         key=created.key,
-        number=number_of(created.key),
+        number=issue_number(created.key),
         url=created.url,
         process=created.process,
         labels_set=[untrusted(label) for label in created.labels_set],

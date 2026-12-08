@@ -9,9 +9,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { keys } from "../../api/keys";
-import type { OutputEntry, RunOutputs, RunPreview, StepRun } from "../../api/types";
+import type { OutputEntry, RunOutputs, RunPreview } from "../../api/types/requests";
+import type { StepRun } from "../../api/types/tickets";
 import { AuthProvider } from "../../auth";
 import { type ForgeHost, forgeHost } from "../../forge";
 import { run } from "../../pages/TicketPage.fixture";

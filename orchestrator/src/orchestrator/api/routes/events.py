@@ -15,7 +15,7 @@ from sqlalchemy import select
 from orchestrator.access import Permission
 from orchestrator.api.access import needs
 from orchestrator.api.deps import SessionDep
-from orchestrator.api.schemas import EventFeed, EventOut
+from orchestrator.api.schemas.common import EventFeed, EventOut
 from orchestrator.db.models import Ticket
 from orchestrator.events import recent_events
 

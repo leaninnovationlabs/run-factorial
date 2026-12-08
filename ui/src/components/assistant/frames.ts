@@ -66,7 +66,7 @@ export function presetOf(size: Size): MiniPreset | null {
 
 export type FramePrefs = { mini: Size; dock: number; text: TextStep };
 
-export const DEFAULT_PREFS: FramePrefs = {
+export const DEFAULT_FRAME_PREFS: FramePrefs = {
   mini: MINI_PRESETS.medium,
   dock: 400,
   text: "small",
@@ -77,14 +77,14 @@ export const FRAMES_KEY = "sf-ui:assistant-frames";
 const finite = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 
-export function parsePrefs(stored: string | null): FramePrefs {
+export function parseFramePrefs(stored: string | null): FramePrefs {
   let read: unknown = null;
   try {
     read = stored === null ? null : JSON.parse(stored);
   } catch {
     read = null;
   }
-  if (typeof read !== "object" || read === null) return DEFAULT_PREFS;
+  if (typeof read !== "object" || read === null) return DEFAULT_FRAME_PREFS;
   const { mini, dock, text } = read as Record<string, unknown>;
   const size = mini as Partial<Size> | null | undefined;
   return {
@@ -95,16 +95,16 @@ export function parsePrefs(stored: string | null): FramePrefs {
             width: Math.round(Math.max(MINI_MIN.width, size.width)),
             height: Math.round(Math.max(MINI_MIN.height, size.height)),
           }
-        : DEFAULT_PREFS.mini,
-    dock: finite(dock) ? clampDock(dock) : DEFAULT_PREFS.dock,
-    text: TEXT_STEPS.includes(text as TextStep) ? (text as TextStep) : DEFAULT_PREFS.text,
+        : DEFAULT_FRAME_PREFS.mini,
+    dock: finite(dock) ? clampDock(dock) : DEFAULT_FRAME_PREFS.dock,
+    text: TEXT_STEPS.includes(text as TextStep) ? (text as TextStep) : DEFAULT_FRAME_PREFS.text,
   };
 }
 
 const serializePrefs = (prefs: FramePrefs) => JSON.stringify(prefs);
 
 export function useFramePrefs(): [FramePrefs, (change: Partial<FramePrefs>) => void] {
-  const [prefs, setPrefs] = usePersistentState(FRAMES_KEY, parsePrefs, serializePrefs);
+  const [prefs, setPrefs] = usePersistentState(FRAMES_KEY, parseFramePrefs, serializePrefs);
   return [prefs, (change) => setPrefs((held) => ({ ...held, ...change }))];
 }
 

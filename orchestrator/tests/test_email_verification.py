@@ -30,7 +30,7 @@ from orchestrator.api.sessions import SESSION_COOKIE, verified_session
 from orchestrator.db.models import EmailVerification, VerificationPurpose
 from orchestrator.mail import MailError, Message
 from orchestrator.mcp_server.auth import FactorialTokenVerifier, McpAccessToken
-from orchestrator.settings import AuthSettings, MailSettings, MultiOrgSettings, Settings
+from orchestrator.settings import AuthSettings, MailSettings, Settings
 from tests.api_harness import (
     MCP_BASE,
     TOKEN,
@@ -80,8 +80,7 @@ def _email() -> str:
 
 
 def _settings(*, mail: bool = True) -> Settings:
-    settings = make_settings(auth=AuthSettings(external_url=DASH))
-    settings.multi_org = MultiOrgSettings(enabled=True)
+    settings = make_settings(auth=AuthSettings(external_url=DASH), multi_org=True)
     if mail:
         settings.mail = MailSettings(smtp_host="smtp.test", from_address="no-reply@example.com")
     return settings

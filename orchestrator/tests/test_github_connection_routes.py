@@ -22,7 +22,6 @@ from orchestrator.api.deps import connection_client_dependency
 from orchestrator.api.services.refs import ticket_source
 from orchestrator.db.models import Event, Project, TicketSource, TicketSourceKind
 from orchestrator.events.types import EventType
-from orchestrator.github.client import AppCredentialError
 from orchestrator.github.connection import (
     PRIVATE_KEY_SECRET,
     TOKEN_SECRET,
@@ -30,6 +29,7 @@ from orchestrator.github.connection import (
     GitHubConnection,
     connection_for_project,
 )
+from orchestrator.github.errors import AppCredentialError
 from orchestrator.secrets import store
 from orchestrator.settings import AuthSettings
 from tests.api_harness import authed_client_for, build_app, client_for, make_settings, seed_project

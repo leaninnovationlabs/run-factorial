@@ -200,7 +200,7 @@ Concurrency safety: one lease per ticket; agent spawns are idempotent on
 `factorial:interrupted`, `factorial:waiting`, `factorial:exit`, `factorial:done` (tech-stack.md
 decisions 26, 29 and 56). GitHub remains the default host. A project whose Git source is GitLab
 (`settings.forge`) routes every forge operation through that project's GitLab client, takes its
-tickets from GitLab Issues, and never falls back to the GitHub App (tech-stack decision 64). Each
+tickets from GitLab Issues, and never falls back to the GitHub App (tech-stack decision 118). Each
 project also names its own server address and CA, for GitHub as for GitLab, and one set of host
 rules applies to both forges (decision 99).
 

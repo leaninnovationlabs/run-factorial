@@ -8,10 +8,10 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  boardPageOf,
   defaultSort,
   matchesQuery,
   naturalDir,
-  pageOf,
   pageOfNode,
   pageSizeFor,
   ROW_PX,
@@ -151,23 +151,23 @@ describe("sortIssues", () => {
   });
 });
 
-describe("pageOf", () => {
+describe("boardPageOf", () => {
   const nodes = Array.from({ length: 25 }, (_, i) => node(i + 1));
 
   it("cuts the list into pages and counts them from one for the reader", () => {
-    const first = pageOf(nodes, 0, 10);
+    const first = boardPageOf(nodes, 0, 10);
     expect(first.rows).toHaveLength(10);
     expect(first).toMatchObject({ page: 0, pages: 3, from: 1, to: 10, total: 25 });
-    expect(pageOf(nodes, 2, 10)).toMatchObject({ from: 21, to: 25, pages: 3 });
+    expect(boardPageOf(nodes, 2, 10)).toMatchObject({ from: 21, to: 25, pages: 3 });
   });
 
   it("clamps a page past the end rather than showing nothing", () => {
     // A search that shrinks the result set must not strand the reader on a blank page nine.
-    expect(pageOf(nodes, 99, 10)).toMatchObject({ page: 2, from: 21, to: 25 });
+    expect(boardPageOf(nodes, 99, 10)).toMatchObject({ page: 2, from: 21, to: 25 });
   });
 
   it("reports an empty list as empty rather than as row zero", () => {
-    expect(pageOf([], 0, 10)).toMatchObject({ pages: 1, from: 0, to: 0, total: 0 });
+    expect(boardPageOf([], 0, 10)).toMatchObject({ pages: 1, from: 0, to: 0, total: 0 });
   });
 });
 

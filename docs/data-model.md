@@ -923,7 +923,7 @@ Initial keys:
 | `egress_allowlist` | hosts this project's E2B runs may reach beyond GitHub and the model API, e.g. a package registry; seeded at create with the `egress_host` rows marked default, absent adds none |
 | `egress_notes` | `{host: note}` for hosts in `egress_allowlist`: at most 80 characters, shown in the egress table only, never read by an egress decision. A settings write drops the notes of hosts it removes |
 | `permission_ceiling` | the most any agent manifest in this project may request beyond the default GitHub App token profile (design.md §7.1 amendment, decision S7); absent means the default profile itself is the ceiling |
-| `forge` | the project's code host, `github` or `gitlab`, written by the Git source page (tech-stack decision 64); absent means GitHub. A GitHub or GitLab ticket source is always on this host (revision 0045), and the host changes only while the project is paused and has no tickets and no synced processes. `PUT /projects/{id}/ticket-source` also writes it, with the Git source's host, when the tracker it names hosts no code: such a source no longer names the code host, so this key alone does |
+| `forge` | the project's code host, `github` or `gitlab`, written by the Git source page (tech-stack decision 118); absent means GitHub. A GitHub or GitLab ticket source is always on this host (revision 0045), and the host changes only while the project is paused and has no tickets and no synced processes. `PUT /projects/{id}/ticket-source` also writes it, with the Git source's host, when the tracker it names hosts no code: such a source no longer names the code host, so this key alone does |
 | `github` | the project's GitHub connection, minus its secrets (design.md §7.1 item 7): `mode` (`app`, `token` or `factorial`), `bot_login` and `installations` (owner to installation id); `app_id` in mode `app`; `base_url` and `ca_bundle` for a server other than github.com. Mode `factorial` adds `repositories` (lowercase full name to the repository ID a person proved), `code_repository` and `intake_repository` (the role each was chosen for; the second is null when issues come from the first) and `confirmed_by` (that person's GitHub login), and takes its bot login from the deployment's settings. Only the connection route writes it; the key, webhook secret and token are `GITHUB_CONNECTION_*` rows in `secret`, and a save in mode `factorial` deletes them |
 | `jira` | the project's Jira Data Center connection, minus its secrets: `base_url` (the address people open Jira at, with any context path), and the optional `issue_type` (the type of an issue Factorial opens, `Task` when absent), `close_transition`, and `ca_pem` (the PEM of a private certificate authority that signed Jira's HTTPS certificate). Connecting adds `account`, the username the personal access token belongs to. The tracker-connection route writes it once Jira accepts the token; a whole-settings write checks its shape. The token and the webhook secret are the `JIRA_ACCESS_TOKEN` and `JIRA_WEBHOOK_SECRET` rows in `secret` |
 | `tracker_users` | for a tracker that is not the code host, `{code-host login: tracker user}`: the user on the tracker of each login a process file names. Read both ways, a login without regard to case. A login with no entry is never assigned and approves nothing, and no two logins may name one tracker user. Written by `PATCH /projects/{id}/tracker-users`, which refuses a tracker that is the code host, since its users are its logins. A whole-settings `PATCH /projects/{id}` also replaces it, or drops it when the settings leave it out; that write checks the map's shape, but not whether the tracker is the code host |
@@ -953,7 +953,7 @@ request, never a grant, and this key is what permits it (design.md §7.1 amendme
 of GitHub App permission scope name — `contents`, `issues`, `pull_requests`, `metadata`, `checks`,
 `actions`; never `workflows`, which no manifest or ceiling may even declare — to `read` | `write`. A
 requested `write` covers a manifest asking for `read` on the same scope; `read` never covers a
-request for `write`. Absent means the ceiling is the same default profile `github/client.py`'s
+request for `write`. Absent means the ceiling is the same default profile `github/scopes.py`'s
 `APP_PERMISSIONS` names — what a manifest declaring no `permissions:` key is minted with — the
 back-compat position, since every manifest written before this key existed already requests exactly
 that profile and nothing more.
@@ -976,6 +976,6 @@ table instead — and secrets never go here, they go in `secret`.
 
 ## Deferred
 
-Roles/permissions and a users table; multiple repos per project;
-multiple ticket sources per project; switching a ticket's lane mid-cycle (the pin is immutable by
-design) and migrating a ticket between snapshots; event-table partitioning (revisit if volume demands it).
+Multiple repos per project; multiple ticket sources per project; switching a ticket's lane
+mid-cycle (the pin is immutable by design; a restart, tech-stack decision 67, moves it and starts
+fresh); event-table partitioning (revisit if volume demands it).

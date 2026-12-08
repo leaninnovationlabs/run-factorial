@@ -25,7 +25,7 @@ from fastmcp.tools.base import ToolResult
 from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 
-from orchestrator.api.schemas import RestartPrOut
+from orchestrator.api.schemas.tickets import RestartPrOut
 from orchestrator.api.services.config import ConfigDraft, PlannedWrite, check_config
 from orchestrator.api.services.errors import Invalid
 from orchestrator.api.services.refs import current_run, resolve_project, resolve_ticket

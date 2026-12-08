@@ -96,7 +96,7 @@ from orchestrator.adapters.registry import (
 )
 from orchestrator.adapters.webhooks import TrackerWebhook
 from orchestrator.api.deps import AppOwnerDep, SessionDep, SettingsDep
-from orchestrator.api.guards import BodyTooLarge, capped_body
+from orchestrator.api.guards import read_capped_body
 from orchestrator.db.models import (
     Project,
     Ticket,
@@ -123,9 +123,6 @@ router = APIRouter(tags=["webhooks"])
 _SIGNATURE_PREFIX = "sha256="
 #: GitHub sends `github_app_authorization` to every App webhook, subscribed or not.
 _NO_REPOSITORY = frozenset({"ping", "github_app_authorization"})
-#: GitHub's own cap is 25 MB; nothing we act on is remotely that big. Enforced before the body is
-#: buffered: the signature needs the whole body, so the cap is all an anonymous sender meets.
-MAX_BODY_BYTES = 2 * 1024 * 1024
 #: An anonymous loop of bad deliveries rewrites the stamp, and locks the row, once per gap.
 FAILED_STAMP_GAP = timedelta(minutes=1)
 
@@ -283,17 +280,6 @@ def _repo_full_name(payload: dict[str, Any]) -> str | None:
     return full_name
 
 
-def _too_large() -> HTTPException:
-    return HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="payload too large")
-
-
-async def _body(request: Request) -> bytes:
-    try:
-        return await capped_body(request, MAX_BODY_BYTES)
-    except BodyTooLarge:
-        raise _too_large() from None
-
-
 def _has(secret: SecretStr | None) -> bool:
     return secret is not None and bool(secret.get_secret_value())
 
@@ -356,7 +342,7 @@ async def github_project_webhook(
     if connection is None or not _has(connection.webhook_secret):
         raise _no_verified("bad webhook signature")
 
-    body = await _body(request)
+    body = await read_capped_body(request)
     # Signature first: unverified input may touch only the failed-delivery stamp.
     if not _verifies(connection.webhook_secret, body, x_hub_signature_256):
         await _stamp(session, TicketSource.webhook_failed_at, [project_id])
@@ -427,7 +413,7 @@ async def tracker_project_webhook(
         if not _has(secret):
             raise _no_verified("bad webhook signature")
 
-    body = await _body(request)
+    body = await read_capped_body(request)
     # Signature first: unverified input may touch only the failed-delivery stamp.
     if secret is None or not _tracker_verifies(webhook, request, body, secret, kind, project_id):
         await _stamp(session, TicketSource.tracker_webhook_failed_at, [project_id])
@@ -477,7 +463,7 @@ async def github_app_webhook(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="app_id is not an App ID"
         )
-    body = await _body(request)
+    body = await read_capped_body(request)
     payload = _payload(body)
     repo = _repo_full_name(payload)
     names_no_repo = _names_no_repository(x_github_event)
@@ -750,7 +736,7 @@ async def gitlab_webhook(
     """Wake-up only. Polling remains authoritative, same contract as the GitHub routes. One URL
     serves every GitLab project, and projects in different organizations may name one repo, so
     each candidate's own secret decides whether the delivery is its."""
-    body = await _body(request)
+    body = await read_capped_body(request)
     payload = _payload(body)
     repo = _gitlab_path(payload)
     if repo is None:

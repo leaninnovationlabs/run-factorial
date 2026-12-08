@@ -15,9 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from orchestrator.config import AgentManifest
 from orchestrator.db.models import ProcessVersion, Ticket
 from orchestrator.forge.ca_file import CA_ENV_KEYS
-from orchestrator.github import (
-    APP_PERMISSIONS,
-)
+from orchestrator.github import APP_PERMISSIONS
 from orchestrator.gitlab import project_client
 from orchestrator.secrets import store
 from orchestrator.settings import GitLabSettings, Settings
@@ -198,7 +196,7 @@ async def test_a_run_whose_forge_comes_from_its_gitlab_ticket_source_targets_git
     from sqlalchemy import update
 
     from orchestrator.db.models import Project, TicketSource, TicketSourceKind
-    from orchestrator.worker.agent_steps import _run_forge
+    from orchestrator.worker.run_spec import _run_forge
 
     world = await _build_world(maker)
     async with maker() as session, session.begin():

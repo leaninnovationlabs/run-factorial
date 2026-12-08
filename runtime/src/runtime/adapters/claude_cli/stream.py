@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final
 
-from runtime.adapters._cli.session_signals import json_object, usage
+from runtime.adapters._cli.session_signals import json_int, json_object, usage
 from runtime.adapters._cli.session_state import add, merge_warnings
 from runtime.adapters.claude_cli.cli import (
     EVENT_ASSISTANT,
@@ -130,19 +130,19 @@ class StreamReader:
 
     @property
     def cached_input_tokens(self) -> int | None:
-        return _int(self._usage.get(USAGE_CACHE_READ))
+        return json_int(self._usage.get(USAGE_CACHE_READ))
 
     @property
     def cache_write_input_tokens(self) -> int | None:
-        return _int(self._usage.get(USAGE_CACHE_CREATE))
+        return json_int(self._usage.get(USAGE_CACHE_CREATE))
 
     @property
     def output_tokens(self) -> int | None:
-        return _int(self._usage.get(USAGE_OUTPUT))
+        return json_int(self._usage.get(USAGE_OUTPUT))
 
     @property
     def reported_turns(self) -> int | None:
-        return _int(self.result.get(RESULT_NUM_TURNS)) if self.result else None
+        return json_int(self.result.get(RESULT_NUM_TURNS)) if self.result else None
 
     @property
     def final_turns(self) -> int:
@@ -201,13 +201,9 @@ def _decimal(value: Any) -> Decimal | None:
         return None
 
 
-def _int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def _tokens(value: Any) -> int:
     """An agent-written count, or 0."""
-    return max(_int(value) or 0, 0)
+    return max(json_int(value) or 0, 0)
 
 
 def _total_input_tokens(usage: Mapping[str, Any]) -> int | None:
@@ -217,9 +213,9 @@ def _total_input_tokens(usage: Mapping[str, Any]) -> int | None:
     every cost read model wrong by orders of magnitude.
     """
     parts = [
-        _int(usage.get(USAGE_INPUT)),
-        _int(usage.get(USAGE_CACHE_CREATE)),
-        _int(usage.get(USAGE_CACHE_READ)),
+        json_int(usage.get(USAGE_INPUT)),
+        json_int(usage.get(USAGE_CACHE_CREATE)),
+        json_int(usage.get(USAGE_CACHE_READ)),
     ]
     present = [part for part in parts if part is not None]
     return sum(present) if present else None

@@ -1,30 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { StepRun, TimelineEntry } from "../../api/types";
+import type { StepRun, TimelineEntry } from "../../api/types/tickets";
 import { forgeHost, trackerHost } from "../../forge";
 
 const GH = forgeHost(null, {});
 
 import { run as fixtureRun } from "../../pages/TicketPage.fixture";
 import { ENTRY_NODE_ID } from "../flow/processGraph";
+import { currentRows, factsFor } from "./facts";
+import { gatePullNumber, linkFor, linkPulse, waitingGatePr } from "./links";
+import { cancelledRetries } from "./retry";
+import { isWorking, totalsFrom, workingSince } from "./runs";
 import {
   type ActivitySegment,
   attemptKeyForNode,
-  currentRows,
-  factsFor,
-  gatePullNumber,
   heldAt,
-  isWorking,
-  linkFor,
-  linkPulse,
   segmentsFrom,
-  snippet,
   sortSegments,
   statusDot,
-  totalsFrom,
-  waitingGatePr,
-  workingSince,
-} from "./activity";
-import { cancelledRetries } from "./retry";
+} from "./segments";
+import { snippet } from "./words";
 
 const RESETS_AT = "2026-11-30T00:00:00+00:00";
 

@@ -41,12 +41,13 @@ import logging
 import signal
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
-from typing import Final
+from typing import Any, Final
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.adapters.keys import KEY_MAX_CHARS
+from orchestrator.aio import pause, wait_either
 from orchestrator.backoff import ConnectionBackoff
 from orchestrator.db.models import (
     Event,
@@ -58,7 +59,8 @@ from orchestrator.db.models import (
 from orchestrator.db.session import SessionScope, session_scope
 from orchestrator.events import WAKE_CHANNEL, WAKE_LISTENER, EventType, append
 from orchestrator.events.listener import listen_forever
-from orchestrator.github.client import ConnectionRefused, is_rate_limited
+from orchestrator.github.client import is_rate_limited
+from orchestrator.github.errors import ConnectionRefused
 from orchestrator.logs import bind
 from orchestrator.settings import Settings, get_settings
 from orchestrator.worker.admission import (
@@ -493,39 +495,87 @@ async def run_forever(
     clock = asyncio.get_running_loop()
     try:
         while not stopping.is_set():
-            # Cleared *before* the tick: a notification that lands while we are working must
-            # survive and shorten the next wait, not be swallowed by this one.
-            wake.clear()
-            started = clock.time()
-            try:
-                await tick(
-                    deps,
-                    sessions=sessions,
-                    settings=resolved,
-                    candidates=candidates,
-                    parked=parked,
-                )
-            except Exception:
-                logger.exception("tick failed")
-            await _wait(wake, stopping, interval=resolved.worker.poll_interval_seconds)
-            # A wake inside the gap stays set, so the pass that ends the gap answers it.
-            remaining = started + resolved.worker.min_pass_gap_seconds - clock.time()
-            if remaining > 0:
-                await _pause(stopping, remaining)
+            await _pass(
+                deps,
+                wake=wake,
+                stopping=stopping,
+                clock=clock,
+                settings=resolved,
+                sessions=sessions,
+                candidates=candidates,
+                parked=parked,
+            )
     finally:
-        # SIGTERM finishes the in-flight tick (which releases its own leases) before we get here.
-        stopping.set()
-        listener.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await listener
-        # And the refresh passes in flight, which release theirs the same way. A ticket admitted
-        # during the stop is left to the next worker's first pass.
-        await asyncio.gather(admitter, refresher, inspecting, return_exceptions=True)
-        if reaping is not None:
-            await asyncio.gather(reaping, return_exceptions=True)
-        await asyncio.gather(*plan_tasks, return_exceptions=True)
-        _remove_signals(handlers)
-        logger.info("worker %s stopped", resolved.worker.name)
+        await _shut_down(
+            stopping=stopping,
+            listener=listener,
+            admitter=admitter,
+            refresher=refresher,
+            inspecting=inspecting,
+            reaping=reaping,
+            plan_tasks=plan_tasks,
+            handlers=handlers,
+            worker_name=resolved.worker.name,
+        )
+
+
+async def _pass(
+    deps: ReconcileDeps,
+    *,
+    wake: asyncio.Event,
+    stopping: asyncio.Event,
+    clock: asyncio.AbstractEventLoop,
+    settings: Settings,
+    sessions: SessionScope | None,
+    candidates: CandidateFactory | None,
+    parked: ParkedFactory | None,
+) -> None:
+    # Cleared *before* the tick: a notification that lands while we are working must
+    # survive and shorten the next wait, not be swallowed by this one.
+    wake.clear()
+    started = clock.time()
+    try:
+        await tick(
+            deps,
+            sessions=sessions,
+            settings=settings,
+            candidates=candidates,
+            parked=parked,
+        )
+    except Exception:
+        logger.exception("tick failed")
+    await wait_either(wake, stopping, settings.worker.poll_interval_seconds)
+    # A wake inside the gap stays set, so the pass that ends the gap answers it.
+    remaining = started + settings.worker.min_pass_gap_seconds - clock.time()
+    if remaining > 0:
+        await pause(stopping, remaining)
+
+
+async def _shut_down(
+    *,
+    stopping: asyncio.Event,
+    listener: asyncio.Task[None],
+    admitter: asyncio.Task[None],
+    refresher: asyncio.Task[None],
+    inspecting: asyncio.Task[None],
+    reaping: asyncio.Task[None] | None,
+    plan_tasks: Sequence[asyncio.Task[Any]],
+    handlers: tuple[signal.Signals, ...],
+    worker_name: str,
+) -> None:
+    # SIGTERM finishes the in-flight tick (which releases its own leases) before we get here.
+    stopping.set()
+    listener.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await listener
+    # And the refresh passes in flight, which release theirs the same way. A ticket admitted
+    # during the stop is left to the next worker's first pass.
+    await asyncio.gather(admitter, refresher, inspecting, return_exceptions=True)
+    if reaping is not None:
+        await asyncio.gather(reaping, return_exceptions=True)
+    await asyncio.gather(*plan_tasks, return_exceptions=True)
+    _remove_signals(handlers)
+    logger.info("worker %s stopped", worker_name)
 
 
 #: How long past `workspace.retention` the reaper keeps listing a team whose key no runtime
@@ -774,7 +824,7 @@ async def _serve_admissions(
             serving.pop((project_id, key), None)
 
     while True:
-        await _wait(admissions.arrived, stopping, interval=None)
+        await wait_either(admissions.arrived, stopping, None)
         if stopping.is_set():
             break
         admissions.arrived.clear()
@@ -863,7 +913,7 @@ async def _serve_refreshes(
             serving.pop(ticket_id, None)
 
     while True:
-        await _wait(refreshes.arrived, stopping, interval=None)
+        await wait_either(refreshes.arrived, stopping, None)
         if stopping.is_set():
             break
         refreshes.arrived.clear()
@@ -918,24 +968,7 @@ async def _refresh(
             unanswered = await awaiting_pass(session, ticket_id, requested_at)
         if not unanswered or stopping.is_set() or clock.time() >= give_up_at:
             return
-        await _pause(stopping, _REFRESH_RETRY_SECONDS)
-
-
-async def _pause(stopping: asyncio.Event, seconds: float) -> None:
-    """Sleep `seconds`, or less if told to stop."""
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(stopping.wait(), timeout=seconds)
-
-
-async def _wait(wake: asyncio.Event, stopping: asyncio.Event, *, interval: float | None) -> None:
-    """Sleep until woken, told to stop, or the interval (if any) elapses."""
-    waiters = [asyncio.create_task(wake.wait()), asyncio.create_task(stopping.wait())]
-    try:
-        await asyncio.wait(waiters, timeout=interval, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        for waiter in waiters:
-            waiter.cancel()
-        await asyncio.gather(*waiters, return_exceptions=True)
+        await pause(stopping, _REFRESH_RETRY_SECONDS)
 
 
 async def _listen_for_wakeups(

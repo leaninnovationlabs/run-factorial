@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { InviteCreated, Member, Role } from "../api/types";
+import type { InviteCreated, Member, Role } from "../api/types/projects";
 import { inviteLink } from "../components/account/InviteLink";
 import { grantable, inviterName, roleGrid } from "./MembersPage";
 

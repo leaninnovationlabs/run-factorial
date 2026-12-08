@@ -26,7 +26,7 @@ import { unifiedDiff } from "../../ui/diff";
 import { isEmptyManifest } from "./constructs";
 import type { ExplorerFile } from "./tree";
 
-export function FilePane({
+export function ConfigFilePane({
   file,
   body,
   loading,

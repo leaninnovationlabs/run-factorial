@@ -16,13 +16,10 @@
 import { useState } from "react";
 import { useCan } from "../../api/organizationQueries";
 import { useChangePermits, useRuntimes } from "../../api/queries";
-import type {
-  ListChange,
-  PermitsChange,
-  ProjectDetail,
-  ReadinessItem,
-  Runtime,
-} from "../../api/types";
+import type { ReadinessItem } from "../../api/types/config";
+import type { ProjectDetail } from "../../api/types/projects";
+import type { ListChange, PermitsChange } from "../../api/types/requests";
+import type { Runtime } from "../../api/types/runtimes";
 import { DOCS } from "../../docs";
 import { NO_VALUE, plural } from "../../format";
 import { unpermitted } from "../process/commitGate";

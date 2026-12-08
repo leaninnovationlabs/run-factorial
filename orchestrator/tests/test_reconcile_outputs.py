@@ -18,8 +18,8 @@ from orchestrator.config import AgentStep, ProcessConfig
 from orchestrator.db.models import StepRunStatus
 from orchestrator.events import EventType, append
 from orchestrator.events.outputs import heads_by_name
-from orchestrator.github import BranchState, TreeEntry
-from orchestrator.github.contents import COMPARE_FILES_MAX, ContentsNotFound
+from orchestrator.forge.contents import COMPARE_FILES_MAX, ContentsNotFound, TreeEntry
+from orchestrator.github import BranchState
 from orchestrator.worker.outputs import FOOTPRINT_MAX, _capped
 from runtime.contract import Artifact, ArtifactKind, RunStatus, ShownFile
 from tests.reconcile_world import (

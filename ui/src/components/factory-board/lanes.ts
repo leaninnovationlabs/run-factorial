@@ -3,7 +3,7 @@
  * see there for why the lanes are ticket state and not ADLC steps.
  */
 
-import type { SandboxWait, TicketStatus } from "../../api/types";
+import type { SandboxWait, TicketStatus } from "../../api/types/tickets";
 import { conditionOf, type TicketCondition } from "../../status";
 
 /**

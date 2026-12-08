@@ -28,13 +28,13 @@ import {
   useRef,
   useState,
 } from "react";
-import type { ChatTurn } from "../../api/types";
+import type { ChatTurn } from "../../api/types/assistant";
 import { ActionError, cx, IconButton, TextArea } from "../ui";
 import { type Draft, EMPTY_DRAFT, isEmpty } from "./draft";
 import { attach, MAX_FILES } from "./files";
 import { useBodyText } from "./frames";
 import { FileChips, PointedChips } from "./PointedChips";
-import { isLive } from "./useConversationStream";
+import { isTurnLive } from "./useConversationStream";
 
 const WAITING_AFTER_MS = 10_000;
 
@@ -96,7 +96,7 @@ export function Composer({
   const setText = (written: string) => hold({ ...held, text: written });
   const [sending, setSending] = useState(false);
   const [stopped, setStopped] = useState<number | null>(null);
-  const live = isLive(turn);
+  const live = isTurnLive(turn);
   const stuck = useStuckInQueue(turn);
   const busy = live || isBlocked;
   const stopping = live && stopped === turn.id;

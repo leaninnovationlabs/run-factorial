@@ -9,7 +9,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { holding, MEMBER_PERMISSIONS } from "../api/organization.fixture";
 import { keys } from "../api/queries";
-import type { ProjectDetail, ProjectReadiness } from "../api/types";
+import type { ProjectDetail, ProjectReadiness } from "../api/types/projects";
 import { UNCHECKED } from "../components/configuration/readiness";
 import { byText, click, type Mounted, mount, settle } from "../testDom";
 import { ProjectConfigurationPage } from "./ProjectConfigurationPage";

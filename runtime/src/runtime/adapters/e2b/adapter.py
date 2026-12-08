@@ -92,7 +92,7 @@ from runtime.adapters._cli.forge import (
     run_forge,
 )
 from runtime.adapters._cli.mirror import MAX_LINE, READ_LIMIT, TRANSLATOR_CHANGED
-from runtime.adapters._cli.paths import path_slug, utc_now
+from runtime.adapters._cli.paths import new_run_id, utc_now
 from runtime.adapters._cli.probes import ENV_BOT_LOGIN, discover_artifacts, expectation_verdict
 from runtime.adapters._cli.process import Cli
 from runtime.adapters._cli.rework import retry_header, rework_header
@@ -100,11 +100,17 @@ from runtime.adapters._cli.session_reader import (
     SessionReader,
     SessionTranscript,
     TornPoll,
+    crash_reporter,
     login_refused,
     turn_cap_reason,
 )
 from runtime.adapters._cli.session_signals import CostState, SessionSignals
-from runtime.adapters._cli.session_state import drop_retired
+from runtime.adapters._cli.session_state import (
+    begin_segment,
+    drop_retired,
+    parked_reasons,
+    requested,
+)
 from runtime.adapters._cli.ticket import ticket_env, ticket_script
 from runtime.adapters.claude_cli.stream import add, merge_warnings
 from runtime.adapters.e2b.client import (
@@ -353,7 +359,7 @@ _HELD: set[str] = set()
 _LOCKS: dict[str, asyncio.Lock] = {}
 
 
-def _lock(sandbox_id: str) -> asyncio.Lock:
+def _sandbox_lock(sandbox_id: str) -> asyncio.Lock:
     return _LOCKS.setdefault(sandbox_id, asyncio.Lock())
 
 
@@ -871,7 +877,7 @@ class E2bAdapter:
             public=run_spec.public,
         )
 
-        run_id = _new_run_id(run_spec)
+        run_id = new_run_id(run_spec)
         created = self._now()
         # A session waits on humans, so only E2B's own cap bounds its sandbox.
         cap = created + self._max_session
@@ -1188,11 +1194,15 @@ class E2bAdapter:
         continue; a substrate failure is never that, since a retry may find it."""
         harness = self.harness
         prev_dir, prev = self._adoptable(spec, resume_from)
+        seen = {prev.run_id}
         while prev.continued_by is not None and self._exists(prev.continued_by):
             # A rework names the step's latest attempt, so a continuer it does not name is one
             # whose spawn the orchestrator never recorded: a lost tick left it running in the
             # workspace, credentialled and unwatched. It is stopped, and its session continued.
             ghost = prev.continued_by
+            if ghost in seen:
+                raise SessionUnavailable(f"run {ghost}'s continuers name each other")
+            seen.add(ghost)
             await self.cancel(ghost)
             ghosted = ResumeFrom(run_id=ghost, session_id=resume_from.session_id)
             prev_dir, prev = self._adoptable(spec, ghosted)
@@ -1200,7 +1210,7 @@ class E2bAdapter:
             info = await self._require_kept(prev)
         except UnknownRunError as exc:
             raise SessionUnavailable(str(exc)) from exc
-        run_id = _new_run_id(spec)
+        run_id = new_run_id(spec)
         session_id = resume_from.session_id
         # the one sanctioned unwrap (contract.py)
         secrets = {**spec.resolved_secrets(), **forge_env(spec.forge)}
@@ -1530,7 +1540,7 @@ class E2bAdapter:
     async def _hold(self, sandbox_id: str, *, timeout_seconds: int) -> Sandbox:
         """Connect, waking a paused sandbox, and hold it against the reaper's stray park until
         `_park` or `_kill` lets it go."""
-        async with _lock(sandbox_id):
+        async with _sandbox_lock(sandbox_id):
             held = sandbox_id in _HELD
             _HELD.add(sandbox_id)
             try:
@@ -1626,7 +1636,7 @@ class E2bAdapter:
             or _inspect_awake(state)
         ):
             return
-        lock = _lock(sandbox_id)
+        lock = _sandbox_lock(sandbox_id)
         if lock.locked():
             return
         try:
@@ -2602,7 +2612,7 @@ class E2bAdapter:
         supervisor = self._supervisor(run_dir, state, sandbox, probe_env)
         self._states[state.run_id] = state
         task = asyncio.create_task(supervisor.run(), name=f"{self.kind}-{state.run_id}")
-        task.add_done_callback(_report_crash)
+        task.add_done_callback(crash_reporter(log))
         self._supervisors[state.run_id] = task
 
     def _supervisor(
@@ -2832,10 +2842,6 @@ class E2bAdapter:
         return run_dir
 
 
-def _new_run_id(spec: RunSpec) -> str:
-    return f"{path_slug(spec.ticket)}-{path_slug(spec.agent)}-{uuid.uuid4().hex[:8]}"
-
-
 async def _realpaths(sandbox: Sandbox) -> tuple[str, str]:
     """The checkout's and the config dir's resolved paths, read in one round trip."""
     real = await _checked(sandbox, REALPATHS, "resolving the checkout and the config dir")
@@ -2931,35 +2937,17 @@ async def _landed(
 
 
 def _begin_segment(state: _RunState, cap: datetime, *, turn: bool, version: int) -> None:
-    """A launch of the session's CLI: its translator, at the harness's `version`, starts where
-    the mirrors and the log stand, and its cost from the running total."""
     state.deadline = cap
-    state.segments += 1
-    state.segment_turn = turn
-    state.segment_start = state.offset
-    state.segment_log_start = state.log_read
-    state.cost_base = state.cost_seen
-    state.usage_base = state.live_usage
-    state.transcript_version = version
-    state.signals.start_segment(turn=turn)
+    begin_segment(state, turn=turn, version=version)
 
 
 def _requested(state: _RunState) -> tuple[RunStatus, str]:
-    """The outcome and the reason a stop someone asked for ends the run with."""
-    if state.stopping is not RunStatus.INTERRUPTED:
-        return RunStatus.CANCELLED, "cancelled by the operator"
-    if state.parked_at_cap:
+    if state.stopping is RunStatus.INTERRUPTED and state.parked_at_cap:
         return RunStatus.INTERRUPTED, SESSION_CAP_REASON
-    return RunStatus.INTERRUPTED, _PARKED[state.park_reason or ParkReason.USER]
+    return requested(state, _PARKED)
 
 
-_PARKED: Final = {
-    ParkReason.USER: "Interrupted by a person. Its sandbox is kept for a resume.",
-    ParkReason.IDLE: "Paused while it waits for a person. Its sandbox is kept for a resume.",
-    ParkReason.ROLLOVER: "Paused to renew its token. Its sandbox is kept for a resume.",
-    ParkReason.CEILING: "Paused at its session time limit. Its sandbox is kept for a resume.",
-    ParkReason.EXITED: "Quit from its terminal. Its sandbox is kept for a resume.",
-}
+_PARKED: Final = parked_reasons("sandbox")
 
 
 _AWAKE: Final = (PreviewPhase.STARTING, PreviewPhase.READY)
@@ -3099,12 +3087,6 @@ def _preview_files(
         PREVIEW_SETUP: (_nul(spec.setup), "root", 0o600),
         PREVIEW_SERVICES: (_nul(services), "root", 0o600),
     }
-
-
-def _report_crash(task: asyncio.Task[None]) -> None:
-    if not task.cancelled() and (exc := task.exception()) is not None:
-        # The run stays non-terminal on disk, so the next `status()` supervises it again.
-        log.error("supervising %s crashed", task.get_name(), exc_info=exc)
 
 
 def _finalise(

@@ -9,7 +9,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useProcessVersionAgents } from "../../api/queries";
-import type { AgentDetail } from "../../api/types";
+import type { AgentDetail } from "../../api/types/requests";
 import { click, type Mounted, mount } from "../../testDom";
 import type { ProcessConfigLike } from "../flow";
 import { AgentCards, agentDetails, agentsFromQuery } from "./AgentCards";

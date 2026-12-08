@@ -13,7 +13,7 @@ from fastapi import APIRouter
 from orchestrator.access import Permission
 from orchestrator.api.access import needs
 from orchestrator.api.deps import SessionDep
-from orchestrator.api.schemas import CostReport, TicketCostOut
+from orchestrator.api.schemas.common import CostReport, TicketCostOut
 from orchestrator.events import cost_per_ticket
 
 router = APIRouter(tags=["costs"])

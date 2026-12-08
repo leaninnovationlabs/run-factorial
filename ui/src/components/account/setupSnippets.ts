@@ -23,20 +23,6 @@ export function claudeSnippet(url: string): string {
   return `claude mcp add-json --scope user factorial ${entry}`;
 }
 
-/** The same entry as a project's `.mcp.json`. */
-export function claudeProjectFile(url: string): string {
-  return JSON.stringify({ mcpServers: { factorial: claudeEntry(url) } }, null, 2);
-}
-
 export function codexSnippet(url: string): string {
   return `codex mcp add factorial --url ${shellSingleQuote(url)} --bearer-token-env-var ${TOKEN_VAR}`;
-}
-
-/** The same entry in `~/.codex/config.toml`. */
-export function codexConfigFile(url: string): string {
-  return [
-    "[mcp_servers.factorial]",
-    `url = ${JSON.stringify(url)}`,
-    `bearer_token_env_var = "${TOKEN_VAR}"`,
-  ].join("\n");
 }

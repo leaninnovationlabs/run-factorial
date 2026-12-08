@@ -25,7 +25,7 @@
  * thing on a view that spans projects.
  */
 
-import type { StepRunStatus, TicketStatus } from "./api/types";
+import type { StepRunStatus, TicketStatus } from "./api/types/tickets";
 import type { Glyph } from "./components/ui/icons";
 
 /**
@@ -127,16 +127,6 @@ export const ROLE_QUIET: Record<Role, string> = {
   discovery: "bg-discovery/50 text-subtle",
   danger: "bg-danger/50 text-subtle",
   success: "bg-success/50 text-subtle",
-};
-
-/** The wash alone, under default ink: a notice's ground, where the text is prose, not a label. */
-export const ROLE_WASH: Record<Role, string> = {
-  neutral: "bg-neutral",
-  information: "bg-information",
-  warning: "bg-warning",
-  discovery: "bg-discovery",
-  danger: "bg-danger",
-  success: "bg-success",
 };
 
 /** The emphatic form: a bold fill with inverse ink. */

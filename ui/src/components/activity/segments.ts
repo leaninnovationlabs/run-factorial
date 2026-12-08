@@ -1,4 +1,4 @@
-import type { StepKind, StepRun, TicketDetail, TimelineEntry } from "../../api/types";
+import type { StepKind, StepRun, TicketDetail, TimelineEntry } from "../../api/types/tickets";
 import {
   conditionOf,
   latestRunAt,

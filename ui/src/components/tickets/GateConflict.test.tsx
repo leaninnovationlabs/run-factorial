@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
-import type { StepRun } from "../../api/types";
+import type { StepRun } from "../../api/types/tickets";
 import { run } from "../../pages/TicketPage.fixture";
 import { mount } from "../../testDom";
 import { GateConflict } from "./GateConflict";

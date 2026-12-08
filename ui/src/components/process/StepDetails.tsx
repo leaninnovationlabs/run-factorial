@@ -9,7 +9,7 @@
 
 import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import type { AgentDetail } from "../../api/types";
+import type { AgentDetail } from "../../api/types/requests";
 import { conditionCalls, ENTRY_NODE_ID, type ProcessConfigLike } from "../flow";
 import { ErrorMessage, SectionMessage, Spinner } from "../ui";
 import type { AgentsSource } from "./AgentCards";

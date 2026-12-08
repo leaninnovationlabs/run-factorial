@@ -8,12 +8,13 @@ import os
 import re
 import secrets
 import shutil
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-from runtime.contract import RunAttachment, SpawnError, SpawnReason, UnknownRunError
+from runtime.contract import RunAttachment, RunSpec, SpawnError, SpawnReason, UnknownRunError
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ __all__ = [
     "delete_credentials",
     "existing_run_dir",
     "is_run_id",
+    "new_run_id",
     "path_slug",
     "remove_attachments",
     "utc_now",
@@ -89,6 +91,10 @@ def write_new(path: Path, data: bytes, mode: int) -> None:
 def path_slug(value: str) -> str:
     # Lowered first: lowering can yield a non-alphanumeric (İ → i + U+0307) is_run_id refuses.
     return "".join(char if char.isalnum() else "-" for char in value.lower()).strip("-")[:40]
+
+
+def new_run_id(spec: RunSpec) -> str:
+    return f"{path_slug(spec.ticket)}-{path_slug(spec.agent)}-{uuid.uuid4().hex[:8]}"
 
 def contained(root: Path, candidate: Path, *, create: bool = True) -> Path:
     """Resolve `candidate` and refuse anything outside `root`.

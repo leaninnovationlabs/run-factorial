@@ -12,7 +12,8 @@ import {
   useProcessTemplates,
   useValidateProcess,
 } from "../../api/queries";
-import type { EditorDraftPayload, ProjectDetail } from "../../api/types";
+import type { EditorDraftPayload } from "../../api/types/assistant";
+import type { ProjectDetail } from "../../api/types/projects";
 import { usePointEntries } from "../assistant/AssistantProvider";
 import {
   CodeEditor,
@@ -64,7 +65,7 @@ import {
   toConfigDeletes,
   writeDeletedFiles,
 } from "./explorer/deletedFiles";
-import { ChangesToggle, FilePane } from "./explorer/FilePane";
+import { ChangesToggle, ConfigFilePane } from "./explorer/FilePane";
 import { NewEntry } from "./explorer/NewEntry";
 import { PaneResizer } from "./explorer/PaneResizer";
 import { clampWidth, MIN_WIDTH, readPaneWidth, writePaneWidth } from "./explorer/paneWidth";
@@ -79,8 +80,9 @@ import {
   writeRepoEdits,
 } from "./explorer/repoEdits";
 import {
+  configLaneOf,
   type ExplorerFile,
-  laneOf,
+  fileName,
   lanePath,
   mergeFiles,
   pathsUnder,
@@ -126,8 +128,6 @@ const NAMING: Record<Construct["kind"], { placeholder: string; submit: string }>
   process: { placeholder: "fast", submit: "Create process" },
   skill: { placeholder: "review-notes", submit: "Create skill" },
 };
-
-const fileNameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
 /**
  * The drafting half: explorer left, the open files right, one tab each. A template prefills the
@@ -397,7 +397,7 @@ export function ProcessEditorBody({
   /** The process on screen is staged for deletion: the commit writes no file for it. */
   const retiring = processPath in deletedFiles.data;
   const retiredProcesses = Object.keys(deletedFiles.data)
-    .map((path) => laneOf(configDir, path))
+    .map((path) => configLaneOf(configDir, path))
     .filter((name): name is string => name !== null);
 
   // Ticked by default: every candidate file that is not already in the repo. `propose()` only
@@ -845,7 +845,7 @@ export function ProcessEditorBody({
     const files = Object.keys(lostFiles).length;
     const edits = Object.keys(lostEdits);
     if (files === 0 && edits.length === 0) return;
-    const edited = edits.length === 1 ? fileNameOf(edits[0] ?? "") : `${edits.length} files`;
+    const edited = edits.length === 1 ? fileName(edits[0] ?? "") : `${edits.length} files`;
     showFlag({
       appearance: "info",
       title:
@@ -1371,7 +1371,7 @@ export function ProcessEditorBody({
                 )}
               </div>
             ) : isCreated ? (
-              <FilePane
+              <ConfigFilePane
                 file={openExplorerFile}
                 body={createdFiles.data[openPath] ?? ""}
                 stale={false}
@@ -1386,7 +1386,7 @@ export function ProcessEditorBody({
                 onRevealed={revealed}
               />
             ) : openRepo ? (
-              <FilePane
+              <ConfigFilePane
                 file={openExplorerFile}
                 body={repoEdits.data[openPath]?.body ?? repoFile.data?.content ?? ""}
                 original={openPath in repoEdits.data ? (repoFile.data?.content ?? null) : undefined}
@@ -1428,7 +1428,7 @@ export function ProcessEditorBody({
                 onRevealed={revealed}
               />
             ) : unreadable ? (
-              <FilePane
+              <ConfigFilePane
                 file={openExplorerFile}
                 body=""
                 loading={Boolean(listedFrom) && listing.isPending}
@@ -1436,7 +1436,7 @@ export function ProcessEditorBody({
                 lockReason={unreadableReason}
               />
             ) : (
-              <FilePane
+              <ConfigFilePane
                 file={openExplorerFile}
                 body={draft[openPath]?.body ?? openExplorerFile.proposal?.body ?? ""}
                 original={readOnly ? undefined : ""}
@@ -1465,7 +1465,7 @@ export function ProcessEditorBody({
           onToggle={() => setProblemsOpen((open) => !open)}
           checking={!readOnly && checkingValidity && Boolean(text.trim())}
           checked={checked}
-          processName={processPath.slice(processPath.lastIndexOf("/") + 1)}
+          processName={fileName(processPath)}
           filter={issueFilter}
           onFilter={(tone) => {
             setIssueFilter((shown) => (shown === tone ? null : tone));

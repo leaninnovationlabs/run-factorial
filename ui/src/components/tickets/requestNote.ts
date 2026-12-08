@@ -1,4 +1,4 @@
-import type { RequestResult } from "../../api/types";
+import type { RequestResult } from "../../api/types/tickets";
 
 /**
  * The sentence beside a request's button when the pass it woke has not landed — a failing

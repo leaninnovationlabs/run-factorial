@@ -8,7 +8,7 @@
  */
 
 import { useCan } from "../../../api/organizationQueries";
-import type { ChatItem } from "../../../api/types";
+import type { ChatItem } from "../../../api/types/assistant";
 import { Button, Icon } from "../../ui";
 import { DashboardLink } from "../AssistantProvider";
 import type { Pointed } from "../draft";

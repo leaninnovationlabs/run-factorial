@@ -33,7 +33,7 @@ from pydantic import (
     model_validator,
 )
 
-from orchestrator.config.models import RUNTIME_SLUG_RE
+from orchestrator.config.models.process import RUNTIME_SLUG_RE
 from orchestrator.db.models import RUNTIME_TYPES
 from orchestrator.factorial.bedrock_token import (
     DEFAULT_MODEL,

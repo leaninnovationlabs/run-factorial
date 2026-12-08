@@ -18,11 +18,12 @@ from runtime.adapters import create_adapter
 from runtime.adapters._cli.environment import (
     ENV_GH_TOKEN,
     build_hidden_globs,
+    build_prompt,
     classify_probe_failure,
 )
 from runtime.adapters._cli.paths import contained
 from runtime.adapters._cli.process import CommandResult, host_environment
-from runtime.adapters.claude_cli.adapter import ClaudeCliAdapter, build_prompt
+from runtime.adapters.claude_cli.adapter import ClaudeCliAdapter
 from runtime.adapters.claude_cli.auth import (
     AUTH_MODE_API_KEY,
     AUTH_MODE_SUBSCRIPTION,

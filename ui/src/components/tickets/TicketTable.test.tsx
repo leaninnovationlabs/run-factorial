@@ -8,7 +8,7 @@
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import type { TicketListItem } from "../../api/types";
+import type { TicketListItem } from "../../api/types/tickets";
 import { NO_VALUE } from "../../format";
 import { GITHUB_FORGE, GITHUB_TRACKER } from "../../testDom";
 import { TicketTable } from "./TicketTable";

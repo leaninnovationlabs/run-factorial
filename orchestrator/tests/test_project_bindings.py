@@ -26,8 +26,8 @@ from orchestrator.adapters.state import IssueState, SnapshotState, StateSource
 from orchestrator.api import deps
 from orchestrator.api.services.restarts import restart_preview
 from orchestrator.db.models import Project, Ticket, TicketSource
+from orchestrator.forge.media import Fetched, ItemRef, MediaRef
 from orchestrator.github.client import GitHubClient
-from orchestrator.github.media import Fetched, ItemRef, MediaRef
 from orchestrator.mcp_server import context
 from orchestrator.mcp_server.context import McpDeps, ToolContext
 from tests.api_harness import make_settings, seed_project, seed_ticket
@@ -499,7 +499,7 @@ async def test_one_run_limit_covers_both_sides_of_the_media() -> None:
     from dataclasses import replace
 
     from orchestrator.adapters.bindings import RoutedMedia
-    from orchestrator.github.media import MediaLimits, Unavailable
+    from orchestrator.forge.media import MediaLimits, Unavailable
 
     asked: list[str] = []
     made: list[tuple[str, str]] = []
@@ -525,7 +525,7 @@ async def test_the_media_time_budget_is_one_across_both_sides() -> None:
     import asyncio
 
     from orchestrator.adapters.bindings import RoutedMedia
-    from orchestrator.github.media import MediaLimits, MediaTransient
+    from orchestrator.forge.media import MediaLimits, MediaTransient
 
     class Slow:
         async def resolve(self, wanted: Any) -> tuple[Any, ...]:

@@ -8,7 +8,8 @@ from fastmcp.dependencies import Depends
 from fastmcp.tools.base import ToolResult
 from pydantic import Field
 
-from orchestrator.api.schemas import ProjectDashboardOut, Span
+from orchestrator.api.schemas.common import Span
+from orchestrator.api.schemas.dashboard import ProjectDashboardOut
 from orchestrator.api.services.dashboard import project_dashboard
 from orchestrator.api.services.refs import resolve_project
 from orchestrator.mcp_server.context import ToolContext, tool_context

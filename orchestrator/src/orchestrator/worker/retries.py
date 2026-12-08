@@ -4,7 +4,7 @@ starts fresh, told why the failed one was not accepted and what it delivered.
 
 One attempt per press, and nothing here counts it: `_ordinal` counts the generation's rows, so
 the next failure re-escalates, or, during a backoff, the press takes the attempt the ladder
-booked. Retry takes every `_FAILED_STATUSES` run, CANCELLED included, so a run an exit cancelled
+booked. Retry takes every `FAILED_STATUSES` run, CANCELLED included, so a run an exit cancelled
 qualifies too once the ticket has re-entered at its step.
 
 The request is answered once: by the attempt's `step_started`, or by `STEP_RETRY_REFUSED`. A
@@ -24,14 +24,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.config import ActionStep, AgentStep, CheckStep
-from orchestrator.db.models import Event, StepKind, StepRun, StepRunStatus, Ticket, TicketStatus
+from orchestrator.db.models import (
+    FAILED_STATUSES,
+    Event,
+    StepKind,
+    StepRun,
+    StepRunStatus,
+    Ticket,
+    TicketStatus,
+)
 from orchestrator.events import EventType
 from orchestrator.predicates import Unmet, evaluate
 from orchestrator.worker.action_steps import _start_action
 from orchestrator.worker.agent_steps import (
     _BLOCKED_BY,
     _held_by_limit,
-    _placement,
     _returned_to_gate,
     _start_attempt,
 )
@@ -39,10 +46,10 @@ from orchestrator.worker.check_steps import _start_check
 from orchestrator.worker.completions import answer_checked
 from orchestrator.worker.exits import RESETS, pending_request, request_run
 from orchestrator.worker.inputs import retry_briefing
+from orchestrator.worker.run_spec import _placement
 from orchestrator.worker.runtime_adapters import RuntimeRefused
 from orchestrator.worker.sandbox_limit import LimitReached
 from orchestrator.worker.tick_context import (
-    _FAILED_STATUSES,
     _next_attempt,
     _observed,
     _Plan,
@@ -92,7 +99,7 @@ async def pending_step_retry(session: AsyncSession, ticket_id: int) -> Event | N
     return await pending_request(session, ticket_id, *STEP_RETRY_EVENTS)
 
 
-async def escalated_on(session: AsyncSession, ticket_id: int, run_id: int) -> bool:
+async def _escalated_on(session: AsyncSession, ticket_id: int, run_id: int) -> bool:
     """Whether the ticket's block is the escalation of `run_id`'s failure. A refused spawn after
     a failure also blocks with a failed latest run, and is not one."""
     latest = (
@@ -122,13 +129,13 @@ async def retry_refusal(
     if (
         run.step_name != ticket.current_step
         or run.generation != ticket.generation
-        or StepRunStatus(run.status) not in _FAILED_STATUSES
+        or StepRunStatus(run.status) not in FAILED_STATUSES
     ):
         return RetryRefusal.STALE
     latest = await latest_current_run(session, ticket, run.step_name)
     if latest is None or latest.id != run.id:
         return RetryRefusal.STALE
-    if ticket.status == TicketStatus.BLOCKED and not await escalated_on(
+    if ticket.status == TicketStatus.BLOCKED and not await _escalated_on(
         session, ticket.id, run.id
     ):
         return RetryRefusal.NOT_ESCALATED

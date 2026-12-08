@@ -11,7 +11,6 @@ blocks pass through as `stream-json` carries them, and a `toolUseResult` gives o
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -26,6 +25,7 @@ from runtime.adapters._cli.session_signals import (
     SessionSignals,
     claimed_at,
     clip,
+    encode_event,
     log_count,
     require_aware,
 )
@@ -240,9 +240,7 @@ class Transcript:
     def _emit(self, out: list[str], event: Mapping[str, Any]) -> None:
         self.emitted += 1
         if self.emitted > self._skip:
-            # An escaped lone surrogate decodes back into one, which no state file can hold.
-            line = json.dumps(event, separators=(",", ":"), ensure_ascii=False)
-            out.append(line.encode("utf-8", "replace").decode("utf-8"))
+            out.append(encode_event(event))
 
     def _note(self, problem: str) -> None:
         self._missing[problem] = None

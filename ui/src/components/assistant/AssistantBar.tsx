@@ -8,12 +8,12 @@
 
 import { useEffect, useRef, useState } from "react";
 import logoUrl from "../../../logo.svg";
-import type { ChatTurn } from "../../api/types";
+import type { ChatTurn } from "../../api/types/assistant";
 import { Lozenge, Pressable, VisuallyHidden, WorkingDots } from "../ui";
-import { isLive } from "./useConversationStream";
+import { isTurnLive } from "./useConversationStream";
 
 export function AssistantBar({ turn, onOpen }: { turn: ChatTurn | null; onOpen: () => void }) {
-  const live = isLive(turn);
+  const live = isTurnLive(turn);
   const wasLive = useRef(live);
   const [arrived, setArrived] = useState(false);
   useEffect(() => {

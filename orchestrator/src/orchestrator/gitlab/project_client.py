@@ -9,7 +9,6 @@ multi-org.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import weakref
 from collections.abc import Awaitable, Callable
@@ -23,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.adapters.registry import project_forge
+from orchestrator.client_pool import ClientPool, fingerprint, for_loop
 from orchestrator.db.models import Project
 from orchestrator.factorial.source import RepoConfigSource
 from orchestrator.forge.hosts import (
@@ -180,62 +180,27 @@ async def settings_for_project(
     )
 
 
-class _GitLabPool:
-    """One `GitLabClient` per set of GitLab settings, as `github.pool` keeps one per connection.
-
-    A client per call built an `httpx.AsyncClient`, and with a CA an `SSLContext`, for every
-    ticket on every tick and every API read, and none was ever closed: sockets and memory grew
-    in the long-running worker, and each request paid a fresh TLS handshake. A changed token,
-    host or CA is a new fingerprint and a new client; the old one is closed once no project
-    resolves to it, after the requests it has in flight (`GitLabClient.aclose`).
-    """
-
-    def __init__(self) -> None:
-        self._clients: dict[str, GitLabClient] = {}
-        self._fingerprints: dict[int, str] = {}
-
-    async def client(self, project_id: int, settings: GitLabSettings) -> GitLabClient:
-        fingerprint = _fingerprint(settings)
-        if self._fingerprints.get(project_id) != fingerprint:
-            await self.forget(project_id)
-            self._fingerprints[project_id] = fingerprint
-        client = self._clients.get(fingerprint)
-        if client is None:
-            client = self._clients[fingerprint] = GitLabClient(settings)
-        return client
-
-    async def forget(self, project_id: int) -> None:
-        old = self._fingerprints.pop(project_id, None)
-        if old is not None and old not in self._fingerprints.values():
-            replaced = self._clients.pop(old, None)
-            if replaced is not None:
-                await replaced.aclose()
-
-
 def _fingerprint(settings: GitLabSettings) -> str:
-    parts = (
+    return fingerprint(
         settings.base_url,
         settings.token.get_secret_value(),
         str(settings.ca_bundle or ""),
         settings.ca_pem or "",
         settings.bot_login,
     )
-    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
-#: Per event loop, because an `httpx.AsyncClient`'s pooled connections belong to the loop that
-#: opened them.
-_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _GitLabPool] = (
-    weakref.WeakKeyDictionary()
-)
+def _new_pool() -> ClientPool[GitLabSettings, GitLabClient]:
+    return ClientPool(GitLabClient, _fingerprint)
 
 
-def _pool() -> _GitLabPool:
-    loop = asyncio.get_running_loop()
-    found = _pools.get(loop)
-    if found is None:
-        found = _pools[loop] = _GitLabPool()
-    return found
+_pools: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, ClientPool[GitLabSettings, GitLabClient]
+] = weakref.WeakKeyDictionary()
+
+
+def _pool() -> ClientPool[GitLabSettings, GitLabClient]:
+    return for_loop(_pools, _new_pool)
 
 
 async def client_for_project(session: AsyncSession, project: Project) -> GitLabClient | None:

@@ -21,13 +21,7 @@ from orchestrator.api.services.refs import ticket_source
 from orchestrator.db.models import Project, TicketSource, TicketSourceKind
 from orchestrator.github import connection as mod
 from orchestrator.github import pool as pool_mod
-from orchestrator.github.client import (
-    APP_PERMISSIONS,
-    READ_PERMISSIONS,
-    AppCredentialError,
-    GitHubClient,
-    RepositoryNotProven,
-)
+from orchestrator.github.client import GitHubClient
 from orchestrator.github.connection import (
     TOKEN_SECRET,
     WEBHOOK_SECRET,
@@ -36,7 +30,9 @@ from orchestrator.github.connection import (
     has_connection,
     project_bot_login,
 )
+from orchestrator.github.errors import AppCredentialError, RepositoryNotProven
 from orchestrator.github.pool import GitHubPool
+from orchestrator.github.scopes import APP_PERMISSIONS, READ_PERMISSIONS
 from orchestrator.secrets import store
 from orchestrator.settings import GitHubAppSettings, RuntimeSettings, Settings
 from tests.api_harness import build_app, client_for, make_settings, seed_project

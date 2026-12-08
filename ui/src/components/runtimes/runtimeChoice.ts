@@ -15,7 +15,7 @@
  * does not cover the choice. A forced own is never kept as the person's pick.
  */
 
-import type { RuntimeType } from "../../api/types";
+import type { RuntimeType } from "../../api/types/runtimes";
 import { plural } from "../../format";
 import type { Role } from "../../status";
 import type { RadioOption } from "../ui";

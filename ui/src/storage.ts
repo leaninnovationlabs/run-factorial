@@ -25,6 +25,11 @@ export function safeSet(key: string, value: string | null): void {
   }
 }
 
+// Module-level, so the setter `usePersistentState` returns keeps its identity: the effect that
+// unfolds a nav group depends on it, and a new one each render would unfold it on every render.
+export const parseFlag = (stored: string | null) => stored === "1";
+export const serializeFlag = (on: boolean) => (on ? "1" : "0");
+
 /**
  * State that outlives a reload when the browser lets it. Read once, at mount; written on every
  * change. `parse` narrows whatever was stored — a hand edit, an older format — to a value.

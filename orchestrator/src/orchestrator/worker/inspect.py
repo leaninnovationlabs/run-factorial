@@ -27,6 +27,7 @@ from typing import Final
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orchestrator.aio import wait_either
 from orchestrator.db.models import Event, StepRun, Ticket, TicketStatus
 from orchestrator.db.session import SessionScope
 from orchestrator.events import EventType, append
@@ -517,10 +518,4 @@ async def inspect_forever(
         except Exception:
             # A missed pass only delays an answer; the next one reads the same log.
             logger.exception("the inspect pass failed")
-        waiters = [asyncio.create_task(wake.wait()), asyncio.create_task(stopping.wait())]
-        try:
-            await asyncio.wait(waiters, timeout=interval, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for waiter in waiters:
-                waiter.cancel()
-            await asyncio.gather(*waiters, return_exceptions=True)
+        await wait_either(wake, stopping, interval)

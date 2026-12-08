@@ -17,7 +17,7 @@ import type {
   AssistantSettingsOut,
   AssistantStoredCredential,
   AssistantSettings as Settings,
-} from "../../api/types";
+} from "../../api/types/assistant";
 import { formatCost, formatElapsed } from "../../format";
 import {
   ActionError,
@@ -65,7 +65,7 @@ const EFFORTS = [
   { value: "high", label: "High" },
 ];
 
-/** FastAPI's 422 arrives joined as "field: message; field: message" (`api/client.ts`). */
+/** FastAPI's 422 arrives joined as "field: message; field: message" (`api/http.ts`). */
 function fieldErrors(message: string | undefined): Record<string, string> {
   const found: Record<string, string> = {};
   for (const part of message?.split(/; (?=[a-z_]+: )/) ?? []) {

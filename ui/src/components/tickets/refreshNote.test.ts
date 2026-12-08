@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { RefreshResult, TicketDetail } from "../../api/types";
+import type { RefreshResult, TicketDetail } from "../../api/types/tickets";
 import { formatClock } from "../../format";
 import { refreshNote } from "./refreshNote";
 

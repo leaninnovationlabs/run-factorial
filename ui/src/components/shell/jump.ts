@@ -4,7 +4,8 @@
  * `GET /api/orgs/{org}/runtimes`), so the search asks the API nothing of its own.
  */
 
-import type { OverviewResponse, Runtime } from "../../api/types";
+import type { Runtime } from "../../api/types/runtimes";
+import type { OverviewResponse } from "../../api/types/tickets";
 import { ticketLabel } from "../../ticketKey";
 
 export type JumpKind = "ticket" | "project" | "runtime";

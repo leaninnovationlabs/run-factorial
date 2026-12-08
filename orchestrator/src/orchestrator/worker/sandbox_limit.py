@@ -195,7 +195,7 @@ async def sandbox_limit(
     return None
 
 
-async def compute_exhausted(
+async def _compute_exhausted(
     session: AsyncSession,
     runtime: Runtime | None,
     organization: Organization,
@@ -223,7 +223,7 @@ async def run_compute_exhausted(
     now: datetime,
     plans: Plans,
 ) -> Compute | None:
-    """`compute_exhausted` for the sandbox `run` ended in. Reads nothing where no allowance is
+    """`_compute_exhausted` for the sandbox `run` ended in. Reads nothing where no allowance is
     configured."""
     if not plans.metered(managed) or run.runtime_id is None:
         return None
@@ -238,7 +238,7 @@ async def run_compute_exhausted(
             .where(Ticket.id == run.ticket_id)
         )
     ).one()
-    return await compute_exhausted(
+    return await _compute_exhausted(
         session, runtime, organization, managed, now=now, plans=plans
     )
 

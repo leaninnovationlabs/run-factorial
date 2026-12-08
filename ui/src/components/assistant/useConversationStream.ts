@@ -17,8 +17,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api } from "../../api/client";
-import type { ChatItem, ChatTurn } from "../../api/types";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
+import type { ChatItem, ChatTurn } from "../../api/types/assistant";
 import { parseSse } from "./sse";
 
 const FIRST_WAIT_MS = 1000;
@@ -38,7 +39,7 @@ type Held = Omit<Stream, "refresh">;
 
 /** A conversation that has been read and holds nothing: the one a new chat would be. */
 export function isBlank(stream: Held): boolean {
-  return stream.loaded && stream.items.length === 0 && !isLive(stream.turn);
+  return stream.loaded && stream.items.length === 0 && !isTurnLive(stream.turn);
 }
 
 const NOTHING: Held = { items: [], turn: null, connected: false, gone: false, loaded: false };
@@ -51,7 +52,9 @@ function refused(error: unknown): boolean {
 
 /** A turn the conversation is waiting on: one turn runs per conversation, so nothing else may
  *  start until it ends. */
-export function isLive(turn: ChatTurn | null): turn is ChatTurn & { status: "queued" | "running" } {
+export function isTurnLive(
+  turn: ChatTurn | null,
+): turn is ChatTurn & { status: "queued" | "running" } {
   return turn !== null && (turn.status === "queued" || turn.status === "running");
 }
 

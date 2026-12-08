@@ -12,7 +12,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { keys } from "../api/queries";
-import type { PendingIssue } from "../api/types";
+import type { PendingIssue } from "../api/types/projects";
 import { APP_PREFIX } from "../prefix";
 import { byText, choose, type Mounted, mount, settle } from "../testDom";
 import { ProjectTicketsPage, TICKETS_LAYOUT_KEY } from "./ProjectTicketsPage";

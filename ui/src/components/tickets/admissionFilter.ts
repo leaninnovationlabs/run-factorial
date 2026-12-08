@@ -1,4 +1,4 @@
-import type { TicketStatus } from "../../api/types";
+import type { TicketStatus } from "../../api/types/tickets";
 import { isRunningLane, type RunningLane } from "./lane";
 
 /**

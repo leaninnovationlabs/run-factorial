@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { useApproveStep } from "../../api/queries";
-import type { Review, StepRun } from "../../api/types";
+import type { Review } from "../../api/types/requests";
+import type { StepRun } from "../../api/types/tickets";
 import { shortSha } from "../../format";
 import { Button, Code, ErrorMessage, ServerText, useActionFeedback } from "../ui";
 import { type ReviewButtonState, useReviewOffer } from "./review";

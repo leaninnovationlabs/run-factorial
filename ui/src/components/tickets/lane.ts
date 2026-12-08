@@ -8,7 +8,7 @@
  * by the board's rule (`laneOf`).
  */
 
-import type { TicketListItem } from "../../api/types";
+import type { TicketListItem } from "../../api/types/tickets";
 import { type Lane, laneOf } from "../factory-board";
 import type { TicketFilter } from "./admissionFilter";
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { LabelSpec } from "../../api/types";
+import type { LabelSpec } from "../../api/types/requests";
 import { filterLabels, labelCounts } from "./labelFilter";
 
 const label = (name: string, exists: boolean | null): LabelSpec => ({

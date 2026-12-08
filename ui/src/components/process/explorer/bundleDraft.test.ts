@@ -1,6 +1,6 @@
 /**
  * `parseDraft` reads a value nobody validated on the way in — same contract as `prefs.ts`'s
- * `parsePrefs` — so what is worth pinning is that it is TOTAL: every input produces a draft the
+ * `parseBoardPrefs` — so what is worth pinning is that it is TOTAL: every input produces a draft the
  * explorer can render, and a shape it cannot read costs the reader that one file rather than the
  * page. `readBundleDraft` / `writeBundleDraft` are one line each over `storage.ts`, tested there.
  *
@@ -8,8 +8,14 @@
  */
 
 import { describe, expect, it } from "vitest";
-import type { FileProposal } from "../../../api/types";
-import { type DraftFile, key, parseDraft, reconcile, serializeDraft } from "./bundleDraft";
+import type { FileProposal } from "../../../api/types/config";
+import {
+  bundleDraftKey,
+  type DraftFile,
+  parseDraft,
+  reconcile,
+  serializeDraft,
+} from "./bundleDraft";
 
 const proposal = (path: string, body: string, facts: Record<string, string>): FileProposal => ({
   path,
@@ -43,7 +49,7 @@ describe("parseDraft", () => {
   });
 
   it("keeps the files it can read when one entry is unusable", () => {
-    // Field by field, the way `parsePrefs` treats a bad threshold: an entry a future or hand-
+    // Field by field, the way `parseBoardPrefs` treats a bad threshold: an entry a future or hand-
     // edited version wrote wrong should cost the reader that one file, not every edit they made.
     const stored = JSON.stringify({
       [PATH]: { body: "mine", facts: {} },
@@ -109,7 +115,7 @@ describe("reconcile", () => {
 describe("key", () => {
   it("separates two lanes of one project, matching processDraft's key", () => {
     // Same reason: one key for every lane restores one lane's file edits into another.
-    expect(key(9, "standard")).not.toEqual(key(9, "hotfix"));
-    expect(key(9, null)).not.toEqual(key(9, "standard"));
+    expect(bundleDraftKey(9, "standard")).not.toEqual(bundleDraftKey(9, "hotfix"));
+    expect(bundleDraftKey(9, null)).not.toEqual(bundleDraftKey(9, "standard"));
   });
 });

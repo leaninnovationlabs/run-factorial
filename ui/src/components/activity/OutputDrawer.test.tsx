@@ -11,14 +11,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { keys } from "../../api/keys";
 import { holding } from "../../api/organization.fixture";
-import type { StepRun } from "../../api/types";
+import type { StepRun } from "../../api/types/tickets";
 import { AuthProvider } from "../../auth";
 import { type ForgeHost, forgeHost } from "../../forge";
 import { run } from "../../pages/TicketPage.fixture";
 import { byText, click, type Mounted, mount, settle } from "../../testDom";
 import { FakeSocket, xterm } from "../terminal/testFakes";
-import type { ActivitySegment } from "./activity";
 import { OutputDrawer } from "./OutputDrawer";
+import type { ActivitySegment } from "./segments";
 
 vi.mock("../terminal/XtermView", async () => {
   const fakes = await import("../terminal/testFakes");

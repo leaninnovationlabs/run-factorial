@@ -5,7 +5,7 @@
 import { act, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../../api/client";
-import type { ChatItem, ChatTurn } from "../../api/types";
+import type { ChatItem, ChatTurn } from "../../api/types/assistant";
 import { click, type Mounted, settle } from "../../testDom";
 import { ItemStream } from "./ItemStream";
 import { chatItem, chatTurn, layOutStreams, mountInAssistant } from "./testFakes";

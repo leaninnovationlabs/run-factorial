@@ -4,7 +4,7 @@
 No database and no network — Pydantic and pure policy functions, mirroring
 `test_mcp_config.py`'s allowlist section. `permission_policy.check_permissions` is the ONE place
 the read/write coverage rule and the "absent means the default profile" fallback are exercised;
-`config.models.Permissions` and `factorial.permission_policy.PermissionCeiling` are exercised
+`config.models.agent.Permissions` and `factorial.permission_policy.PermissionCeiling` are exercised
 directly
 here since neither needs YAML or a repo to construct.
 """
@@ -24,7 +24,7 @@ from orchestrator.factorial.permission_policy import (
     parse_ceiling,
     requested_permissions,
 )
-from orchestrator.github.client import APP_PERMISSIONS
+from orchestrator.github.scopes import APP_PERMISSIONS
 
 # --- parse_ceiling --------------------------------------------------------------------------
 
@@ -132,7 +132,7 @@ def test_check_and_mint_resolve_absent_permissions_through_one_function(
     """Both halves of the ceiling invariant read a manifest through `requested_permissions`, so
     "absent means the default profile" cannot mean two different things. This test proves the
     property of the shared function only — that the map it returns is itself ceiling-clean exactly
-    when `check_permissions` says the manifest is. That `worker.agent_steps` is the caller passing
+    when `check_permissions` says the manifest is. That `worker.run_spec` is the caller passing
     that map to the mint is pinned separately, by the two mint assertions in `test_reconcile.py`;
     nothing here imports the worker or can see its call site."""
     ceiling = PermissionCeiling(contents="write", issues="write", metadata="read")
@@ -193,7 +193,7 @@ def test_every_permitted_scope_is_independently_checkable(scope: str) -> None:
 
 
 def test_the_closed_set_matches_the_default_profiles_keys() -> None:
-    """The default profile (github/client.py's APP_PERMISSIONS) must be expressible entirely
+    """The default profile (github/scopes.py's APP_PERMISSIONS) must be expressible entirely
     within the closed scope set, or the back-compat fallback would be unrepresentable."""
     assert set(APP_PERMISSIONS) <= set(PERMISSION_SCOPES)
 
@@ -203,9 +203,10 @@ def test_workflows_is_not_in_the_permitted_scope_set() -> None:
 
 
 def test_the_three_hand_maintained_copies_cannot_drift() -> None:
-    """`PERMISSION_SCOPES`, `config.models.Permissions`, and `PermissionCeiling` each enumerate
-    the same six scope names independently (the transport-Literal precedent `mcp_policy.py`
-    already sets, not a cross-layer import — see the module docstring). Nothing else catches a
+    """`PERMISSION_SCOPES`, `config.models.agent.Permissions`, and `PermissionCeiling` each
+    enumerate the same six scope names independently (the transport-Literal precedent
+    `mcp_policy.py` already sets, not a cross-layer import — see the module docstring). Nothing
+    else catches a
     scope added to one and not the others; this is that tripwire."""
     assert (
         set(PERMISSION_SCOPES)

@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ApiError } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { type Mounted, mount, settle } from "../../testDom";
 import { ConnectionBanner, outage, UNREACHABLE_AFTER } from "./ConnectionBanner";
 

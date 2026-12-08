@@ -6,7 +6,7 @@
 
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { ApiError } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { Banner } from "../ui";
 
 /** Failed reads in a row, with none succeeding between them, before the API counts as gone. */

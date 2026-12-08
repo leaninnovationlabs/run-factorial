@@ -1,6 +1,6 @@
 import { type ComponentProps, useCallback, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
-import { isNotFound } from "../api/client";
+import { isNotFound } from "../api/http";
 import {
   useInterruptRun,
   useProject,
@@ -10,7 +10,7 @@ import {
   useTicketProcess,
   useTimeline,
 } from "../api/queries";
-import type { StepRun } from "../api/types";
+import type { StepRun } from "../api/types/tickets";
 import {
   type ActivityOrder,
   ActivityPanel,
@@ -68,14 +68,13 @@ import {
 } from "../components/ui";
 import { forgeHost, trackerHost } from "../forge";
 import { conditionOf, latestRunAt, latestRunStatusAt } from "../status";
-import { usePersistentState } from "../storage";
+import { serializeFlag, usePersistentState } from "../storage";
 import { ticketLabel } from "../ticketKey";
 
 /** The activity's Focused switch, remembered by this browser. On until someone switches it off:
  *  the audit trail is the first thing a reader wants, and the routine rows are one press away. */
 export const FOCUSED_STORAGE_KEY = "sf-ui:activity-focused";
 const parseFocused = (stored: string | null) => stored !== "0";
-const serializeFocused = (on: boolean) => (on ? "1" : "0");
 
 export function TicketPage() {
   const ticketId = Number(useParams().ticketId);
@@ -105,7 +104,7 @@ export function TicketPage() {
   const [focused, setFocused] = usePersistentState(
     FOCUSED_STORAGE_KEY,
     parseFocused,
-    serializeFocused,
+    serializeFlag,
   );
   /** Non-zero while the drawer was opened by Request changes: its form opens at once. */
   const [changesOpen, setChangesOpen] = useState(0);

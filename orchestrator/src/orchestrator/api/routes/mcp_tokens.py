@@ -25,8 +25,8 @@ from sqlalchemy import ColumnElement, func, select, true, update
 from orchestrator.access import Permission
 from orchestrator.api.access import GrantDep, needs, require_dashboard_origin
 from orchestrator.api.auth import BEARER_PRINCIPAL, MinterDep
-from orchestrator.api.deps import OrganizationDep, SessionDep, SettingsDep
-from orchestrator.api.schemas import (
+from orchestrator.api.deps import NO_STORE, OrganizationDep, SessionDep, SettingsDep
+from orchestrator.api.schemas.mcp import (
     McpMinterOut,
     McpTokenIndex,
     McpTokenMinted,
@@ -45,14 +45,13 @@ router = APIRouter(tags=["mcp"])
 #: Lists and creates within one organization, mounted at `/orgs/{org}` (`api.main`).
 org_router = APIRouter(tags=["mcp"])
 
-_NO_STORE: Final = {"Cache-Control": "no-store"}
 #: 403, never 401: the dashboard signs the person out on any 401.
 REAUTH: Final = "Sign in again. Creating an MCP token needs a sign-in from the last 24 hours."
 
 
 def _from_dashboard(request: Request, response: Response, settings: SettingsDep) -> None:
     require_dashboard_origin(request, settings, "Create and revoke MCP tokens from the dashboard.")
-    response.headers.update(_NO_STORE)
+    response.headers.update(NO_STORE)
 
 
 def _state(row: McpToken, now: datetime, current_audience: str) -> McpTokenState:
@@ -86,7 +85,7 @@ async def list_tokens(
     organization: OrganizationDep,
     grant: GrantDep,
 ) -> McpTokenIndex:
-    response.headers.update(_NO_STORE)
+    response.headers.update(NO_STORE)
     # A chat-access row is a history of the assistant's former mount, not the access page's.
     rows = (
         await session.execute(
@@ -180,4 +179,4 @@ async def revoke_token(
     else:
         await session.commit()
         log.info("revoked MCP token %s by %s", token_id, by)
-    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=dict(_NO_STORE))
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=NO_STORE)

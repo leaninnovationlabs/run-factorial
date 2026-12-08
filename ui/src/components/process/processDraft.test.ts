@@ -1,19 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { key, NEW_PROCESS, resolveSeed } from "./processDraft";
+import { NEW_PROCESS, processDraftKey, resolveSeed } from "./processDraft";
 
 describe("key", () => {
   it("separates two lanes of one project", () => {
     // A key holding the project alone restored one lane's draft into another — silently, and
     // into the editor that commits to factorial.
-    expect(key(9, "standard")).not.toEqual(key(9, "hotfix"));
-    expect(key(9, "standard")).not.toEqual(key(10, "standard"));
+    expect(processDraftKey(9, "standard")).not.toEqual(processDraftKey(9, "hotfix"));
+    expect(processDraftKey(9, "standard")).not.toEqual(processDraftKey(10, "standard"));
   });
 
   it("gives an unsaved new process an identity of its own", () => {
     // There is no lane key yet, so every unsaved new process shares one — but it is still not
     // the key of any lane that exists.
-    expect(key(9, null)).toContain(NEW_PROCESS);
-    expect(key(9, null)).not.toEqual(key(9, "standard"));
+    expect(processDraftKey(9, null)).toContain(NEW_PROCESS);
+    expect(processDraftKey(9, null)).not.toEqual(processDraftKey(9, "standard"));
   });
 });
 

@@ -8,12 +8,13 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
-import type { ChangedFile, OutputEntry, StepRun } from "../../api/types";
+import type { ChangedFile, OutputEntry } from "../../api/types/requests";
+import type { StepRun } from "../../api/types/tickets";
 import { AuthProvider } from "../../auth";
 import { type ForgeHost, forgeHost } from "../../forge";
 import { run } from "../../pages/TicketPage.fixture";
 import { byText, hover, type Mounted, mount, settle } from "../../testDom";
-import { FilePane } from "./FilePane";
+import { RunFilePane } from "./FilePane";
 
 let view: Mounted | null = null;
 
@@ -54,7 +55,7 @@ const pane = (
   forge: ForgeHost = forgeHost(null, {}),
 ) => (
   <AuthProvider>
-    <FilePane file={file} run={shown} step="plan" changed={changed} forge={forge} />
+    <RunFilePane file={file} run={shown} step="plan" changed={changed} forge={forge} />
   </AuthProvider>
 );
 const CHANGED: ChangedFile[] = [

@@ -4,7 +4,6 @@ spend, and the backend's own state log."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -34,20 +33,17 @@ from orchestrator.db.models import (
     Organization,
 )
 from orchestrator.events.channels import CHAT_QUEUE_CHANNEL
-from tests.assistant_fakes import seed_conversation, seed_turn, sessions_of, wipe_chat
+from tests.assistant_fakes import seed_conversation, seed_turn, sessions_of
 from tests.wake_probe import listening
 
-pytestmark = [pytest.mark.postgres, pytest.mark.asyncio(loop_scope="session")]
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.asyncio(loop_scope="session"),
+    pytest.mark.usefixtures("clean_chat"),
+]
 
 NOW = datetime(2026, 10, 12, 15, 0, tzinfo=UTC)
 LEASE = timedelta(seconds=60)
-
-
-@pytest.fixture(autouse=True)
-async def _clean(maker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
-    await wipe_chat(maker)
-    yield
-    await wipe_chat(maker)
 
 
 async def test_enqueue_numbers_turns_and_wakes_the_queue(

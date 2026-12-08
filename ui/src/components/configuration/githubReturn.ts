@@ -84,7 +84,7 @@ export function leaveForGitHub(
   window.location.assign(`${APP_PREFIX}/auth/github-app/start?${query}`);
 }
 
-export function outcomeOf(search: string): GitHubOutcome | null {
+export function githubOutcomeOf(search: string): GitHubOutcome | null {
   const value = new URLSearchParams(search).get(PARAM);
   return OUTCOMES.find((each) => each === value) ?? null;
 }
@@ -103,7 +103,7 @@ export function useGitHubReturn(): GitHubReturn {
   const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
   const [back] = useState<GitHubReturn>(() => {
-    const outcome = outcomeOf(search);
+    const outcome = githubOutcomeOf(search);
     const found = outcome ? stored() : null;
     return { outcome, draft: found?.org === org && found.path === pathname ? found : null };
   });

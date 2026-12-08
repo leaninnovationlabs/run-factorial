@@ -5,7 +5,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api, SERVER_FAILED, setOrganization, UNREACHABLE } from "./client";
+import { api } from "./client";
+import { ApiError, SERVER_FAILED, setOrganization, UNREACHABLE } from "./http";
 
 /** A real Response, so an empty body reads the way a browser reads it. */
 function respond(status: number, body: unknown): Response {

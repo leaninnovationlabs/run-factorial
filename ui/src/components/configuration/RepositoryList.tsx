@@ -2,7 +2,7 @@
 
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useRepositorySearch } from "../../api/projectQueries";
-import type { RepositorySearch, RepositorySearchIn } from "../../api/types";
+import type { RepositorySearch, RepositorySearchIn } from "../../api/types/config";
 import { Button, ErrorMessage, Select } from "../ui";
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();

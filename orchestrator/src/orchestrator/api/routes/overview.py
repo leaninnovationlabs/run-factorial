@@ -13,12 +13,12 @@ from sqlalchemy import select
 from orchestrator.access import Permission
 from orchestrator.api.access import needs
 from orchestrator.api.deps import OrganizationDep, SessionDep, organization_dependency
-from orchestrator.api.schemas import (
-    FleetRefreshOut,
+from orchestrator.api.schemas.overview import (
     OverviewProjectOut,
     OverviewResponse,
     OverviewTicketOut,
 )
+from orchestrator.api.schemas.tickets import FleetRefreshOut
 from orchestrator.db.models import Project
 from orchestrator.events import factory_overview, wake_fleet
 

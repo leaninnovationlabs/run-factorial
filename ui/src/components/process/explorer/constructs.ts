@@ -3,7 +3,7 @@
  * a folder offers, where each one's files go, and the names each may take.
  *
  * The layout is the loader's (`orchestrator/config/loader.py`) and the name rules are the
- * models' (`orchestrator/config/models.py`); change them together. A construct is nothing more
+ * models' (`orchestrator/config/models/`); change them together. A construct is nothing more
  * than new files: the server holds each to the created-file rule and checks the folder again at
  * the commit, so a refusal here only says so sooner.
  */
@@ -11,7 +11,7 @@
 import type { Glyph } from "../../ui";
 import { LANE_KEY } from "../laneName";
 import { SAFE_NAME, UNSAFE_NAME } from "./createdFiles";
-import { laneOf, lanePath } from "./tree";
+import { configLaneOf, lanePath } from "./tree";
 
 export type ConstructKind = "agent" | "skill" | "mcp" | "process";
 
@@ -34,7 +34,7 @@ const NOUN: Record<ConstructKind, string> = {
   skill: "skill",
 };
 
-/** `mcp__<server>__<tool>`: the name becomes a tool prefix (`models.py`'s `_MCP_NAME`). */
+/** `mcp__<server>__<tool>`: the name becomes a tool prefix (`config/models/mcp.py`'s `_MCP_NAME`). */
 const MCP_NAME = /^[a-z0-9][a-z0-9-]*$/;
 const MARKER = "__NAME__";
 const MANIFEST = "agent.yaml";
@@ -145,7 +145,7 @@ export function constructOf(
   path: string,
   configDir: string,
 ): { construct: Construct; name: string } | null {
-  const lane = laneOf(configDir, path);
+  const lane = configLaneOf(configDir, path);
   if (lane !== null) return { construct: { kind: "process" }, name: lane };
   if (!path.startsWith(`${configDir}/`)) return null;
   const parts = path.slice(configDir.length + 1).split("/");

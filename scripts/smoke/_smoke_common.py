@@ -4,6 +4,7 @@ Not a smoke itself — each smoke's module docstring stays the load-bearing acco
 proves. Everything here is harness: nothing on GitHub is touched, and the only production code
 path bent is `ScratchRedirect`'s `REDIRECT`, config entries on its `run`.
 """
+import json
 import os
 import re
 import subprocess
@@ -99,3 +100,20 @@ def auth_secrets() -> dict[str, SecretStr]:
     if AUTH == "subscription":
         return {}
     return {"OPENAI_API_KEY": SecretStr(read_env_key("OPENAI_API_KEY"))}
+
+
+def check(label: str, ok: bool) -> bool:
+    print(f"{'PASS' if ok else 'FAIL'}  {label}", flush=True)
+    return ok
+
+
+def squeezed(text: str) -> str:
+    return "".join(text.split())
+
+
+def run_path(run_id: str) -> Path:
+    return ROOT / "root" / "runs" / run_id
+
+
+def state_of(run_id: str) -> dict:
+    return json.loads((run_path(run_id) / "state.json").read_text())

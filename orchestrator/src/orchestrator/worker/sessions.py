@@ -107,7 +107,7 @@ from orchestrator.worker.outputs import (
 )
 from orchestrator.worker.pricing import record_usage
 from orchestrator.worker.run_credentials import release_run_credentials
-from orchestrator.worker.templates import _glob
+from orchestrator.worker.templates import glob_template
 from orchestrator.worker.tick_context import _Tick, _timeout
 from runtime.contract import (
     ParkReason,
@@ -358,7 +358,7 @@ async def _pushed(tick: _Tick, step: AgentStep, run: StepRun) -> bool:
             exc_info=True,
         )
         return False
-    head = sole_ref(branches, _glob(step.workspace.branch, tick.values))
+    head = sole_ref(branches, glob_template(step.workspace.branch, tick.values))
     return pushed(head, await spawn_heads(tick.session, run))
 
 

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { Span } from "../../api/types";
+import type { Span } from "../../api/types/tickets";
 import { cx, Icon, VisuallyHidden } from "../ui";
 
 /** Which way is good: up for more done, down for a cost or a wait, and neither for spend, where

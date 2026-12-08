@@ -24,7 +24,7 @@ from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orchestrator.api.schemas import GitHubConnectionIn, GitHubConnectionOut
+from orchestrator.api.schemas.admin import GitHubConnectionIn, GitHubConnectionOut
 from orchestrator.api.services.errors import (
     Conflict,
     Forbidden,
@@ -47,12 +47,7 @@ from orchestrator.forge.hosts import (
     check_project_github,
     checked_github_host,
 )
-from orchestrator.github.client import (
-    AppCredentialError,
-    GitHubClient,
-    TokenScopeNotGranted,
-    split_repo,
-)
+from orchestrator.github.client import GitHubClient
 from orchestrator.github.connection import (
     CONNECTION_SECRETS,
     PRIVATE_KEY_SECRET,
@@ -63,6 +58,7 @@ from orchestrator.github.connection import (
     github_repos,
     project_bot_login,
 )
+from orchestrator.github.errors import AppCredentialError, TokenScopeNotGranted, split_repo
 from orchestrator.github.private_key import private_key_problem
 from orchestrator.secrets import store
 from orchestrator.settings import APP_PREFIX, GitHubAppSettings, is_loopback_host

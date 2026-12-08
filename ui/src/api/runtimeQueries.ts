@@ -3,7 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import { keys, retryUnlessClientError } from "./keys";
-import type { RuntimePatch } from "./types";
+import type { RuntimePatch } from "./types/runtimes";
 
 // --- runtimes --------------------------------------------------------------------------------
 //

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
-import type { UnmergedSpend as Unmerged } from "../../api/types";
+import type { UnmergedSpend as Unmerged } from "../../api/types/tickets";
 import { formatCost, plural } from "../../format";
 import { DataTable, EmptyState, Panel } from "../ui";
 

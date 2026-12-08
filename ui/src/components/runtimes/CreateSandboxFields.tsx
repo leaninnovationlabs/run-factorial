@@ -7,12 +7,13 @@
  */
 
 import { useState } from "react";
-import type { RuntimeTemplateBuild } from "../../api/types";
+import type { RuntimeTemplateBuild } from "../../api/types/runtimes";
 import { ErrorMessage, Select } from "../ui";
 import type { CredentialCheckState } from "./CreateAuthFields";
+import { Outcome } from "./CredentialRows";
 import { KeyRow } from "./KeyRow";
-import { OlderBuildsToggle, Outcome } from "./RuntimeCredentials";
 import { E2B_CREDENTIAL, E2B_KEY_FORM, recentBuilds, templateOptions } from "./runtimes";
+import { OlderBuildsToggle } from "./TemplateRows";
 
 export function CreateSandboxFields({
   onEdit,

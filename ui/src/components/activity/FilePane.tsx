@@ -18,8 +18,9 @@
  */
 
 import { useState } from "react";
-import { apiUrl } from "../../api/client";
-import type { ChangedFile, OutputEntry, StepRun } from "../../api/types";
+import { apiUrl } from "../../api/http";
+import type { ChangedFile, OutputEntry } from "../../api/types/requests";
+import type { StepRun } from "../../api/types/tickets";
 import { type ForgeHost, forgeName } from "../../forge";
 import { shortSha } from "../../format";
 import { Button, EmptyState, LinkButton, Spinner, Tooltip } from "../ui";
@@ -33,7 +34,7 @@ function sentence(text: string): string {
   return capital.endsWith(".") ? capital : `${capital}.`;
 }
 
-export function FilePane({
+export function RunFilePane({
   file,
   run,
   step,

@@ -4,9 +4,10 @@
  * an edit whose file has since changed on the branch, and the explorer says so first.
  */
 
-import type { ConfigEdit, ConfigFile } from "../../../api/types";
+import type { ConfigEdit } from "../../../api/types/config";
+import type { ConfigFile } from "../../../api/types/requests";
 import { safeGet, safeSet } from "../../../storage";
-import { NEW_PROCESS } from "../processDraft";
+import { draftKey } from "../processDraft";
 import type { ExplorerFile } from "./tree";
 
 export interface RepoEdit {
@@ -17,8 +18,8 @@ export interface RepoEdit {
 
 export type RepoEdits = Record<string, RepoEdit>;
 
-export const key = (projectId: number, processKey: string | null) =>
-  `sf.repoEdits.${projectId}.${processKey ?? NEW_PROCESS}`;
+export const repoEditsKey = (projectId: number, processKey: string | null) =>
+  draftKey("repoEdits", projectId, processKey);
 
 /** Total, like `parseDraft`: a stored value outlives the app that wrote it. */
 export function parseRepoEdits(raw: string | null): RepoEdits {
@@ -40,7 +41,7 @@ export function parseRepoEdits(raw: string | null): RepoEdits {
 }
 
 export function readRepoEdits(projectId: number, processKey: string | null): RepoEdits {
-  return parseRepoEdits(safeGet(key(projectId, processKey)));
+  return parseRepoEdits(safeGet(repoEditsKey(projectId, processKey)));
 }
 
 export function writeRepoEdits(
@@ -48,7 +49,10 @@ export function writeRepoEdits(
   processKey: string | null,
   edits: RepoEdits,
 ): void {
-  safeSet(key(projectId, processKey), Object.keys(edits).length > 0 ? JSON.stringify(edits) : null);
+  safeSet(
+    repoEditsKey(projectId, processKey),
+    Object.keys(edits).length > 0 ? JSON.stringify(edits) : null,
+  );
 }
 
 /** `edits` with `path` holding `body`, or without it once `body` is the repo's copy again. The

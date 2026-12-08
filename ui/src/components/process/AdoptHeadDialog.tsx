@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { useAdoptConfigHead, useUnknownHead } from "../../api/queries";
-import type { ConfigAdoption, UnknownHead } from "../../api/types";
+import type { ConfigAdoption, UnknownHead } from "../../api/types/projects";
 import { type ForgeHost, forgeName, pullName } from "../../forge";
 import { formatRelative, shortSha } from "../../format";
 import { Button, Checkbox, Code, ErrorMessage, Lozenge, ModalDialog } from "../ui";

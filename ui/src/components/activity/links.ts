@@ -1,4 +1,5 @@
-import type { TimelineEntry, TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
+import type { TimelineEntry } from "../../api/types/tickets";
 import { commitHref, type ForgeHost, pullHref, pullNoun, ticketHref, treeHref } from "../../forge";
 import { shortSha } from "../../format";
 import { CONDITION_TONES } from "../../status";

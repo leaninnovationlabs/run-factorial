@@ -47,12 +47,13 @@ from orchestrator.config.loader import (
     process_file_name,
 )
 from orchestrator.factorial.types import ResolvedAgent, ResolvedMcpServer, ResolvedSkill
-from orchestrator.github import (
+from orchestrator.forge.contents import (
     Comparison,
     ContentsNotFound,
     DirEntry,
     MergeProvenance,
     TreeEntry,
+    repo_origin,
 )
 
 logger = logging.getLogger(__name__)
@@ -264,7 +265,7 @@ class RepoConfigSource:
                 keys.append(entry.name.removeprefix(PROCESS_PREFIX).removesuffix(PROCESS_SUFFIX))
                 continue
             raise ConfigError(
-                _origin(repo, f"{root}/{PROCESSES_DIR}/{entry.name}", sha),
+                repo_origin(repo, f"{root}/{PROCESSES_DIR}/{entry.name}", sha),
                 f"{PROCESSES_DIR}/ holds one process per file, named "
                 f"{PROCESS_PREFIX}<name>{PROCESS_SUFFIX}; {entry.name!r} is not one",
             )
@@ -279,7 +280,7 @@ class RepoConfigSource:
             folder = f"{root}/{PROCESSES_DIR}"
             legacy = await self.legacy_layout(repo, sha)
             raise ConfigError(
-                _origin(repo, folder, sha),
+                repo_origin(repo, folder, sha),
                 legacy
                 or f"No process file found. Add {folder}/{PROCESS_PREFIX}<name>{PROCESS_SUFFIX}.",
             )
@@ -290,7 +291,7 @@ class RepoConfigSource:
                     repo,
                     self.process_path(key, root=root),
                     sha,
-                    origin=_origin(repo, self.process_path(key, root=root), sha),
+                    origin=repo_origin(repo, self.process_path(key, root=root), sha),
                     label="process config",
                 )
                 for key in keys
@@ -298,7 +299,7 @@ class RepoConfigSource:
         )
         return {
             key: parse_named_process(
-                text, key=key, origin=_origin(repo, self.process_path(key, root=root), sha)
+                text, key=key, origin=repo_origin(repo, self.process_path(key, root=root), sha)
             )
             for key, text in zip(keys, texts, strict=True)
         }
@@ -337,7 +338,7 @@ class RepoConfigSource:
         Takes the path, from `process_path`, so a caller can read a historical commit.
         """
         return await self._read(
-            repo, path, sha, origin=_origin(repo, path, sha), label="process config"
+            repo, path, sha, origin=repo_origin(repo, path, sha), label="process config"
         )
 
     # --- agents -----------------------------------------------------------------------------
@@ -351,7 +352,7 @@ class RepoConfigSource:
         config is held to the list form by the loader and the sync warnings, not by this read.
         """
         path = _manifest_path(manifest_path)
-        origin = _origin(repo, path, sha)
+        origin = repo_origin(repo, path, sha)
         folder = posixpath.dirname(path)
 
         manifest = parse_agent(
@@ -423,7 +424,9 @@ class RepoConfigSource:
             mcp_servers = tuple(
                 ResolvedMcpServer(
                     name=name,
-                    manifest=parse_mcp_server(text, name=name, origin=_origin(repo, path_, sha)),
+                    manifest=parse_mcp_server(
+                        text, name=name, origin=repo_origin(repo, path_, sha)
+                    ),
                     scope=scope,
                 )
                 for (name, scope, path_), text in zip(mcp_paths, mcp_texts, strict=True)
@@ -467,14 +470,14 @@ class RepoConfigSource:
         if not names:
             return ()
         servers: dict[str, McpServerManifest] = parse_mcp_json(
-            texts[0], origin=_origin(repo, path, sha), only=names
+            texts[0], origin=repo_origin(repo, path, sha), only=names
         )
         missing = [name for name in names if name not in servers]
         if missing:
             raise ConfigError(
                 origin,
                 f"mcp names {', '.join(repr(name) for name in missing)}, which "
-                f"{_origin(repo, path, sha)} does not define",
+                f"{repo_origin(repo, path, sha)} does not define",
             )
         return tuple(
             ResolvedMcpServer(name=name, manifest=servers[name], scope="repo") for name in names
@@ -491,7 +494,7 @@ class RepoConfigSource:
         left out with a warning.
         """
         folder = f"{skill_dir}/{REFERENCES_DIR}"
-        where = _origin(repo, folder, sha)
+        where = repo_origin(repo, folder, sha)
         try:
             entries = await self._reference_entries(repo, folder, sha, where)
         except ContentsNotFound:
@@ -583,7 +586,7 @@ class RepoConfigSource:
             return await self._contents.read_text(repo, path, sha)
         except ContentsNotFound as exc:
             raise ConfigError(
-                origin, f"{label} points at missing file {_origin(repo, path, sha)}"
+                origin, f"{label} points at missing file {repo_origin(repo, path, sha)}"
             ) from exc
 
 
@@ -604,8 +607,3 @@ def _manifest_path(manifest_path: str) -> str:
     if posixpath.basename(path) != AGENT_FILE:
         path = f"{path}/{AGENT_FILE}"
     return path
-
-
-def _origin(repo: str, path: str, sha: str) -> str:
-    """`owner/name@<sha7>:<path>` — the convention every layer uses in errors (loader.py)."""
-    return f"{repo}@{sha[:7]}:{path}"

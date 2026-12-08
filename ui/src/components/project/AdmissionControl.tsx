@@ -6,7 +6,7 @@
 
 import { useNavigate } from "react-router-dom";
 import { useSetProjectActive } from "../../api/queries";
-import type { ProjectDetail } from "../../api/types";
+import type { ProjectDetail } from "../../api/types/projects";
 import { activateButtonState } from "../configuration/activateButton";
 import { blockingRows, sectionForKey } from "../configuration/readiness";
 import { Button, ConfirmPopup, ErrorMessage, useActionFeedback } from "../ui";

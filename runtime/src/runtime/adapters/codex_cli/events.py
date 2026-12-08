@@ -18,6 +18,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from runtime.adapters._cli.session_signals import json_int
 from runtime.adapters.codex_cli.cli import (
     EVENT_ERROR,
     EVENT_ITEM,
@@ -138,10 +139,6 @@ CodexEvent = (
 )
 
 
-def _int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def _str(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
@@ -190,10 +187,10 @@ def parse_payload(payload: Any) -> CodexEvent | None:
         usage = payload.get(EVENT_USAGE)
         usage = usage if isinstance(usage, dict) else {}
         return TurnCompleted(
-            input_tokens=_int(usage.get(USAGE_INPUT)),
-            cached_input_tokens=_int(usage.get(USAGE_CACHED_INPUT)),
-            cache_write_input_tokens=_int(usage.get(USAGE_CACHE_WRITE_INPUT)),
-            output_tokens=_int(usage.get(USAGE_OUTPUT)),
+            input_tokens=json_int(usage.get(USAGE_INPUT)),
+            cached_input_tokens=json_int(usage.get(USAGE_CACHED_INPUT)),
+            cache_write_input_tokens=json_int(usage.get(USAGE_CACHE_WRITE_INPUT)),
+            output_tokens=json_int(usage.get(USAGE_OUTPUT)),
         )
     return None
 
@@ -205,7 +202,7 @@ def _parse_item(item: dict[str, Any], *, completed: bool) -> CodexEvent | None:
             item_id=_str(item.get(ITEM_ID)),
             command=_str(item.get(ITEM_COMMAND)),
             aggregated_output=_str(item.get(ITEM_AGGREGATED_OUTPUT)),
-            exit_code=_int(item.get(ITEM_EXIT_CODE)),
+            exit_code=json_int(item.get(ITEM_EXIT_CODE)),
             status=_str(item.get(ITEM_STATUS)),
             completed=completed,
         )

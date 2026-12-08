@@ -73,7 +73,6 @@ from orchestrator.factorial.registry import latest_process_versions
 from orchestrator.github import IssueState, StateSource, list_issues
 from orchestrator.github.client import GitHubClient, is_rate_limited
 from orchestrator.github.state import SeededIssue
-from orchestrator.gitlab.client import GitLabClient
 from orchestrator.predicates import EvalContext, Evaluation, evaluate, failures, needs
 from orchestrator.worker.context import ReconcileDeps
 from orchestrator.worker.selection import (
@@ -90,14 +89,12 @@ __all__ = [
     "CandidateSource",
     "EntryPlan",
     "GitHubCandidates",
-    "GitLabCandidates",
     "InMemoryCandidates",
     "Lane",
     "NoLane",
     "Pending",
     "PendingReason",
     "admit_all",
-    "admit_gitlab_all",
     "admit_issue",
     "admit_project",
     "entry_plan",
@@ -176,18 +173,6 @@ class GitHubCandidates:
 
     async def open_issues(self, repo: str) -> Sequence[IssueState]:
         return await list_issues(self.client, repo, state="open", listing="admission")
-
-
-@dataclass(frozen=True, slots=True)
-class GitLabCandidates:
-    """Open issues on a GitLab project. Never used for a GitHub ticket source."""
-
-    client: GitLabClient
-
-    async def open_issues(self, repo: str) -> Sequence[IssueState]:
-        from orchestrator.gitlab.observer import list_issues as gitlab_list_issues
-
-        return await gitlab_list_issues(self.client, repo, state="opened")
 
 
 async def admit_project(
@@ -697,13 +682,6 @@ async def admit_all(
     tracker's own listing.
     """
     return await _admit_active(scope, deps, candidates)
-
-
-async def admit_gitlab_all(
-    scope: SessionScope, deps: ReconcileDeps | None = None
-) -> Sequence[Ticket]:
-    """One pass over every tracker. Kept so existing tests still have this name."""
-    return await admit_all(scope, deps or ReconcileDeps())
 
 
 def _active() -> Select[tuple[Project, TicketSource]]:

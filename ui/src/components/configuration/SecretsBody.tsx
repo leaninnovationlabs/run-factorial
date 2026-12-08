@@ -11,7 +11,7 @@
 
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { ApiError } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { useCan } from "../../api/organizationQueries";
 import { useDeleteSecret, usePatchSecretDelivery, usePutSecret } from "../../api/queries";
 import type {
@@ -20,7 +20,7 @@ import type {
   SandboxDelivery,
   SecretDelivery,
   SecretDeliveryWrite,
-} from "../../api/types";
+} from "../../api/types/projects";
 import { forgeHost } from "../../forge";
 import { NO_VALUE } from "../../format";
 import { configurationHref } from "../project/place";

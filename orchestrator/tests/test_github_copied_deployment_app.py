@@ -17,17 +17,13 @@ from orchestrator.api.readiness import access_item
 from orchestrator.forge.host import github_host
 from orchestrator.github import app_owner as owner_mod
 from orchestrator.github.app_owner import DeploymentAppOwner, deployment_app_owner
-from orchestrator.github.client import (
-    AppCredentialError,
-    AppNotInstalled,
-    GitHubClient,
-    NotTheAppOwners,
-)
+from orchestrator.github.client import GitHubClient
 from orchestrator.github.connection import (
     PRIVATE_KEY_SECRET,
     GitHubConnection,
     names_deployment_app,
 )
+from orchestrator.github.errors import AppCredentialError, AppNotInstalled, NotTheAppOwners
 from orchestrator.secrets import store
 from orchestrator.settings import GitHubAppSettings
 from tests.api_harness import build_app, client_for, make_settings, seed_project

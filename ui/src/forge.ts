@@ -4,7 +4,7 @@
  * GitHub or GitLab ticket source, else the Git source's `settings.forge`.
  */
 
-import type { TrackerDisplay } from "./api/types";
+import type { TrackerDisplay } from "./api/types/projects";
 
 export interface ForgeHost {
   kind: string;

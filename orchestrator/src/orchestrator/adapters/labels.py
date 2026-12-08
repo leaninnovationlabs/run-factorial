@@ -108,23 +108,25 @@ def step_from_label(label: str) -> str | None:
     return None
 
 
+_STATUS_LABELS = frozenset(
+    {LABEL_BLOCKED, LABEL_INTERRUPTED, LABEL_WAITING, LABEL_EXIT, LABEL_DONE}
+)
+
+
 def desired_status_labels(
     current: Iterable[str],
     *,
     step: str | None = None,
-    blocked: bool = False,
-    interrupted: bool = False,
-    waiting: bool = False,
-    exited: bool = False,
-    done: bool = False,
+    status: str | None = None,
 ) -> frozenset[str]:
     """The full label set to `PUT` on the issue.
 
-    Rules: exactly one `factorial:<step>` label when a step is given, plus `factorial:blocked` /
-    `factorial:interrupted` / `factorial:waiting` / `factorial:exit` / `factorial:done` when those
-    hold; every label this module recognises as its own is dropped, and every non-`factorial:`
-    label is preserved untouched — humans own those, and observing a human's label is not a
-    licence to delete it (design.md §2 decision 2).
+    Rules: exactly one `factorial:<step>` label when a step is given, plus at most one status label
+    from `_STATUS_LABELS` beside it. A status is never passed as the step: `factorial:interrupted`
+    in place of `factorial:build` would lose where a parked ticket stopped. Every label this module
+    recognises as its own is dropped, and every non-`factorial:` label is preserved untouched —
+    humans own those, and observing a human's label is not a licence to delete it (design.md §2
+    decision 2).
 
     Returned as a set, not a diff, because GitHub's set-labels call is a replacement: computing
     the whole desired set here is what makes the projection idempotent.
@@ -132,19 +134,8 @@ def desired_status_labels(
     kept = {label for label in current if not label.startswith(LABEL_PREFIXES)}
     if step is not None:
         kept.add(step_label(step))
-    if blocked:
-        kept.add(LABEL_BLOCKED)
-    if interrupted:
-        # A STATUS label beside the step label, exactly like `blocked` — not a step label itself.
-        # Without this flag the caller's only route is the generic `factorial:`-prefix branch, which
-        # reads "interrupted" as a step NAME and writes `factorial:interrupted` INSTEAD of
-        # `factorial:build`, losing the one thing a reader wants from a parked ticket: where it
-        # stopped.
-        kept.add(LABEL_INTERRUPTED)
-    if waiting:
-        kept.add(LABEL_WAITING)
-    if exited:
-        kept.add(LABEL_EXIT)
-    if done:
-        kept.add(LABEL_DONE)
+    if status is not None:
+        if status not in _STATUS_LABELS:
+            raise ValueError(f"not a status label: {status!r}")
+        kept.add(status)
     return frozenset(kept)

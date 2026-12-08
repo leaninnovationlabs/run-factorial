@@ -3,11 +3,9 @@ credential is stored for it; the API's credential route answers the lent key per
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
-from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
@@ -28,7 +26,6 @@ from orchestrator.db.models import (
     ChatTurn,
     ChatTurnStatus,
     ChatTurnTrigger,
-    Organization,
 )
 from orchestrator.mcp_server.chat.scope import ChatScope
 from orchestrator.plans import Credit, Unmetered
@@ -50,8 +47,8 @@ from tests.assistant_fakes import (
     enable_assistant,
     seed_conversation,
     sessions_of,
-    wipe_chat,
 )
+from tests.members import new_organization
 from tests.test_assistant_runner import OWNER, _claim, kinds, sent
 
 pytestmark = [
@@ -69,15 +66,8 @@ def _lending(settings: Settings) -> Settings:
     return settings
 
 
-async def _organization(session: AsyncSession) -> Organization:
-    organization = Organization(slug=f"org-{uuid4().hex[:12]}", name="Acme", updated_by="test")
-    session.add(organization)
-    await session.flush()
-    return organization
-
-
 async def test_credential_route_answers_managed_key(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     await svc.save_assistant_settings(async_session, organization.id, MANAGED, by="test")
     body = {"backend": "claude_sdk", "auth_mode": "managed"}
     path = f"/api/orgs/{organization.slug}/assistant/credential"
@@ -96,7 +86,7 @@ async def test_credential_route_answers_managed_key(async_session: AsyncSession)
 
 
 async def test_managed_mode_without_key_not_ready(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
 
     gone = await svc.assistant_not_ready(
         async_session, organization.id, MANAGED, multi_org=True, managed_key=False
@@ -116,7 +106,7 @@ class _Spent(Unmetered):
 
 
 async def test_managed_turn_refused_when_exhausted(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     await svc.save_assistant_settings(async_session, organization.id, MANAGED, by="test")
     conversation = await seed_conversation(async_session, organization_id=organization.id)
 
@@ -142,7 +132,7 @@ class _NoAccess(Unmetered):
 
 
 async def test_managed_send_refused_without_access(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     await svc.save_assistant_settings(async_session, organization.id, MANAGED, by="test")
     conversation = await seed_conversation(async_session, organization_id=organization.id)
 
@@ -160,13 +150,6 @@ async def test_managed_send_refused_without_access(async_session: AsyncSession) 
 
     assert refused.value.code == "no_access"
     assert "no active trial or subscription" in refused.value.detail
-
-
-@pytest.fixture
-async def _chat(maker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
-    await wipe_chat(maker)
-    yield
-    await wipe_chat(maker)
 
 
 def _runner_deps(
@@ -193,7 +176,7 @@ async def _lent(_org: str, assistant: AssistantSettings) -> SecretStr | None:
     return LENT.anthropic_api_key
 
 
-@pytest.mark.usefixtures("_chat")
+@pytest.mark.usefixtures("clean_chat")
 async def test_managed_turn_stamps_model_key(maker: async_sessionmaker[AsyncSession]) -> None:
     backend = FakeBackend([TurnDone(stop=TurnStop.END)])
     await enable_assistant(maker)
@@ -220,7 +203,7 @@ async def test_managed_turn_stamps_model_key(maker: async_sessionmaker[AsyncSess
 async def _settled(maker: async_sessionmaker[AsyncSession], plans: Unmetered) -> int:
     """An approved proposal settled in a new organization that saved no settings."""
     async with maker() as session:
-        organization = await _organization(session)
+        organization = await new_organization(session)
         conversation = await seed_conversation(session, organization_id=organization.id)
         first = await enqueue_turn(session, conversation.id, trigger=ChatTurnTrigger.USER)
         assert first is not None
@@ -259,7 +242,7 @@ async def _settled(maker: async_sessionmaker[AsyncSession], plans: Unmetered) ->
     return conversation.id
 
 
-@pytest.mark.usefixtures("_chat")
+@pytest.mark.usefixtures("clean_chat")
 async def test_proposal_continuation_runs_on_the_managed_default(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -275,7 +258,7 @@ async def test_proposal_continuation_runs_on_the_managed_default(
     assert backend.specs[-1].credential.get_secret_value() == "sk-ant-lent"
 
 
-@pytest.mark.usefixtures("_chat")
+@pytest.mark.usefixtures("clean_chat")
 async def test_no_continuation_without_access(maker: async_sessionmaker[AsyncSession]) -> None:
     conversation_id = await _settled(maker, _NoAccess())
 
@@ -293,13 +276,13 @@ async def test_no_continuation_without_access(maker: async_sessionmaker[AsyncSes
     assert "no active trial or subscription" in notices[-1].payload["text"]
 
 
-@pytest.mark.usefixtures("_chat")
+@pytest.mark.usefixtures("clean_chat")
 async def test_default_turn_runs_managed_without_the_key_in_this_process(
     maker: async_sessionmaker[AsyncSession],
 ) -> None:
     # In the image the assistant process's settings never hold the lent key; the API's does.
     async with maker() as session:
-        organization = await _organization(session)
+        organization = await new_organization(session)
         conversation = await seed_conversation(session, organization_id=organization.id)
         await session.commit()
     turn = await sent(maker, conversation_id=conversation.id)
@@ -315,7 +298,7 @@ async def test_default_turn_runs_managed_without_the_key_in_this_process(
 
 
 async def test_credential_route_refuses_managed_without_key(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     path = f"/api/orgs/{organization.slug}/assistant/credential"
     async with client_for(build_app(make_settings(), async_session)) as client:
         refused = await client.post(
@@ -329,7 +312,7 @@ async def test_credential_route_refuses_managed_without_key(async_session: Async
 
 
 async def test_default_is_managed_without_stored_credential(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
 
     lent = await svc.load_assistant_settings(async_session, organization.id, managed_key=True)
     plain = await svc.load_assistant_settings(async_session, organization.id, managed_key=False)
@@ -339,7 +322,7 @@ async def test_default_is_managed_without_stored_credential(async_session: Async
 
 
 async def test_stored_credential_keeps_backend(async_session: AsyncSession) -> None:
-    organization = await _organization(async_session)
+    organization = await new_organization(async_session)
     codex = AssistantSettings(backend="codex_cli", auth_mode="api_key", model="gpt-5.3-codex")
     await svc.save_assistant_settings(async_session, organization.id, codex, by="test")
     await svc.set_assistant_credential(

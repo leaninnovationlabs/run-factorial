@@ -8,7 +8,8 @@ import {
   useTicketIssue,
   useUnblockTicket,
 } from "../../api/queries";
-import type { RequestResult, TicketDetail, TrackerDisplay } from "../../api/types";
+import type { TrackerDisplay } from "../../api/types/projects";
+import type { RequestResult, TicketDetail } from "../../api/types/tickets";
 import { type ForgeHost, forgeName } from "../../forge";
 import type { TicketCondition } from "../../status";
 import { ticketLabel } from "../../ticketKey";

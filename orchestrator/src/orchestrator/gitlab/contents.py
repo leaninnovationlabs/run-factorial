@@ -6,7 +6,7 @@ import base64
 from collections.abc import Sequence
 from urllib.parse import quote
 
-from orchestrator.github.contents import (
+from orchestrator.forge.contents import (
     ComparedCommit,
     ComparedFile,
     Comparison,

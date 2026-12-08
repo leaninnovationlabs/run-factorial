@@ -6,13 +6,8 @@ import asyncio
 from collections.abc import Sequence
 from hashlib import sha1
 
-from orchestrator.github import (
-    ContentsNotFound,
-    DirEntry,
-    MergeProvenance,
-    RepoContents,
-    TreeEntry,
-)
+from orchestrator.forge.contents import ContentsNotFound, DirEntry, MergeProvenance, TreeEntry
+from orchestrator.github import RepoContents
 from tests.paths import SAMPLE
 
 REPO = "acme/widgets"

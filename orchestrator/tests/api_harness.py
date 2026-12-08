@@ -52,6 +52,7 @@ from orchestrator.db.models import (
     ChatTurnTrigger,
     CostSource,
     EnteredBy,
+    Event,
     McpAccess,
     McpMintedVia,
     McpToken,
@@ -90,6 +91,7 @@ from orchestrator.settings import (
     E2bSettings,
     GitLabSettings,
     ManagedSandbox,
+    MultiOrgSettings,
     RuntimeSettings,
     Settings,
 )
@@ -118,12 +120,13 @@ def make_settings(
     gitlab: GitLabSettings | None = None,
     managed: ManagedSandbox | None = None,
     allowed_egress: Sequence[str] = (),
+    multi_org: bool | None = None,
 ) -> Settings:
     """`managed` narrows the offers to the sandbox ones, which a managed key requires."""
     offered = sorted(ALL_OFFERS)
     if managed is not None:
         offered = [offer for offer in offered if offer.endswith("@e2b")]
-    return Settings(
+    settings = Settings(
         database_url="postgresql+asyncpg://unused:unused@localhost:1/unused",
         api_token=SecretStr(api_token),
         gitlab=gitlab if gitlab is not None else GitLabSettings(),
@@ -138,6 +141,9 @@ def make_settings(
         # Every assistant sign-in too, for the same reason; the default is the two API keys.
         assistant=AssistantProcessSettings(offered=sorted(ALL_ASSISTANT_OFFERS)),
     )
+    if multi_org is not None:
+        settings.multi_org = MultiOrgSettings(enabled=multi_org)
+    return settings
 
 
 async def no_github(project: Project) -> ApiGitHub | None:
@@ -664,3 +670,15 @@ async def eventually(check: Callable[[], Awaitable[bool]], *, within: float = 5.
             return
         await asyncio.sleep(0.02)
     raise AssertionError("condition not met in time")
+
+
+async def ticket_events(session: AsyncSession, ticket_id: int) -> list[Event]:
+    return list(
+        (
+            await session.execute(
+                select(Event).where(Event.ticket_id == ticket_id).order_by(Event.id)
+            )
+        )
+        .scalars()
+        .all()
+    )

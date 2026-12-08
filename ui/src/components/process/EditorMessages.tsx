@@ -1,13 +1,11 @@
 import type { ReactNode } from "react";
-import { ApiError } from "../../api/client";
-import type { ConfigCommitResult, DraftCheck, SelectedFile } from "../../api/types";
-import { errorDetails, errorHint, errorText, shortSha } from "../../format";
+import { ApiError } from "../../api/http";
+import type { ConfigCommitResult, DraftCheck, SelectedFile } from "../../api/types/config";
+import { errorDetails, errorHint, errorText, plural, shortSha } from "../../format";
 import { asSentence } from "../activity/words";
 import { Code, ErrorDetails, type FlagInput, Lozenge, type MessageAction, ServerText } from "../ui";
 import { stubbedManifests } from "./commitGate";
-
-const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
-const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+import { fileName } from "./explorer/tree";
 
 /** A row at the top of the validation issues: something the commit has to say that is not a
  *  problem in a file, often with the way to act on it. It is drawn as a problem is, in one row,
@@ -257,6 +255,6 @@ export function validFlag(check: DraftCheck | undefined): FlagInput | null {
   return {
     appearance: "success",
     title: "The whole config is valid",
-    description: `A commit would write ${count(check.would_write.length, "file")} and delete ${check.would_delete.length}.`,
+    description: `A commit would write ${plural(check.would_write.length, "file")} and delete ${check.would_delete.length}.`,
   };
 }

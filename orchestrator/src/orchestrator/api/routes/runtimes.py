@@ -32,6 +32,7 @@ from orchestrator.api import device_login
 from orchestrator.api.access import SIGNED_IN, CallerDep, needs
 from orchestrator.api.bindings import process_bindings
 from orchestrator.api.deps import (
+    NO_STORE,
     LoginRunnerDep,
     LoginSessionsDep,
     OrganizationDep,
@@ -41,11 +42,11 @@ from orchestrator.api.deps import (
 )
 from orchestrator.api.guards import NoEchoRoute, refuse_bad_name
 from orchestrator.api.runtimes_probe import TIMEOUT_SECONDS, ProbeResult, probe, probe_e2b
-from orchestrator.api.schemas import (
+from orchestrator.api.schemas.admin import ForgeDisplayOut
+from orchestrator.api.schemas.runtimes import (
     AuthFailureOut,
     CredentialCheckOut,
     CredentialTestOut,
-    ForgeDisplayOut,
     ManagedDefaultOut,
     RuntimeCheckIn,
     RuntimeCheckOut,
@@ -573,7 +574,7 @@ async def check_runtime(
     Nothing is stored, recorded or logged, and the answer is fixed sentences, as
     `check_credential`'s is. On the Factorial Managed Key only the model key is tested: the
     pool's key is not probed for a caller, and its builds are not listed to one."""
-    response.headers["Cache-Control"] = "no-store"
+    response.headers.update(NO_STORE)
     valid, isolation, values = _offered_details_and_keys(
         settings, organization, payload.type, payload.details, payload.credentials
     )

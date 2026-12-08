@@ -6,7 +6,7 @@ import type {
   StepSegment,
   StepTime,
   TicketSpend,
-} from "../../api/types";
+} from "../../api/types/tickets";
 
 export const PROJECT_ID = 9041;
 

@@ -2,15 +2,17 @@
 
 `HostRunState` is either host adapter's run state: `SessionFields`, the session's block, and the
 run's own. A resumed segment reports only itself, so `add` carries the earlier segments' figures.
+It also holds the segment, stop and park-reason helpers both substrates share.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -29,13 +31,17 @@ __all__ = [
     "LOG_FILE",
     "STATE_FILE",
     "HostRunState",
+    "Segmented",
     "SessionFields",
     "add",
+    "begin_segment",
     "drop_retired",
     "finalise",
     "log_lines",
     "merge_warnings",
+    "parked_reasons",
     "read_state",
+    "requested",
     "write_state",
 ]
 
@@ -45,6 +51,58 @@ LOG_FILE: Final = "stdout.jsonl"
 #: A host state file's keys from before every run was a session, and the deadline and pid it
 #: recorded and never read.
 _RETIRED_KEYS: Final = frozenset({"interactive", "deadline", "pid"})
+
+
+class Segmented(Protocol):
+    """The session fields `begin_segment` and `requested` touch, on either substrate's state."""
+
+    segments: int
+    segment_turn: bool
+    offset: int
+    segment_start: int
+    log_read: int
+    segment_log_start: int
+    cost_base: CostState | None
+    cost_seen: CostState | None
+    usage_base: RunUsage | None
+    live_usage: RunUsage | None
+    transcript_version: int | None
+    signals: SessionSignals
+    stopping: RunStatus | None
+    park_reason: ParkReason | None
+
+
+def begin_segment(state: Segmented, *, turn: bool, version: int) -> None:
+    """A launch of the session's CLI: its translator, at `version`, starts where the mirrors and
+    the log stand, and its cost from the running total."""
+    state.segments += 1
+    state.segment_turn = turn
+    state.segment_start = state.offset
+    state.segment_log_start = state.log_read
+    state.cost_base = state.cost_seen
+    state.usage_base = state.live_usage
+    state.transcript_version = version
+    state.signals.start_segment(turn=turn)
+
+
+def requested(state: Segmented, parked: Mapping[ParkReason, str]) -> tuple[RunStatus, str]:
+    """The outcome and the reason a stop someone asked for ends the run with."""
+    if state.stopping is not RunStatus.INTERRUPTED:
+        return RunStatus.CANCELLED, "cancelled by the operator"
+    return RunStatus.INTERRUPTED, parked[state.park_reason or ParkReason.USER]
+
+
+def parked_reasons(kept: str) -> Mapping[ParkReason, str]:
+    """`status()`'s reason for a run parked for each `ParkReason`; `kept` names what the substrate
+    keeps."""
+    tail = f"Its {kept} is kept for a resume."
+    return {
+        ParkReason.USER: f"Interrupted by a person. {tail}",
+        ParkReason.IDLE: f"Paused while it waits for a person. {tail}",
+        ParkReason.ROLLOVER: f"Paused to renew its token. {tail}",
+        ParkReason.CEILING: f"Paused at its session time limit. {tail}",
+        ParkReason.EXITED: f"Quit from its terminal. {tail}",
+    }
 
 
 def drop_retired(data: Any, keys: frozenset[str]) -> Any:

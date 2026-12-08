@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from orchestrator.github.media import ItemRef
+from orchestrator.forge.media import ItemRef
 from orchestrator.worker.attachments import TextItem, attachment_details, resolve_attachments
 from tests.reconcile_world import PNG_BYTES, FakeMedia
 

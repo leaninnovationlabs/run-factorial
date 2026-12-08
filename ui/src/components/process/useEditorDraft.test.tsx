@@ -8,10 +8,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { ApiError, api } from "../../api/client";
+import { api } from "../../api/client";
+import { ApiError } from "../../api/http";
 import { keys } from "../../api/keys";
 import { holding } from "../../api/organization.fixture";
-import type { EditorDraftPayload, ProjectDetail } from "../../api/types";
+import type { EditorDraftPayload } from "../../api/types/assistant";
+import type { ProjectDetail } from "../../api/types/projects";
 import { byText, click, type Mounted, mount, settle } from "../../testDom";
 import { readBundleDraft } from "./explorer/bundleDraft";
 import { readRepoEdits } from "./explorer/repoEdits";

@@ -158,7 +158,7 @@ async def _gate_step(tick: _Tick, step: GateStep) -> None:
             reviewed_step=request.details.get("reviewed_step"),
         )
 
-    # Resolve-first: every verdict below is read off `_find_pr`'s ONE pick, never existentially
+    # Resolve-first: every verdict below is read off `find_pr`'s ONE pick, never existentially
     # over all glob matches. Asking `pr_approved` through `evaluate()` instead disagreed with the
     # pick two ways: a human who approves AND merges between polls left the gate wedged in
     # WAITING_GATE forever (the predicate is open-only, and neither rejection arm accepts a merged

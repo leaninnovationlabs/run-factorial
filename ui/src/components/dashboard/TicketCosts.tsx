@@ -1,8 +1,8 @@
 import { Link } from "react-router-dom";
-import type { ProjectDashboard } from "../../api/types";
+import type { ProjectDashboard } from "../../api/types/tickets";
 import { formatCompactCount, formatCost, plural } from "../../format";
 import { BarList, type BarRow, Legend, LinkButton, Panel, statusFacts } from "../ui";
-import { OUTCOME_LABELS, OUTCOMES, outcomeLook, outcomeOf } from "./outcome";
+import { OUTCOME_LABELS, OUTCOMES, outcomeLook, ticketOutcomeOf } from "./outcome";
 import { TicketLabel } from "./TicketLink";
 
 /** The costliest named ticket's spend: the axis of this list and of `StepCosts`, so their rows
@@ -40,7 +40,7 @@ export function TicketCosts({
     ),
     value: Number(ticket.cost_usd),
     text: formatCost(ticket.cost_usd, ticket.cost_estimated),
-    look: outcomeLook(outcomeOf(ticket.status)),
+    look: outcomeLook(ticketOutcomeOf(ticket.status)),
     detail: `${plural(ticket.attempts, "run")} · ${formatCompactCount(ticket.tokens)} tokens`,
   }));
   return (

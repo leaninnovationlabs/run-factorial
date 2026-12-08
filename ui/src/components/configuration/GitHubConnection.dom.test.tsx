@@ -10,9 +10,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { keys } from "../../api/keys";
 import { holding, MEMBER_PERMISSIONS } from "../../api/organization.fixture";
-import type { GitHubConnection, ProjectDetail } from "../../api/types";
+import type { GitHubConnection } from "../../api/types/config";
+import type { ProjectDetail } from "../../api/types/projects";
 import { choose, click, type Mounted, mount, settle, type } from "../../testDom";
-import { RepositorySetupBody } from "./ProjectConfig";
+import { RepositorySetupBody } from "./RepositorySetupBody";
 
 let view: Mounted | null = null;
 
