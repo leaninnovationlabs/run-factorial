@@ -199,44 +199,6 @@ export function Drawer({
   );
 }
 
-/**
- * Long free text — a run summary, a failure reason, a review comment. `link` is the GitHub target
- * the row it came from shows, repeated here as a real anchor: once this is open it is the only
- * thing being read, so the way out to GitHub belongs where the reader already is.
- */
-export function TextDrawer({
-  title,
-  subtitle,
-  body,
-  link,
-  onClose,
-}: {
-  title: ReactNode;
-  subtitle?: ReactNode;
-  body: string;
-  link?: { label: string; href: string | null };
-  onClose: () => void;
-}) {
-  return (
-    <Drawer title={title} subtitle={subtitle} onClose={onClose}>
-      {link?.href != null && (
-        <p className="mb-3">
-          <a
-            href={link.href}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1 text-body underline underline-offset-2"
-          >
-            {link.label}
-            <Icon glyph="link-external" size="small" />
-          </a>
-        </p>
-      )}
-      <p className="text-body leading-relaxed whitespace-pre-wrap text-default">{body}</p>
-    </Drawer>
-  );
-}
-
 const DIALOG_WIDTH = { small: "w-[25rem]", medium: "w-[37.5rem]", large: "w-[50rem]" } as const;
 
 /**

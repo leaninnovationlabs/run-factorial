@@ -798,7 +798,7 @@ async def _settle_exit(
     assert run.id is not None and run.runtime_run_id is not None
     seen = tick.deps.exits_seen
     # Before any adapter side effect: an unreadable verdict rolls the tick back.
-    met, unmet = await postconditions_met(tick, step, run)
+    met, unmet, _ = await postconditions_met(tick, step, run)
     # A finish the loop sent this stretch asked for this end, and on a host a finish that reaches
     # the ended run ends its park with HEAD detached: parked, it would resume on no branch.
     finishing = any(
@@ -965,7 +965,7 @@ async def _poll_session(
 
     # Before any adapter side effect: an unreadable verdict rolls the tick back, and a `finish()`
     # already sent is the one write a rollback cannot take back.
-    met, unmet = await postconditions_met(tick, step, run)
+    met, unmet, _ = await postconditions_met(tick, step, run)
     gateway_typed = await last_terminal_input(tick.session, run)
     typed = _last_typed(state, gateway_typed)
     if met:

@@ -17,8 +17,8 @@ import { useId, useRef, useState } from "react";
 import { plural } from "../../format";
 import { safeGet, safeSet } from "../../storage";
 import { ActionButton, Button, Code, cx, Icon, Pressable, ServerText } from "../ui";
+import { ResizeEdge } from "../ui/ResizeEdge";
 import type { Notice } from "./EditorMessages";
-import { PaneResizer } from "./explorer/PaneResizer";
 import { fileName } from "./explorer/tree";
 import { ofTone, type Problem, type ProblemTone } from "./problems";
 
@@ -92,7 +92,6 @@ export function ProblemsPanel({
   onFilter: (tone: ProblemTone) => void;
 }) {
   const listId = useId();
-  const list = useRef<HTMLElement>(null);
   // Written when a drag or a key settles it, not on every move, as the explorer's width is.
   const [height, setHeight] = useState(readListHeight);
   const kept = useRef(height);
@@ -105,30 +104,33 @@ export function ProblemsPanel({
   const rows = ofTone(problems, filter);
   const shownNotices = filter ? notices.filter((n) => n.appearance === filter) : notices;
   return (
-    <div className={cx("shrink-0", !open && "border-t border-default")}>
+    <div className={cx("relative shrink-0", !open && "border-t border-default")}>
       {open && (
-        <PaneResizer
+        <ResizeEdge
+          side="top"
           label="Resize the validation issues"
-          orientation="horizontal"
-          size={clampHeight(height)}
+          value={clampHeight(height)}
           min={MIN_LIST_HEIGHT}
           max={maxListHeight()}
-          edge={() => list.current?.getBoundingClientRect().bottom ?? 0}
-          onResize={(next) => {
+          onChange={(next, done) => {
             kept.current = clampHeight(next);
             setHeight(kept.current);
+            if (done) safeSet(HEIGHT_KEY, String(kept.current));
           }}
-          onDone={() => safeSet(HEIGHT_KEY, String(kept.current))}
+          onReset={() => {
+            kept.current = DEFAULT_LIST_HEIGHT;
+            setHeight(kept.current);
+            safeSet(HEIGHT_KEY, String(kept.current));
+          }}
         />
       )}
       {open && (
         <section
-          ref={list}
           id={listId}
           aria-label="Validation issues"
           // The stored height, kept inside a smaller window than the one it was chosen in.
           style={{ height: clampHeight(height) }}
-          className="space-y-1 overflow-y-auto border-b border-default px-4 py-3"
+          className="space-y-1 overflow-y-auto border-t border-b border-default px-4 py-3"
         >
           {shownNotices.map((notice) => (
             <NoticeRow key={notice.key} notice={notice} />

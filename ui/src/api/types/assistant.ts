@@ -20,7 +20,6 @@ export interface AssistantSettings {
   effort: "low" | "medium" | "high";
   turn_budget_usd: string;
   max_steps: number;
-  daily_budget_usd: string;
   /** Everyone's spend together in one day; null sets no cap. */
   organization_daily_budget_usd: string | null;
   bedrock_region: string;

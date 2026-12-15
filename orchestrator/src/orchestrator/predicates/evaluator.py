@@ -30,6 +30,7 @@ __all__ = [
     "ReviewFacts",
     "UnknownPredicateError",
     "Unmet",
+    "checks_of",
     "evaluate",
     "failures",
     "needs",
@@ -77,6 +78,8 @@ class Evaluation:
     need: str = ""
     #: An `any`: its children are alternatives, so one unmet `need` says what is missing.
     alternatives: bool = False
+    #: A predicate leaf's call as evaluated, its arguments expanded (`render_call`).
+    call: str = ""
 
 
 def _verdict(value: bool) -> str:
@@ -123,10 +126,12 @@ async def _evaluate_call(call: PredicateCall, ctx: EvalContext) -> Evaluation:
             f"no implementation for predicate {call.name!r}, although config validation accepted it"
         )
     value = await predicate(ctx, *args)
+    rendered = render_call(call.name, args)
     return Evaluation(
         value=value,
-        reason=f"{render_call(call.name, args)} = {_verdict(value)}",
+        reason=f"{rendered} = {_verdict(value)}",
         need=describe(call, ctx.values),
+        call=rendered,
     )
 
 
@@ -160,6 +165,37 @@ async def _evaluate_any(
     return Evaluation(
         False, f"any = false: none of {len(evaluated)} condition(s) held", tuple(evaluated)
     )
+
+
+def checks_of(
+    condition: Condition,
+    evaluation: Evaluation | None,
+    values: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """One `{"call", "holds"}` per predicate call, in `iter_calls` order. A call the short-circuit
+    never reached holds None. Under a `not`, `holds` is the call's own value, not the negation.
+    `values` expands the calls never evaluated, as `_evaluate_call` would have."""
+    match condition:
+        case PredicateCall():
+            if evaluation is not None:
+                return [{"call": evaluation.call, "holds": evaluation.value}]
+            args = tuple(expand(arg, values or {}) for arg in condition.args)
+            return [{"call": render_call(condition.name, args), "holds": None}]
+        case AllOf() | AnyOf():
+            children = condition.all_of if isinstance(condition, AllOf) else condition.any_of
+            evaluated = () if evaluation is None else evaluation.children
+            return [
+                check
+                for index, child in enumerate(children)
+                for check in checks_of(
+                    child, evaluated[index] if index < len(evaluated) else None, values
+                )
+            ]
+        case Not():
+            inner = evaluation.children[0] if evaluation and evaluation.children else None
+            return checks_of(condition.not_, inner, values)
+        case _:  # pragma: no cover - the union is closed
+            assert_never(condition)
 
 
 def failures(evaluation: Evaluation) -> tuple[str, ...]:

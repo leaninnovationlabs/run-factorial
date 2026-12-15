@@ -492,6 +492,7 @@
    one of them mattered more. */
 /* A `fieldset`, for its grouping, so its user-agent box is reset. */
 .factory-board__bar {
+  container-type: inline-size;
   display: flex;
   flex: 1 1 auto;
   gap: 0.4rem;
@@ -927,6 +928,20 @@
    the totals and the key share a line, the four buttons take the next two, two by two — and the
    list goes under the board instead of beside it, each frame keeping its own scroll. The window
    alone decides where anything goes, so the no-move rule still holds. */
+/* The page beside the nav and the dock is often far narrower than the window, so a tile follows
+   the bar's own width: below this, a name and two figures overlap side by side. */
+@container (max-width: 46rem) {
+  .factory-board__mode {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.2rem;
+  }
+
+  .factory-board__mode-figures {
+    justify-content: start;
+  }
+}
+
 @media (max-width: 47.9375rem) {
   .factory-board__instruments {
     flex-wrap: wrap;

@@ -11,7 +11,7 @@ import logging
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -638,8 +638,13 @@ async def _advance(
     outcome: Outcome | None,
     *,
     extra: Mapping[str, str],
+    checks: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
-    """Complete `run` and move the ticket on to `step.next`."""
-    await tick.emit(EventType.STEP_COMPLETED, run=run, step=step.name, attempt=run.attempt)
+    """Complete `run` and move the ticket on to `step.next`. `checks`, when given, is the
+    acceptance verdict's per-call record."""
+    recorded = {} if checks is None else {"checks": [dict(check) for check in checks]}
+    await tick.emit(
+        EventType.STEP_COMPLETED, run=run, step=step.name, attempt=run.attempt, **recorded
+    )
     _apply_outcome(tick, outcome, extra=extra)
     await _move_to(tick, step.next, from_step=step.name, reason="next")

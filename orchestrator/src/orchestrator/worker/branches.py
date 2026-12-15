@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.config import AgentStep, expand
 from orchestrator.db.models import Artifact, ArtifactDirection, Event, StepRun, StepRunStatus
@@ -69,14 +70,16 @@ def exact(template: str, values: Mapping[str, str], slug: str | None) -> str | N
     return expand(template, literal)
 
 
-async def run_slug(tick: _Tick, step: AgentStep, run: StepRun) -> str | None:
+async def run_slug(
+    session: AsyncSession, values: Mapping[str, str], step: AgentStep, run: StepRun
+) -> str | None:
     """The slug this run delivered under its own `workspace.branch`, from its artifact rows; None
     unless it named exactly one. The run's own answer, never the ticket-wide `{slug}`: a rework
     that chose a new slug must not be shown the old attempt's files."""
-    shape = _slug_shape(step.workspace.branch, tick.values)
+    shape = _slug_shape(step.workspace.branch, values)
     if shape is None:
         return None
-    locators = await tick.session.scalars(
+    locators = await session.scalars(
         select(Artifact.locator).where(
             Artifact.step_run_id == run.id,
             Artifact.direction == ArtifactDirection.OUTPUT,

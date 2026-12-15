@@ -1,4 +1,12 @@
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type Ref,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import { useCompletionAnswer, useRequestCompletion } from "../../api/queries";
 import type { CompletionResult } from "../../api/types/requests";
 import {
@@ -35,12 +43,17 @@ export function ForceComplete({
   next,
   prOpen,
   onOpenChange,
-}: ForceCompleteProps) {
+  handle,
+}: ForceCompleteProps & {
+  /** Drawn with no button: a menu item that offers it opens the dialog through this. */
+  handle?: Ref<{ open: () => void }>;
+}) {
   const [open, setOpen] = useState(false);
   const setOpenTo = (isOpen: boolean) => {
     setOpen(isOpen);
     onOpenChange?.(isOpen);
   };
+  useImperativeHandle(handle, () => ({ open: () => setOpenTo(true) }));
   // Released on unmount too, or a page that outlives this button keeps holding its offer.
   const release = useRef<(() => void) | null>(null);
   release.current = open && onOpenChange ? () => onOpenChange(false) : null;
@@ -61,7 +74,7 @@ export function ForceComplete({
     <>
       {/* The reason on hover and focus, not beside the button as `disabledReason` writes it: the
           step header is already crowded at phone width. */}
-      {withheld ? (
+      {handle ? null : withheld ? (
         <>
           <Tooltip content={withheld}>{button}</Tooltip>
           <VisuallyHidden id={reasonId}>{withheld}</VisuallyHidden>

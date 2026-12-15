@@ -6,7 +6,7 @@
  * still goes to whatever is open over it.
  *
  * Its size is the reader's: dragged by the top-left corner, the top edge or the left edge, or
- * one of three in `ViewOptions`, which is the keyboard's way to the same thing. It never leaves
+ * one of three in its header's More menu (`WINDOW_SIZES`), which is the keyboard's way to the same thing. It never leaves
  * the browser window, whatever was saved.
  *
  * See-through lets the page show through it: a press of the eye turns it on or off, and a press

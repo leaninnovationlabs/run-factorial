@@ -144,9 +144,8 @@ async def _moved(tick: _Tick, step: AgentStep, run: StepRun, kind: EventType) ->
             exc_info=True,
         )
         return False
-    found = named_branches(
-        branches, step.workspace.branch, tick.values, await run_slug(tick, step, run)
-    )
+    slug = await run_slug(tick.session, tick.values, step, run)
+    found = named_branches(branches, step.workspace.branch, tick.values, slug)
     if len(found) != 1:
         return False
     (branch,) = found
@@ -193,7 +192,7 @@ async def _contents(tick: _Tick):
 async def _look_up(tick: _Tick, step: AgentStep, run: StepRun) -> dict[str, Any]:
     trees, compare = await _contents(tick)
     repo = tick.project.github_repo
-    slug = await run_slug(tick, step, run)
+    slug = await run_slug(tick.session, tick.values, step, run)
     branches = await tick.source.branches()
 
     found = named_branches(branches, step.workspace.branch, tick.values, slug)
@@ -310,7 +309,10 @@ def _entry(
     else:
         blob, size = (prior or {}).get("blob"), None
     changed = True if compared is not None else (None if cut_off else False)
-    return {"path": path, "blob": blob, "size": size, "changed": changed}
+    entry: dict[str, Any] = {"path": path, "blob": blob, "size": size, "changed": changed}
+    if compared is not None:
+        entry["additions"], entry["deletions"] = compared.additions, compared.deletions
+    return entry
 
 
 async def _earlier_files(tick: _Tick, run: StepRun, branch: str) -> list[Mapping[str, Any]]:

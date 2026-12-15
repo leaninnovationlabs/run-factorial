@@ -189,38 +189,6 @@ async def test_second_send_while_live_is_409(
     assert (await send(client, auth, conversation, "after it ended"))[0] == 202
 
 
-async def test_send_over_the_daily_budget_is_429(
-    client: AsyncClient,
-    auth: dict[str, str],
-    enabled_assistant: AssistantSettings,
-    maker: async_sessionmaker[AsyncSession],
-) -> None:
-    conversation = await new_conversation(client, auth)
-    async with maker() as session:
-        spent = await seed_turn(
-            session,
-            conversation,
-            status=ChatTurnStatus.DONE,
-            started_at=datetime.now(UTC),
-            cost_usd=Decimal("19.99"),
-        )
-        await session.commit()
-    assert enabled_assistant.daily_budget_usd == Decimal("20.00")
-    status, body = await send(client, auth, conversation)
-    assert status == 202
-    await set_status(maker, body["turn_id"], ChatTurnStatus.DONE)
-
-    async with maker() as session:
-        await session.execute(
-            update(ChatTurn).where(ChatTurn.id == spent.id).values(cost_usd=Decimal("20.00"))
-        )
-        await session.commit()
-    status, body = await send(client, auth, conversation)
-
-    assert (status, body["code"]) == (429, "daily_budget")
-    assert len(await turns_of(maker, conversation)) == 2
-
-
 async def seed_spend(
     maker: async_sessionmaker[AsyncSession], owner: str, cost: str, *, day: date | None = None
 ) -> None:
@@ -242,7 +210,7 @@ async def test_send_over_the_organization_s_daily_budget_is_429(
     maker: async_sessionmaker[AsyncSession],
     master_key: None,
 ) -> None:
-    """The sender's own spend is under the person's budget; everyone's together is not."""
+    """There is no budget per person: only everyone's spend together is capped."""
     await enable_assistant(maker, organization_daily_budget_usd="30.00")
     conversation = await new_conversation(client, auth)
     await seed_spend(maker, "someone-else@example.com", "15.00")
@@ -535,9 +503,10 @@ async def test_the_ready_answer_says_the_backend_takes_images(
 async def test_deleting_a_conversation_does_not_give_back_the_daily_budget(
     client: AsyncClient,
     auth: dict[str, str],
-    enabled_assistant: AssistantSettings,
     maker: async_sessionmaker[AsyncSession],
+    master_key: None,
 ) -> None:
+    await enable_assistant(maker, organization_daily_budget_usd="20.00")
     spent_in = await new_conversation(client, auth)
     async with maker() as session:
         await seed_turn(
@@ -545,7 +514,7 @@ async def test_deleting_a_conversation_does_not_give_back_the_daily_budget(
             spent_in,
             status=ChatTurnStatus.DONE,
             started_at=datetime.now(UTC),
-            cost_usd=enabled_assistant.daily_budget_usd,
+            cost_usd=Decimal("20.00"),
         )
         await session.commit()
     assert (await send(client, auth, spent_in))[1]["code"] == "daily_budget"

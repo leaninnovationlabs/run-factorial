@@ -653,7 +653,7 @@ async def test_a_saved_sign_in_that_is_no_longer_offered_keeps_working(
     """Existing servers keep the methods they already set up: the budget still changes, the
     token is still replaced, and the assistant still answers."""
     await save_saved(maker, SUBSCRIPTION)
-    body = SUBSCRIPTION.model_copy(update={"daily_budget_usd": Decimal("30.00")}).model_dump(
+    body = SUBSCRIPTION.model_copy(update={"turn_budget_usd": Decimal("30.00")}).model_dump(
         mode="json"
     )
     assert (await api_keys_only.put(URL, json=body, headers=auth | DASHBOARD)).status_code == 200
@@ -664,7 +664,7 @@ async def test_a_saved_sign_in_that_is_no_longer_offered_keeps_working(
     )
     assert stored.status_code == 204
     after = (await api_keys_only.get(URL, headers=auth)).json()
-    assert after["settings"]["daily_budget_usd"] == "30.00"
+    assert after["settings"]["turn_budget_usd"] == "30.00"
     assert after["ready_to_send"] is True
     removed = await api_keys_only.delete(
         slot("claude_sdk", "subscription"), headers=auth | DASHBOARD

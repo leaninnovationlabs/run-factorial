@@ -364,7 +364,20 @@ def issue_from_raw(raw: Mapping[str, Any], *, repo: str, listing: str) -> IssueS
         state=raw.get("state") or "open",
         labels=labels - {""},
         assignees=assignees,
+        author=_login(raw.get("user")),
+        created_at=_text(raw.get("created_at")),
+        updated_at=_text(raw.get("updated_at")),
+        comment_count=raw["comments"] if isinstance(raw.get("comments"), int) else None,
     )
+
+
+def _login(user: object) -> str | None:
+    login = user.get("login") if isinstance(user, dict) else None
+    return login if isinstance(login, str) else None
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 class RepoListings:
@@ -524,6 +537,10 @@ class GitHubStateSource(StateSource):
             state=issue.state,
             labels=labels - {""},
             assignees=assignees,
+            author=issue.user.login if issue.user else None,
+            created_at=issue.created_at.isoformat(),
+            updated_at=issue.updated_at.isoformat(),
+            comment_count=issue.comments,
         )
 
     async def _fetch_branches(self) -> tuple[BranchState, ...]:

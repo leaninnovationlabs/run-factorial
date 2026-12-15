@@ -165,6 +165,8 @@ async def load_assistant_settings(
         )
     ).scalar_one_or_none()
     if value is not None:
+        # The per-person daily budget was removed; documents saved before still carry it.
+        value.pop("daily_budget_usd", None)
         return AssistantSettings.model_validate(value)
     if managed_key and not await stored_credentials(session, organization_id):
         return AssistantSettings(
@@ -379,7 +381,7 @@ async def managed_credit_refused(
     now: datetime,
 ) -> str | None:
     """Why a turn on the managed key may not queue: the month's model credit is used. The daily
-    chat budgets still apply on top."""
+    budget, when the organization sets one, still applies on top."""
     if settings.auth_mode != MANAGED_MODE or model.anthropic_api_key is None:
         return None
     credit = await plans.credit_exhausted(session, organization_id, model, now=now)

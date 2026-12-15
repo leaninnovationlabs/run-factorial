@@ -1,0 +1,10 @@
+[
+  {"id": 101, "event": "commented", "created_at": "2026-12-01T09:00:00Z",
+   "user": {"login": "ada", "type": "User"}, "body": "<script>alert(1)</script> Please add dark mode."},
+  {"id": 102, "event": "labeled", "created_at": "2026-12-01T09:05:00Z",
+   "actor": {"login": "factorial-test[bot]", "type": "Bot"}, "label": {"name": "factorial:build"}},
+  {"id": 103, "event": "cross-referenced", "created_at": "2026-12-01T09:06:00Z",
+   "actor": {"login": "bob", "type": "User"}},
+  {"id": 104, "event": "renamed", "created_at": "2026-12-01T09:10:00Z",
+   "actor": {"login": "bob", "type": "User"}, "rename": {"from": "Dark mode", "to": "Add a dark mode"}}
+]

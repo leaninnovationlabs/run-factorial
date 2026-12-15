@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, useEffect } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { holding, MEMBER_PERMISSIONS } from "../../api/organization.fixture";
@@ -10,6 +11,8 @@ import { PROJECT_ID, project, readyRows } from "../../pages/project.fixture";
 import { byText, click, type Mounted, mount, press } from "../../testDom";
 import { ThemeProvider } from "../../theme";
 import { AssistantProvider } from "../assistant/AssistantProvider";
+import { LayoutWidthsProvider, useLayoutWidths } from "./LayoutWidths";
+import { NAV_WIDTH_KEY } from "./navWidth";
 import { routeFor } from "./routes";
 import { itemActive, SideNav } from "./SideNav";
 
@@ -71,6 +74,14 @@ function Where() {
   return <output data-where>{useLocation().pathname}</output>;
 }
 
+/** A docked column of the width the test names, as the shell's row would hold one. */
+let dock = 0;
+function DockReport() {
+  const { setDockShown } = useLayoutWidths();
+  useEffect(() => setDockShown(dock), [setDockShown]);
+  return null;
+}
+
 const where = () => document.querySelector("[data-where]")?.textContent;
 
 async function nav(
@@ -79,6 +90,7 @@ async function nav(
   onClose = () => {},
   onSignOut = () => {},
   seed: (qc: QueryClient) => void = () => {},
+  onCompactChange: ((compact: boolean) => void) | undefined = undefined,
 ) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Number.POSITIVE_INFINITY } },
@@ -98,12 +110,16 @@ async function nav(
         <MemoryRouter initialEntries={[path]}>
           <AssistantProvider>
             <Where />
-            <SideNav
-              mode={mode}
-              onClose={onClose}
-              sessionEmail="operator@example.com"
-              onSignOut={onSignOut}
-            />
+            <LayoutWidthsProvider mode={mode}>
+              <SideNav
+                mode={mode}
+                onClose={onClose}
+                sessionEmail="operator@example.com"
+                onSignOut={onSignOut}
+                onCompactChange={onCompactChange}
+              />
+              <DockReport />
+            </LayoutWidthsProvider>
           </AssistantProvider>
         </MemoryRouter>
       </QueryClientProvider>
@@ -275,7 +291,14 @@ describe("SideNav in the organization", () => {
     const root = await nav("/overview", "full", undefined, undefined, (qc) =>
       holding(qc, MEMBER_PERMISSIONS),
     );
-    expect(labels(root)).toEqual(["Overview", "Projects", "Assistant", "MCP access"]);
+    // Assistant settings holds the reader's own text size, so a member who may ask reaches it.
+    expect(labels(root)).toEqual([
+      "Overview",
+      "Projects",
+      "Assistant",
+      "MCP access",
+      "Assistant settings",
+    ]);
   });
 
   it("gives every reader its Usage and Billing pages only while the deployment bills", async () => {
@@ -389,10 +412,11 @@ describe("SideNav inside a project", () => {
     expect(root.querySelector("#nav-configuration-pages")).toBeNull();
   });
 
-  it("offers the assistant as a Drawer over the page, not a page of its own", async () => {
+  it("offers the assistant beside the page, not as a page of its own nor a dialog", async () => {
     const root = await nav(`/projects/${PROJECT_ID}`, "full", undefined, undefined, inProject());
     const assistant = byText(root, "button", "Assistant");
-    expect(assistant?.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(assistant).not.toBeNull();
+    expect(assistant?.getAttribute("aria-haspopup")).toBeNull();
     expect(links(root).some((link) => link.getAttribute("href") === "/assistant")).toBe(false);
   });
 
@@ -568,5 +592,66 @@ describe("SideNav inside a project", () => {
     });
     expect(byText(root, "a", "Tickets")?.getAttribute("aria-current")).toBe("page");
     expect(byText(root, "a", "Dashboard")?.getAttribute("href")).toBe(`/projects/${PROJECT_ID}`);
+  });
+});
+
+describe("the navigation's edge", () => {
+  const edge = () => document.querySelector<HTMLElement>('[aria-label="Resize navigation"]');
+  const navWidth = () => document.getElementById("side-nav")?.style.width;
+  const drag = async (to: number, from = 224) => {
+    const event = (type: string, x: number) =>
+      new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x });
+    await act(async () => edge()?.dispatchEvent(event("pointerdown", from)));
+    // The edge captures the pointer, so the drag's events arrive at it.
+    await act(async () => edge()?.dispatchEvent(event("pointermove", to)));
+    await act(async () => edge()?.dispatchEvent(event("pointerup", to)));
+  };
+  afterEach(() => {
+    dock = 0;
+    vi.unstubAllGlobals();
+  });
+
+  it("draws the full navigation at the stored width, under a separator that says so", async () => {
+    localStorage.setItem(NAV_WIDTH_KEY, "260");
+    await nav("/overview", "full");
+    expect(navWidth()).toBe("260px");
+    expect(edge()?.getAttribute("aria-label")).toBe("Resize navigation");
+    expect(edge()?.getAttribute("aria-valuenow")).toBe("260");
+  });
+
+  it("keeps a dragged width, and switches to compact when dragged under 120px", async () => {
+    const onCompactChange = vi.fn();
+    await nav("/overview", "full", undefined, undefined, undefined, onCompactChange);
+    await drag(300);
+    expect(localStorage.getItem(NAV_WIDTH_KEY)).toBe("300");
+    expect(navWidth()).toBe("300px");
+    expect(onCompactChange).toHaveBeenLastCalledWith(false);
+    await drag(100, 300);
+    expect(onCompactChange).toHaveBeenLastCalledWith(true);
+    expect(localStorage.getItem(NAV_WIDTH_KEY)).toBe("300");
+  });
+
+  it("resets to 224 on a double-click", async () => {
+    localStorage.setItem(NAV_WIDTH_KEY, "260");
+    const onCompactChange = vi.fn();
+    await nav("/overview", "full", undefined, undefined, undefined, onCompactChange);
+    await act(async () => edge()?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    expect(navWidth()).toBe("224px");
+    expect(onCompactChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("stops where the page would drop below 640px beside the column", async () => {
+    vi.stubGlobal("innerWidth", 1440);
+    dock = 400;
+    await nav("/overview", "full");
+    await drag(900);
+    expect(navWidth()).toBe("320px");
+    await view?.unmount();
+    view = null;
+    localStorage.clear();
+    vi.stubGlobal("innerWidth", 1200);
+    await nav("/overview", "full");
+    await drag(900);
+    expect(navWidth()).toBe("180px");
   });
 });

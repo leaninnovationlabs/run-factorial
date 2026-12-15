@@ -87,7 +87,7 @@ export class FakeSocket {
 }
 
 /** What the fake emulator saw. `loads` counts imports of the mocked module: one only once a
- *  Terminal section has rendered. `parsing` holds each write's callback, which xterm would call
+ *  Terminal view has rendered. `parsing` holds each write's callback, which xterm would call
  *  once it had parsed those bytes; a test calls them when it chooses. */
 export const xterm: {
   loads: number;

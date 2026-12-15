@@ -192,6 +192,8 @@ export function FlowGraph({
   currentRunning = false,
   visitedIds,
   nodeTones,
+  currentTone,
+  markIds,
 }: {
   graph: ProcessGraph;
   selectedId?: string | null;
@@ -220,6 +222,11 @@ export function FlowGraph({
    * treatment. Absent entirely in schematic mode, where no ticket is being drawn.
    */
   nodeTones?: Record<string, NodeTone>;
+  /** The current node's fill by what it waits on, over its kind colour: `warning` a person,
+   *  `information` a running agent. */
+  currentTone?: "warning" | "information";
+  /** When given, only these nodes carry the tone's mark; a node outside it keeps its colour. */
+  markIds?: ReadonlySet<string>;
 }) {
   const markerId = useId().replace(/:/g, "");
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -337,9 +344,12 @@ export function FlowGraph({
                   past && !tone && "flow-node--past",
                   // Last, so a tone's fill wins over `--past`'s and over the kind colour beneath.
                   tone && `flow-node--tone-${tone}`,
+                  current && currentTone && `flow-node--now-${currentTone}`,
                 ),
               )}
-              {tone && node.kind !== "human_gate" && toneMark(x, y, half, tone)}
+              {markIds
+                ? markIds.has(node.id) && toneMark(x, y, half, "error")
+                : tone && node.kind !== "human_gate" && toneMark(x, y, half, tone)}
               <text
                 className="flow-small-label flow-node-label"
                 x={x}
@@ -389,6 +399,17 @@ export function FlowGraph({
                       onSelect?.(node.id);
                     }}
                   />
+                </foreignObject>
+              )}
+              {onSelect && muted && (
+                <foreignObject
+                  className="flow-node-hitbox"
+                  x={frame.x}
+                  y={frame.y}
+                  width={frame.width}
+                  height={frame.height}
+                >
+                  <span role="img" aria-label={`${node.label}, not reached yet`} />
                 </foreignObject>
               )}
             </g>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { TrackerDisplay } from "../../api/types/projects";
 import type { TimelineEntry } from "../../api/types/tickets";
 import { type ForgeHost, forgeName } from "../../forge";
@@ -12,8 +12,11 @@ import {
   ROLE_TEXT,
   TONE_ROLE,
 } from "../../status";
-import { cx, Icon, IconButton, InlineMessage, RelativeTime } from "../ui";
-import type { EventFacts, LongContent } from "./eventFacts/shared";
+import { capitalized } from "../../ticketKey";
+import { AssistantText } from "../assistant/items/AssistantText";
+import { cx, Disclosure, Icon, InlineMessage, RelativeTime } from "../ui";
+import { str } from "./details";
+import type { EventFacts } from "./eventFacts/shared";
 import { factsFor } from "./facts";
 import { type EventLink, type LinkPulse, linkFor, linkPulse } from "./links";
 import type { Held } from "./segments";
@@ -26,7 +29,7 @@ export function EventRow({
   held,
   current = false,
   cancelled,
-  onOpenText,
+  tidy = false,
 }: {
   entry: TimelineEntry;
   repo: string | null | undefined;
@@ -38,49 +41,88 @@ export function EventRow({
   current?: boolean;
   /** What overtook the attempt this row booked (`cancelledRetries`), which ends its countdown. */
   cancelled?: string;
-  onOpenText: (content: LongContent) => void;
+  /** The workspace's audit log: no branch chip, a branch named in the fact instead, a capital
+   *  first letter, no raw field or timestamp, and an agent's closing words not folded in. */
+  tidy?: boolean;
 }) {
   const booked = factsFor(entry, current, forge);
-  const facts: EventFacts = cancelled
+  const counted: EventFacts = cancelled
     ? { ...booked, primary: `Canceled: ${cancelled}`, dueAt: undefined, tone: "neutral" }
     : booked;
-  const link = linkFor(entry, repo, forge, tracker);
+  const facts = tidy ? tidied(counted, entry) : counted;
+  const found = linkFor(entry, repo, forge, tracker);
+  const link = tidy && found && found.label === str(entry.details.branch) ? null : found;
+  const [open, setOpen] = useState(false);
+  const longId = useId();
 
   return (
-    <li className="flex items-center gap-3 px-4 py-1.5 text-body">
-      <ToneMark tone={facts.tone} />
-      <span className={cx("shrink-0", facts.significant ? "text-default" : "text-subtle")}>
-        {facts.label}
-      </span>
-      {/* Always rendered, empty or not: it is the flexible column that holds every row's link
+    <li className="px-4 py-1.5 text-body">
+      <div className="flex items-center gap-3">
+        <ToneMark tone={facts.tone} />
+        <span className={cx("shrink-0", facts.significant ? "text-default" : "text-subtle")}>
+          {facts.label}
+        </span>
+        {facts.long && (
+          <Disclosure
+            controls={longId}
+            open={open}
+            onToggle={() => setOpen((was) => !was)}
+            label={facts.long.title}
+            className="-ml-2 shrink-0"
+          />
+        )}
+        {/* Always rendered, empty or not: it is the flexible column that holds every row's link
           and timestamp at the same margin, and a row with no fact of its own to print (a bare
           rejection, say) would otherwise pull its link left to sit against the label. */}
-      <span
-        className={cx("min-w-0 flex-1 truncate text-body-sm", ROLE_TEXT[TONE_ROLE[facts.tone]])}
-      >
-        {facts.dueAt ? <RetryDue at={facts.dueAt} /> : facts.primary}
-      </span>
-      {link && (
-        <RowLink
-          link={link}
-          host={forgeName(forge)}
-          tone={facts.tone}
-          pulse={linkPulse(held, facts.significant)}
-        />
-      )}
+        <span
+          className={cx("min-w-0 flex-1 truncate text-body-sm", ROLE_TEXT[TONE_ROLE[facts.tone]])}
+        >
+          {/* A row with a long text says what it is in that text; its preview would repeat it, and
+            the tone mark already says whether it worked. */}
+          {facts.long ? null : facts.dueAt ? <RetryDue at={facts.dueAt} /> : facts.primary}
+        </span>
+        {link && (
+          <RowLink
+            link={link}
+            host={forgeName(forge)}
+            tone={facts.tone}
+            pulse={linkPulse(held, facts.significant)}
+          />
+        )}
+        <span className="ml-auto shrink-0 text-body-sm text-subtlest tabular-nums">
+          <RelativeTime iso={entry.created_at} />
+        </span>
+      </div>
       {facts.long && (
-        <IconButton
-          icon="maximize"
-          label={`Read ${facts.long.title.toLowerCase()} in full`}
-          spacing="compact"
-          onClick={() => onOpenText({ ...(facts.long as LongContent), link: link ?? undefined })}
-        />
+        <div
+          id={longId}
+          hidden={!open}
+          className="mt-1 ml-6 border-l border-default pl-3 text-body-sm break-words text-default"
+        >
+          {open && <AssistantText text={facts.long.body} plainLinks />}
+        </div>
       )}
-      <span className="ml-auto shrink-0 text-body-sm text-subtlest tabular-nums">
-        <RelativeTime iso={entry.created_at} />
-      </span>
     </li>
   );
+}
+
+const ISO_TIME = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+
+/** `facts` as the workspace's audit log words them (`tidy`). */
+function tidied(facts: EventFacts, entry: TimelineEntry): EventFacts {
+  // The Transcript's Summary holds an agent's closing words; this row only marks the end.
+  if (entry.type === "agent_completed") {
+    return { ...facts, label: capitalized(facts.label), primary: null, long: null };
+  }
+  const branch = str(entry.details.branch);
+  const said = facts.raw || (facts.primary && ISO_TIME.test(facts.primary)) ? null : facts.primary;
+  const primary =
+    branch && !said?.includes(branch) ? [said, branch].filter(Boolean).join(" · ") : said;
+  return {
+    ...facts,
+    label: capitalized(facts.label),
+    primary,
+  };
 }
 
 /**

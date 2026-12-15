@@ -32,6 +32,7 @@ HISTORY: Final[dict[str, str]] = {
     ),
     "events/terminals.py:terminal_admission": "one run by id",
     "api/deps.py:observe": "one run by id, for its ticket",
+    "api/services/inputs.py:_rework": "a past run's inputs, read in its own generation",
     "api/routes/runtimes.py:_last_auth_failures": "history",
     "api/routes/runtimes.py:_live_runs": (
         "keyed on live status and the ticket's generation; a redo ends every run it sets aside"

@@ -67,6 +67,14 @@ async def test_a_turn_carries_its_text_thinking_and_tools() -> None:
     assert [(c.tool, c.target) for c in turn.tools] == [("Bash", "npm test")]
 
 
+async def test_a_message_keeps_its_line_breaks() -> None:
+    """The dashboard renders a turn's text as markdown, whose headings and lists are lines."""
+    message = "Done.\n\n**Key findings**\n- Pump 3 failed\n- The cause is a seal"
+    activity = await parse_activity(_stream(_assistant({"type": "text", "text": message})))
+
+    assert activity.turns[0].text == [message]
+
+
 async def test_a_result_is_matched_to_its_call_by_id_not_position() -> None:
     """The stream interleaves, and a turn with parallel calls would mis-pair by position. The id
     is the only thing that actually identifies which call a result belongs to."""
@@ -162,12 +170,11 @@ async def test_a_long_command_target_is_kept_whole() -> None:
     assert activity.turns[0].tools[0].target == command
 
 
-async def test_a_long_non_command_input_is_still_clipped() -> None:
+async def test_a_long_non_command_input_is_kept_whole() -> None:
     body = "x" * 400
     activity = await parse_activity(_stream(_assistant(_tool("Grep", {"pattern": body}))))
 
-    target = activity.turns[0].tools[0].target
-    assert target is not None and len(target) == 160
+    assert activity.turns[0].tools[0].target == body
 
 
 async def test_a_skill_call_shows_its_skill_name() -> None:
@@ -185,14 +192,11 @@ async def test_a_long_codex_error_milestone_is_clipped() -> None:
     assert len(activity.milestones[0]) == len("error: ") + 160
 
 
-async def test_model_prose_is_truncated_rather_than_forwarded_whole() -> None:
-    """`text` and `thinking` cannot be field-restricted the way a tool input can, so the only
-    control left is length. This pins that the control exists."""
-    activity = await parse_activity(_stream(_assistant({"type": "text", "text": "x" * 5000})))
+async def test_model_prose_is_forwarded_whole() -> None:
+    activity = await parse_activity(_stream(_assistant({"type": "text", "text": "x" * 60_000})))
 
     (line,) = activity.turns[0].text
-    assert len(line) <= 2000
-    assert line.endswith("…")
+    assert line == "x" * 60_000
 
 
 async def test_a_truncated_final_line_does_not_lose_the_turns_before_it() -> None:

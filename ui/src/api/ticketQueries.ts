@@ -1,8 +1,16 @@
 /** One ticket: its reads, and the requests that ask the loop to act on it. */
 
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef } from "react";
+import {
+  type InfiniteData,
+  type QueryClient,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { api } from "./client";
+import { ApiError, apiUrl } from "./http";
 import { keys, LIVE_MS, retryUnlessClientError } from "./keys";
 import type {
   ChangeRequestResult,
@@ -10,7 +18,7 @@ import type {
   ConflictFixResult,
   RunPreview,
 } from "./types/requests";
-import type { RequestResult, TerminalInfo } from "./types/tickets";
+import type { IssueActivity, RequestResult, TerminalInfo } from "./types/tickets";
 
 export function useTicket(ticketId: number) {
   return useQuery({
@@ -63,6 +71,66 @@ export function useTicketIssue(ticketId: number, enabled: boolean) {
   });
 }
 
+/** The API holds a ticket's activity for 90 seconds (`api/issue_activity.py`), so a poll this
+ *  often reads the tracker at most every other time. */
+const ACTIVITY_MS = 60_000;
+
+/** A page of the issue's activity, or the tracker's answer that it cannot serve any. */
+export type IssueActivityPage = IssueActivity | { unsupported: true };
+
+async function readActivity(ticketId: number, before?: string): Promise<IssueActivityPage> {
+  try {
+    return await api.getIssueActivity(ticketId, before);
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 501 || error.status === 404))
+      return { unsupported: true };
+    throw error;
+  }
+}
+
+/** The newest page read again, laid over the held one. With older pages loaded, the held page's
+ *  items and cursor stay so no item falls between it and the next page. */
+function withNewest(pages: IssueActivityPage[], newest: IssueActivityPage): IssueActivityPage[] {
+  const [held, ...older] = pages;
+  if (!held || older.length === 0 || !("items" in held) || !("items" in newest))
+    return [newest, ...older];
+  const fresh = new Set(newest.items.map((item) => item.id));
+  const kept = held.items.filter((item) => !fresh.has(item.id));
+  return [{ items: [...kept, ...newest.items], older: held.older }, ...older];
+}
+
+/** The issue's comments and history, newest page first; `fetchNextPage` reads older ones. A
+ *  tracker that serves none answers `{ unsupported: true }` instead of an error, and so does a 404
+ *  from a server older than the route. A poll reads only the newest page. */
+export function useIssueActivity(ticketId: number, enabled: boolean) {
+  const queryClient = useQueryClient();
+  const on = enabled && ticketId > 0;
+  const query = useInfiniteQuery({
+    queryKey: keys.issueActivity(ticketId),
+    queryFn: ({ pageParam }) => readActivity(ticketId, pageParam),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => ("older" in page ? (page.older ?? undefined) : undefined),
+    enabled: on,
+    refetchOnWindowFocus: false,
+    retry: retryUnlessClientError,
+  });
+  useEffect(() => {
+    if (!on) return;
+    const timer = window.setInterval(() => {
+      void readActivity(ticketId)
+        .then((newest) =>
+          queryClient.setQueryData<InfiniteData<IssueActivityPage, string | undefined>>(
+            keys.issueActivity(ticketId),
+            (data) => data && { ...data, pages: withNewest(data.pages, newest) },
+          ),
+        )
+        .catch(() => undefined);
+    }, ACTIVITY_MS);
+    return () => window.clearInterval(timer);
+  }, [on, ticketId, queryClient]);
+  return query;
+}
+
 const GATE_PULL_MS = 30_000;
 
 /** The merge/pull request the gate is watching now — same pick the worker re-resolves each tick. */
@@ -72,7 +140,7 @@ export function useTicketGatePullRequest(ticketId: number, enabled: boolean) {
     queryFn: () => api.getTicketGatePullRequest(ticketId),
     enabled: enabled && ticketId > 0,
     // The worker's tick: the pick cannot change faster, and each poll lists the repo's pull
-    // requests on the deployment's one GitHub App rate limit.
+    // requests and reads the pick's checks and reviews on the deployment's one rate limit.
     refetchInterval: enabled ? GATE_PULL_MS : false,
     retry: retryUnlessClientError,
   });
@@ -110,6 +178,16 @@ export function useRunPreview(stepRunId: number) {
 /** How often a recorded run's entries are asked for again: only their signed links change, and a
  *  link lasts at least an hour (`api/sessions.py::sign_page_link`). */
 const LINKS_MS = 10 * 60_000;
+
+/** What the run was given, by name and link. */
+export function useRunInputs(stepRunId: number, enabled: boolean) {
+  return useQuery({
+    queryKey: keys.runInputs(stepRunId),
+    queryFn: () => api.getRunInputs(stepRunId),
+    enabled: enabled && stepRunId > 0,
+    retry: retryUnlessClientError,
+  });
+}
 
 /** A run's declared files. Polled while `live` (the run is going), while an entry waits
  *  for the worker's record, or while the last ask failed; after that only often enough to keep
@@ -446,3 +524,19 @@ export const useRedoStep = (ticketId: number, projectId: number) =>
     (body: { target_step: string; note?: string }) => api.redoStep(ticketId, body),
     (qc) => void qc.invalidateQueries({ queryKey: keys.project(projectId), refetchType: "none" }),
   );
+
+/** A served output file's text, by the signed link its outputs entry carries. The link changes
+ *  with the commit, and a file's text at one commit never changes. */
+export function useRunFileText(stepRunId: number, path: string, url: string | null) {
+  return useQuery({
+    queryKey: [...keys.runFileText(stepRunId, path), url] as const,
+    queryFn: async () => {
+      const response = await fetch(apiUrl(url ?? ""), { credentials: "include" });
+      if (!response.ok) throw new Error(`The file could not be read (${response.status}).`);
+      return response.text();
+    },
+    enabled: url !== null,
+    staleTime: Number.POSITIVE_INFINITY,
+    retry: retryUnlessClientError,
+  });
+}

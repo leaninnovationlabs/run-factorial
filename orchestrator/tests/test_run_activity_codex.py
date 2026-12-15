@@ -127,7 +127,7 @@ async def test_a_failing_command_is_marked_not_ok_and_keeps_its_output() -> None
             _item(
                 "command_execution",
                 command="/bin/bash -lc 'npm test'",
-                aggregated_output="FAIL tests/x.test.ts\n" + "y" * 1000,
+                aggregated_output="FAIL tests/x.test.ts\n" + "y" * 250_000,
                 exit_code=1,
                 status="completed",
             ),
@@ -139,7 +139,8 @@ async def test_a_failing_command_is_marked_not_ok_and_keeps_its_output() -> None
     assert call.target == "/bin/bash -lc 'npm test'"
     assert call.result is not None
     assert call.result.startswith("FAIL tests/x.test.ts")
-    assert len(call.result) <= 400
+    assert len(call.result) == 200_000
+    assert call.result.endswith("…")
 
 
 async def test_a_command_still_running_has_no_verdict_yet() -> None:

@@ -39,6 +39,7 @@ from runtime.contract import PATTERN_MAX_MATCHES
 __all__ = [
     "FileStatus",
     "SelectedFile",
+    "changed_on_branch",
     "chosen_record",
     "files_on_branch",
     "heads_by_name",
@@ -137,9 +138,18 @@ def pushed(head: BranchState | None, heads: Mapping[str, str]) -> bool:
 def files_on_branch(observed: Mapping[str, Any] | None) -> list[str]:
     """The paths the record holds that are still on the run's branch, sorted: what a missing
     entry lists, so whoever wrote the config can correct a path. Never served."""
+    return [f["path"] for f in changed_on_branch(observed)]
+
+
+def changed_on_branch(observed: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    """`files_on_branch`'s file records, sorted by path, with the diff counts a record written
+    since they were kept carries."""
     if observed is None or observed.get("status") != "observed":
         return []
-    return sorted(f["path"] for f in observed.get("files") or () if f.get("blob") is not None)
+    return sorted(
+        (f for f in observed.get("files") or () if f.get("blob") is not None),
+        key=lambda f: f["path"],
+    )
 
 
 def select_files(

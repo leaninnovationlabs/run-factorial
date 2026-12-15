@@ -126,7 +126,6 @@ def test_settings_refuse_an_auth_mode_the_backend_lacks() -> None:
         ("turn_budget_usd", "50.01"),
         ("max_steps", 0),
         ("max_steps", 101),
-        ("daily_budget_usd", "1000.01"),
         ("organization_daily_budget_usd", "0"),
         ("organization_daily_budget_usd", "10000.01"),
         ("effort", "extreme"),
@@ -157,11 +156,8 @@ def test_defaults_are_the_spec_defaults() -> None:
         "claude-opus-5-5",
         "medium",
     )
-    assert (s.turn_budget_usd, s.max_steps, s.daily_budget_usd) == (
-        Decimal("1.00"),
-        25,
-        Decimal("20.00"),
-    )
+    assert (s.turn_budget_usd, s.max_steps) == (Decimal("1.00"), 25)
+
 
 
 def test_images_go_to_the_sign_ins_whose_models_are_known_to_take_them() -> None:

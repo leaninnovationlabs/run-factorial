@@ -1,5 +1,5 @@
 /**
- * A run's terminal in its Output drawer (decision 57): one terminal whose typing takes the run's
+ * A run's terminal in its run's Terminal view (decision 57): one terminal whose typing takes the run's
  * one writer seat, a Take over that asks first, and a reconnect when the gateway restarts or the
  * sandbox comes back.
  *
@@ -10,7 +10,7 @@
  * read back through the same route.
  *
  * A step that awaits review offers Approve under the Waiting banner, above Open session, and over an
- * open session on a parked run, unless the drawer draws Approve in its footer (`approve`).
+ * open session on a parked run, unless the workspace draws Approve in its footer (`approve`).
  * Only once the review is `ready` (this run pushed, and a press would be accepted) does the banner
  * ask for a review and Open session give up the primary look; before that the stop reads as a wait for
  * an answer.
@@ -79,7 +79,7 @@ export function TerminalTab({
   /** The step's latest attempt: a rework may continue in this run's workspace. */
   latest: StepRun | null;
   onSelectRun: (stepRunId: number) => void;
-  /** Where the drawer draws Approve, for a step that waits at its prompt for a person's Approve
+  /** Where the workspace draws Approve, for a step that waits at its prompt for a person's Approve
    *  (`stepAwaitsReview`). */
   approve?: "terminal" | "footer" | null;
 }) {
@@ -157,13 +157,13 @@ export function TerminalUnavailable({ why = null }: { why?: string | null }) {
     <SectionMessage appearance="information" title="Terminal not available">
       {why
         ? asSentence(why)
-        : "This run has no terminal to show. Turn on the Transcript switch above to read what it did."}
+        : "This run has no terminal to show. Switch to Transcript to read what it did."}
     </SectionMessage>
   );
 }
 
 const NO_TERMINAL_PERMISSION =
-  "opening a run's terminal needs the tickets:terminal permission. Turn on the Transcript switch above to read what it did";
+  "opening a run's terminal needs the tickets:terminal permission. Switch to Transcript to read what it did";
 
 /** When an IDLE session parks, from `now`, in whole minutes rounded up. */
 function minutesTo(parksAt: string, now: number): number {
@@ -379,8 +379,8 @@ function RunTerminal({
   );
 }
 
-/** Where this run's terminal went. Moving there is the reader's choice: the drawer stays put, and
- *  its header already offers the way to the latest attempt. */
+/** Where this run's terminal went. Moving there is the reader's choice: the view stays on this
+ *  run, and the workspace already offers the way to the latest attempt. */
 function ContinuedBy({
   by,
   attempt,
@@ -591,7 +591,7 @@ function Connection({
     if (yours) view.current?.focus();
   }, [yours]);
 
-  // Into the terminal on the first attach when it can be typed into, but not from the drawer's
+  // Into the terminal on the first attach when it can be typed into, but not from the workspace's
   // tabs: a reader moving between them would claim the seat with the next arrow key.
   const open = state.phase === "open";
   const greeted = useRef(false);

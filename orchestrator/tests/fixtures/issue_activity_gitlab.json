@@ -1,0 +1,18 @@
+{
+  "notes": [
+    {"id": 1, "system": false, "created_at": "2026-12-01T09:00:00.000Z",
+     "author": {"username": "ada", "bot": false}, "body": "Please add dark mode."},
+    {"id": 2, "system": true, "created_at": "2026-12-01T09:05:00.000Z",
+     "author": {"username": "factorial-test[bot]"}, "body": "added ~factorial:build label"},
+    {"id": 3, "system": false, "created_at": "2026-12-01T09:20:00.000Z",
+     "author": {"username": "factorial-test[bot]"}, "body": "Spec ready for review."}
+  ],
+  "label_events": [
+    {"id": 7, "action": "add", "created_at": "2026-12-01T09:05:00.000Z",
+     "user": {"username": "factorial-test[bot]"}, "label": {"name": "factorial:build"}}
+  ],
+  "state_events": [
+    {"id": 9, "state": "closed", "created_at": "2026-12-01T09:15:00.000Z",
+     "user": {"username": "bob"}}
+  ]
+}

@@ -185,6 +185,9 @@ export interface OutputEntry {
 export interface ChangedFile {
   path: string;
   github_url: string;
+  /** Lines added and removed; null or absent where the record has no counts. */
+  additions?: number | null;
+  deletions?: number | null;
 }
 
 /** `GET /step-runs/{id}/outputs`: each declared file, in declaration order. */

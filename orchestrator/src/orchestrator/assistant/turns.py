@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Final, Literal
+from typing import Final
 
 from sqlalchemy import exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -52,7 +52,6 @@ __all__ = [
     "live_turn",
     "recover_lost_turns",
     "renew_lease",
-    "spent_today",
     "spent_today_in_organization",
     "wake_queue",
 ]
@@ -259,21 +258,6 @@ async def recover_lost_turns(session: AsyncSession, *, now: datetime) -> list[in
     return sorted(recovered)
 
 
-async def spent_today(
-    session: AsyncSession, organization_id: int, owner: str, *, now: datetime
-) -> Decimal:
-    """What `owner`'s turns in one organization cost on today's UTC date, estimates included.
-    Read from the `chat_spend` ledger, which a deleted conversation does not take with it."""
-    total = await session.scalar(
-        select(ChatSpend.cost_usd).where(
-            ChatSpend.organization_id == organization_id,
-            ChatSpend.owner == owner,
-            ChatSpend.day == now.astimezone(UTC).date(),
-        )
-    )
-    return Decimal(total or 0)
-
-
 async def spent_today_in_organization(
     session: AsyncSession, organization_id: int, *, now: datetime
 ) -> Decimal:
@@ -287,19 +271,10 @@ async def spent_today_in_organization(
 
 
 async def budget_spent(
-    session: AsyncSession,
-    organization_id: int,
-    owner: str,
-    assistant: AssistantSettings,
-    *,
-    now: datetime,
-) -> Literal["person", "organization"] | None:
-    """Which of today's budgets is spent, the person's first."""
-    if await spent_today(session, organization_id, owner, now=now) >= assistant.daily_budget_usd:
-        return "person"
+    session: AsyncSession, organization_id: int, assistant: AssistantSettings, *, now: datetime
+) -> bool:
+    """Whether the organization's daily budget, when it sets one, is spent."""
     cap = assistant.organization_daily_budget_usd
-    if cap is not None and await spent_today_in_organization(
+    return cap is not None and await spent_today_in_organization(
         session, organization_id, now=now
-    ) >= cap:
-        return "organization"
-    return None
+    ) >= cap

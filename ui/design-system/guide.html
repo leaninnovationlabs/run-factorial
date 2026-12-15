@@ -1850,7 +1850,21 @@ edit is one host and its note.</li>
 <li><strong>The assistant&#x27;s conversation is also an exception.</strong> It has two more frames, and neither is
 modal: a column docked at the right edge of the page, which makes the page narrower, and a
 small window that floats over the bottom right corner of the page (decision 63). Do not use
-either for a different surface.</li>
+either for a different surface. In a project the column is the default at 1280px or more, and a
+person&#x27;s close is remembered. Its width is 320px to half the window, and a double-click on its
+edge resets it to 400px. It shows only the conversation. A run opens in its step tab on the
+ticket page, never in the column.</li>
+<li><strong>The ticket page is a workspace</strong> (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">TicketWorkspace</code>), which fills the window under the top
+bar. It has a header, a process row, and from left to right: the Steps column, the tabs, and
+the side panel. The Ticket tab is always open. A step tab shows one attempt of its step in one
+of four views: Transcript, Terminal, Audit log and Approval. A file that the run published, and
+its live preview, open as tabs of their own. The side panel shows the attempt&#x27;s outputs,
+inputs and expected results. Each column scrolls in its own region.</li>
+<li><strong>The side panel gives way to the dock.</strong> The Steps column and the tabs keep 480px for the
+centre. When the side panel does not fit beside the assistant&#x27;s column, it closes. Its toggle
+then opens it over the assistant&#x27;s column. At 900px or less the columns stack.</li>
+<li><strong>The side navigation is resizable.</strong> Its width is 180px to 320px. Below 120px it snaps to the
+56px rail, and a double-click on its edge resets it to 224px.</li>
 <li><strong>Overlays use the layer stack</strong> (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">layers.ts</code>). Escape closes only the top layer. A modal layer
 makes everything under it <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">inert</code>, which contains focus without a Tab trap. Do not build a
 second overlay mechanism, and do not add a headless component library (deferred in
@@ -1939,9 +1953,8 @@ A project&#x27;s <strong>Tickets</strong> page shows its table as stacked items 
 <li><strong>A table</strong> that gives <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">DataTable</code> a <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">stack</code> shows each row as a stacked item: the title, one
 fact at its right, and the named facts under it. A select above the items replaces the sort in
 the column heads. A table without <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">stack</code> scrolls in its own region.</li>
-<li><strong>A ticket</strong>: the process graph does not stay at the top, the rail of runs is hidden, and the
-activity panel is nearly the height of the window. The Output drawer shows one section at a
-time.</li>
+<li><strong>A ticket</strong>: the workspace&#x27;s columns stack. The Steps column comes first, then the tabs, then
+the side panel.</li>
 <li><strong>A drawer</strong> fills the window. The assistant&#x27;s page (<code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">bleed</code> in <code class="rounded-xs bg-neutral px-1 py-px font-mono text-code break-words">routes.tsx</code>) goes to the edges
 of the window. The assistant&#x27;s docked column and floating window do not exist on a phone.</li>
 <li><strong>A field</strong> is 16px on a phone, because iOS Safari zooms into a smaller field when it gets the

@@ -22,7 +22,7 @@ export type TabTargets = {
   /** Null outside a project. */
   tickets: { to: string; isCurrent: boolean } | null;
   /** Null for a reader who may not use the assistant. */
-  assistant: { kind: "drawer" } | { kind: "page"; isCurrent: boolean } | null;
+  assistant: { kind: "open" } | { kind: "page"; isCurrent: boolean } | null;
 };
 
 /** Where each tab goes from `pathname`, and which one names the page. */
@@ -38,9 +38,7 @@ export function tabTargets(
   if (!canAsk) return { tickets, assistant: null };
   return {
     tickets,
-    assistant: place
-      ? { kind: "drawer" }
-      : { kind: "page", isCurrent: pathname === ASSISTANT_PATH },
+    assistant: place ? { kind: "open" } : { kind: "page", isCurrent: pathname === ASSISTANT_PATH },
   };
 }
 
@@ -103,13 +101,8 @@ export function TabBar({ menuOpen, onMenu }: { menuOpen: boolean; onMenu: () => 
           <TabFace icon="sparkles" label="Assistant" isCurrent={targets.assistant.isCurrent} />
         </Link>
       )}
-      {targets.assistant?.kind === "drawer" && (
-        <Pressable
-          appearance="subtle"
-          aria-haspopup="dialog"
-          onClick={assistant.openDrawer}
-          className={TAB}
-        >
+      {targets.assistant?.kind === "open" && (
+        <Pressable appearance="subtle" onClick={assistant.openAssistant} className={TAB}>
           <TabFace icon="sparkles" label="Assistant" isCurrent={false} />
         </Pressable>
       )}

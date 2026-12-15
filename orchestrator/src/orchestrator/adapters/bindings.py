@@ -10,8 +10,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Literal, Protocol
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import SecretStr
 
@@ -32,9 +32,12 @@ from orchestrator.forge.media import (
 )
 
 __all__ = [
+    "ActivityItem",
+    "ActivityPage",
     "Bindings",
     "CodeWrites",
     "ForgePort",
+    "IssueActivityReader",
     "MarkerUnconfirmed",
     "MediaFactory",
     "ProjectBindings",
@@ -43,6 +46,7 @@ __all__ = [
     "TrackerCheck",
     "TrackerPerson",
     "TrackerPort",
+    "activity_page",
     "last_line",
     "marker_line",
 ]
@@ -153,6 +157,63 @@ class TrackerPerson:
 
     id: str
     name: str
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityItem:
+    """One entry of a ticket's conversation, read live and never stored. `event` is one of
+    `labeled`, `unlabeled`, `assigned`, `unassigned`, `review_requested`, `closed`, `reopened`,
+    `renamed`; `detail` is the assignee, the requested reviewer, or the new title."""
+
+    kind: Literal["comment", "event"]
+    id: str
+    at: str
+    actor: str | None
+    is_bot: bool
+    body: str | None = None
+    event: str | None = None
+    labels: tuple[str, ...] = ()
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityPage:
+    """Oldest first. `older` is the cursor that reads the items before these, None when there
+    are none."""
+
+    items: tuple[ActivityItem, ...]
+    older: str | None
+
+
+@runtime_checkable
+class IssueActivityReader(Protocol):
+    """A tracker that can read a ticket's comments and history: not every one can."""
+
+    async def issue_activity(
+        self, ref: str, key: str, *, before: str | None = None, limit: int = 100
+    ) -> ActivityPage: ...
+
+
+def activity_page(
+    items: Iterable[ActivityItem], *, before: str | None, limit: int
+) -> ActivityPage:
+    """The newest `limit` of `items` older than the item `before` names, oldest first. The
+    cursor is the oldest item's id; one that names no item reads as nothing older."""
+    ordered = sorted(items, key=lambda item: _instant(item.at))
+    if before is not None:
+        at = next((i for i, item in enumerate(ordered) if item.id == before), 0)
+        ordered = ordered[:at]
+    page = ordered[-limit:] if limit > 0 else []
+    older = page[0].id if page and len(ordered) > len(page) else None
+    return ActivityPage(tuple(page), older)
+
+
+def _instant(at: str) -> datetime:
+    """Two endpoints of one tracker may spell a time differently (`.000Z`, `+00:00`)."""
+    try:
+        return datetime.fromisoformat(at)
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
 
 
 class TrackerPort(Protocol):

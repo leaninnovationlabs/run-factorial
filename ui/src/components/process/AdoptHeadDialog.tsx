@@ -170,8 +170,12 @@ function Review({ head, host, pull }: { head: UnknownHead; host: string; pull: s
                   ? `${file.path} (renamed from ${file.previous_path})`
                   : file.path}
               </span>
-              <span className="text-success">+{file.additions}</span>
-              <span className="text-danger">&minus;{file.deletions}</span>
+              {file.additions !== null && file.deletions !== null && (
+                <>
+                  <span className="text-success">+{file.additions}</span>
+                  <span className="text-danger">&minus;{file.deletions}</span>
+                </>
+              )}
             </li>
           ))}
         </ul>

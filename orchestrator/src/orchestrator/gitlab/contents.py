@@ -258,7 +258,11 @@ def _compared_file(row: dict[str, object]) -> ComparedFile:
     else:
         status = "modified"
     diff = row.get("diff")
-    additions, deletions = _diff_counts(diff if isinstance(diff, str) else "")
+    additions, deletions = (
+        _diff_counts(diff)
+        if isinstance(diff, str) and not row.get("too_large")
+        else (None, None)
+    )
     path = str(row.get("new_path") or row.get("old_path") or "")
     previous = (
         str(row["old_path"])

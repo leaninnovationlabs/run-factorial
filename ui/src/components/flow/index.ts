@@ -7,4 +7,12 @@ export {
   type ProcessConfigLike,
   rerunStepOf,
 } from "./processGraph";
+export {
+  parseStripMode,
+  STRIP_KEY,
+  type StripMode,
+  type StripSegment,
+  serializeStripMode,
+  stripSegments,
+} from "./processStrip";
 export { attemptBadges, nodeTones, visitedNodeIds } from "./ticketGraph";

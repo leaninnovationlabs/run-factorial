@@ -11,48 +11,48 @@
  * the row before it (`foldTurns`): one look for an agent's work wherever it is
  * read. A tool call carries its name and target only, so `chatCalls` shapes it as a chat call. An
  * `AskUserQuestion`'s question and answer stay outside the fold, as they are what a reader looks
- * for. Reasoning keeps its own fold. The copy text (`transcriptText`) stays a plain log.
+ * for. Reasoning keeps its own fold.
  */
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ApiError } from "../../api/http";
 import { useRunActivity } from "../../api/queries";
 import type { ChatItem } from "../../api/types/assistant";
 import type { ActivityTurn } from "../../api/types/requests";
 import type { StepRun } from "../../api/types/tickets";
+import { type ForgeHost, pullHref } from "../../forge";
+import { formatRunTime } from "../../format";
+import { runShown } from "../../status";
 import { useNow } from "../../useNow";
 import { AssistantText } from "../assistant/items/AssistantText";
 import { ToolGroup } from "../assistant/items/ToolGroup";
-import { Button, EmptyState, ErrorMessage, IconButton, SectionMessage, Spinner } from "../ui";
-import { SpinnerGlyph } from "../ui/SpinnerGlyph";
+import {
+  Button,
+  cx,
+  Disclosure,
+  EmptyState,
+  ErrorMessage,
+  Icon,
+  PulseDot,
+  SectionMessage,
+  Spinner,
+  SpinnerGlyph,
+  Tag,
+  VisuallyHidden,
+} from "../ui";
 import { atFoot } from "./follow";
 import { hasEnded, isRunLive } from "./runs";
-
-/**
- * Where this run's session lives, phrased for the substrate that ran it.
- *
- * The substrate comes from `agent_spawned`, never `step_run.runtime_kind` — see
- * `runs.ts`'s `spawnsFrom`.
- *
- * The root of a local run is the deployment's `local_root`, which the UI does not know; the run
- * id under the placeholder is enough to find the file, and the file is the transcript of record — the
- * view above is derived from it at read time and nothing is copied to Postgres (decision 34).
- */
-export function sessionReference(runtime: string | undefined, runId: string): string | null {
-  switch (runtime) {
-    case "claude_cli":
-      return `<local_root>/runs/${runId}/`;
-    case "codex_cli":
-      return `<local_root>/runs/${runId}/stdout.jsonl`;
-    case "claude_e2b":
-    case "codex_e2b":
-      // The worker's mirror of the sandbox's stream; `state.json` beside it names the sandbox.
-      return `<e2b state_root>/runs/${runId}/stdout.jsonl`;
-    default:
-      // An unknown or unrecorded substrate gets the id and no claim about where to find it.
-      return null;
-  }
-}
+import { statusDot } from "./segments";
 
 /**
  * A purged run is not a failure to report in red. The step row is kept forever because it is the
@@ -65,46 +65,30 @@ function purgedMessage(error: unknown): string | null {
     : null;
 }
 
-/** The whole log as plain text, for the copy button: what a reader pastes into an issue. */
-export function transcriptText(turns: ActivityTurn[], milestones: string[]): string {
-  const lines = milestones.length > 0 ? [`# ${milestones.join(", ")}`] : [];
-  for (const turn of turns) {
-    for (const text of turn.text) lines.push(`${turn.index} > ${text}`);
-    for (const call of turn.tools) {
-      const mark = call.ok === false ? "[failed]" : call.ok ? "[ok]" : "[running]";
-      lines.push(`${turn.index} ${mark} ${[call.tool, call.target].filter(Boolean).join(" ")}`);
-      if (call.question) {
-        lines.push(`${turn.index} Q: ${call.question} A: ${call.answer ?? "(no answer)"}`);
-      }
-    }
-  }
-  return lines.join("\n");
-}
-
 /**
- * The log itself, without the drawer around it (`OutputDrawer`). It shares the drawer's query by
- * key, so the transcript and the drawer's header never fetch the same run twice.
+ * The log itself. It shares the run's activity query by key, so nothing else on the page fetches
+ * the same run twice.
+ *
+ * `summary: "folded"` lifts what an ended run said last out of its turns and into a fold named
+ * Summary at the head of the log.
  */
-export function TranscriptBody({ run }: { run: StepRun }) {
+export function TranscriptBody({
+  run,
+  summary,
+  repo,
+}: {
+  run: StepRun;
+  summary?: "folded";
+  /** The project's repository: only a pull request URL into it becomes a link. */
+  repo?: Repo | null;
+}) {
   const live = isRunLive(run);
   const activity = useRunActivity(run.id, Boolean(run.runtime_run_id), live);
   const purged = purgedMessage(activity.error);
   const data = activity.data;
 
   return (
-    <div className="flex min-h-0 flex-col">
-      {data && (
-        <div className="flex items-center justify-end gap-1 px-3 pt-2 text-body-sm text-subtle">
-          <UpdatedAgo at={activity.dataUpdatedAt} />
-          <IconButton
-            icon="refresh"
-            label="Refresh the transcript"
-            spacing="compact"
-            isDisabled={activity.isFetching}
-            onClick={() => void activity.refetch()}
-          />
-        </div>
-      )}
+    <div className="flex min-h-0 flex-1 flex-col">
       {purged ? (
         <div className="p-4">
           <SectionMessage appearance="information" title="Transcript deleted">
@@ -131,19 +115,139 @@ export function TranscriptBody({ run }: { run: StepRun }) {
           />
         </div>
       ) : (
-        <Stream turns={data.turns} milestones={data.milestones} live={live} />
+        <RepoOf.Provider value={repo ?? null}>
+          <Stream turns={data.turns} live={live} run={run} foldSummary={summary === "folded"} />
+        </RepoOf.Provider>
       )}
     </div>
   );
 }
 
-function UpdatedAgo({ at }: { at: number }) {
-  const now = useNow(1000, true);
-  const seconds = Math.max(0, Math.round((now - at) / 1000));
+type Kind = { key: string; verb: string; noun?: [string, string] };
+
+/** A tool's kind of work, by its lowercased name. */
+const KINDS: Record<string, Kind> = {};
+for (const [names, kind] of [
+  [["read", "read_file", "view"], { key: "read", verb: "Read", noun: ["file", "files"] }],
+  [
+    ["edit", "multiedit", "write", "notebookedit", "apply_patch", "write_file"],
+    { key: "edit", verb: "Edited", noun: ["file", "files"] },
+  ],
+  [
+    ["bash", "shell", "exec_command", "local_shell"],
+    { key: "run", verb: "Ran", noun: ["command", "commands"] },
+  ],
+  [["grep", "glob", "ls", "search"], { key: "search", verb: "Searched", noun: ["time", "times"] }],
+  [["webfetch", "websearch"], { key: "web", verb: "Fetched", noun: ["page", "pages"] }],
+] as [string[], Kind][]) {
+  for (const name of names) KINDS[name] = kind;
+}
+
+/** `mcp__<server>__<tool>`, the prefix an agent's MCP tools carry (`config/models/mcp.py`). */
+const MCP_TOOL = /^mcp__([a-z0-9][a-z0-9-]*)__/i;
+
+function kindOf(tool: string): Kind {
+  const server = MCP_TOOL.exec(tool)?.[1];
+  if (server) return { key: `mcp:${server}`, verb: `Used ${server}` };
+  return KINDS[tool.toLowerCase()] ?? { key: `tool:${tool}`, verb: `Used ${tool}` };
+}
+
+type Call = ActivityTurn["tools"][number];
+
+/** A failed call, or a kind with one, reads first. */
+const failedFirst =
+  <T,>(failed: (item: T) => boolean) =>
+  (a: T, b: T) =>
+    Number(failed(b)) - Number(failed(a));
+
+/**
+ * A run of calls named by the work: "Read 3 files · Ran 2 commands". A kind with a failed call
+ * comes first; past three kinds the rest are counted.
+ */
+function toolSummary(calls: Call[]): string {
+  const kinds = new Map<string, Kind & { count: number; failed: boolean }>();
+  for (const call of calls) {
+    const kind = kindOf(call.tool);
+    const seen = kinds.get(kind.key) ?? { ...kind, count: 0, failed: false };
+    seen.count += 1;
+    seen.failed ||= call.ok === false;
+    kinds.set(kind.key, seen);
+  }
+  const phrases = [...kinds.values()]
+    .sort(failedFirst((kind) => kind.failed))
+    .map(({ verb, noun, count }) =>
+      noun
+        ? `${verb} ${count} ${count === 1 ? noun[0] : noun[1]}`
+        : count > 1
+          ? `${verb} ${count} times`
+          : verb,
+    );
+  const shown = phrases.slice(0, 3).join(" · ");
+  return phrases.length > 3 ? `${shown} · +${phrases.length - 3} more` : shown;
+}
+
+const PULL = /https:\/\/[^\s)>\]"']+\/(?:pull|merge_requests)\/(\d+)\b/g;
+/** A commit only where the text says so: after "commit", or in backticks. Not a colour or a UUID. */
+const SHA = /(?:\bcommit\s+|`)([0-9a-f]{7,40})\b/gi;
+const PATH = /(?<![\w/:.-])(?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}(?![\w/])/g;
+
+type Chip = { text: string; href?: string };
+
+type Repo = { name: string; forge: ForgeHost };
+
+const RepoOf = createContext<Repo | null>(null);
+
+/** The pull requests a text links to. The agent wrote the URL, so only one into the project's
+ *  own repository gets an href, and that href is rebuilt from the repository and number. */
+function pullsOf(text: string, repo: Repo | null): Chip[] {
+  const seen = new Map<string, Chip>();
+  const own = repo ? pullHref(repo.name, "", repo.forge) : null;
+  for (const [url, number = ""] of text.matchAll(PULL)) {
+    const text = `${url.includes("/merge_requests/") ? "MR !" : "PR #"}${number}`;
+    const href =
+      repo && own && url === `${own}${number}`
+        ? pullHref(repo.name, number, repo.forge)
+        : undefined;
+    if (!seen.has(text)) seen.set(text, href ? { text, href } : { text });
+  }
+  return [...seen.values()];
+}
+
+/** What a reader looks for in what the agent said: its pull requests, commits and files. */
+function chipsOf(text: string, repo: Repo | null): Chip[] {
+  const chips = pullsOf(text, repo);
+  const seen = new Set(chips.map((chip) => chip.text));
+  const bare = text.replace(/https?:\/\/\S+/g, " ");
+  const add = (text: string) => {
+    if (seen.has(text)) return;
+    seen.add(text);
+    chips.push({ text });
+  };
+  for (const [, sha = ""] of bare.matchAll(SHA)) {
+    if (/\d/.test(sha) && /[a-f]/i.test(sha)) add(sha.slice(0, 12));
+  }
+  for (const [path] of bare.matchAll(PATH)) add(path);
+  return chips;
+}
+
+function Chips({ chips }: { chips: Chip[] }) {
+  if (chips.length === 0) return null;
   return (
-    <span aria-live="off">
-      {seconds < 60 ? `updated ${seconds}s ago` : `updated ${Math.floor(seconds / 60)} min ago`}
-    </span>
+    <ul aria-label="Mentioned" className="flex flex-wrap gap-1">
+      {chips.map((chip) => (
+        <li key={chip.text}>
+          {chip.href ? (
+            <Tag href={chip.href} elemBefore={<Icon glyph="link-external" size="small" />}>
+              {chip.text}
+            </Tag>
+          ) : (
+            <code className="inline-flex rounded-sm bg-neutral px-1.5 text-body-sm text-subtle">
+              {chip.text}
+            </code>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -154,6 +258,7 @@ function UpdatedAgo({ at }: { at: number }) {
 export function chatCalls(turns: TurnRun, live: boolean): ChatItem[] {
   return turns
     .flatMap((turn) => turn.tools)
+    .sort(failedFirst((call: Call) => call.ok === false))
     .map((call, i) => ({
       id: i,
       turn_id: turns[0].index,
@@ -166,6 +271,7 @@ export function chatCalls(turns: TurnRun, live: boolean): ChatItem[] {
         status: call.ok !== null ? "done" : live ? "running" : "stopped",
         ok: call.ok,
         summary: call.ok === false ? call.result : null,
+        output: call.result,
       },
     }));
 }
@@ -204,23 +310,35 @@ export function foldTurns(turns: ActivityTurn[], live = false): TurnRun[] {
 }
 
 /**
- * It scrolls inside itself so that a live run can be followed: the stream sits at the foot of a
- * running log and stays there as turns arrive, and scrolling up leaves — see `follow.ts`. A
- * finished run opens at the top instead, because nothing is arriving and the top is where reading
- * starts.
+ * The transcript's one scroll area. A live run follows its foot as turns arrive, and scrolling up
+ * leaves (`follow.ts`); Jump to latest comes back. A run that ended opens on what it came to, a
+ * summary, with the turns folded under it; a live one shows the turns. Each turn is a dot on one
+ * line, red where a call failed, and the last takes the run's colour once it ended.
  */
 function Stream({
   turns,
-  milestones,
   live,
+  run,
+  foldSummary,
 }: {
   turns: ActivityTurn[];
-  milestones: string[];
   live: boolean;
+  run: StepRun;
+  foldSummary: boolean;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [following, setFollowing] = useState(live);
-  const runs = useMemo(() => foldTurns(turns, live), [turns, live]);
+  // Ticks the Working row's age; a finished run has none.
+  useNow(1000, live);
+  const ended = !live && hasEnded(run);
+  const final = turns.findLast((turn) => turn.text.length > 0)?.text.at(-1) ?? null;
+  const closing = foldSummary && ended ? final : null;
+  const runs = useMemo(
+    () => foldTurns(closing === null ? turns : withoutClosing(turns), live),
+    [turns, live, closing],
+  );
+  const repo = useContext(RepoOf);
+  const pulls = useMemo(() => (ended && final ? pullsOf(final, repo) : []), [ended, final, repo]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -238,27 +356,62 @@ function Stream({
     if (element && following) element.scrollTop = element.scrollHeight;
   }, [following, turns]);
 
+  const ending = statusDot(runShown(run));
   return (
-    <div className="relative min-h-0">
+    <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={scrollRef}
         role="log"
         aria-label="Transcript"
         // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrolling log must be reachable by keyboard
         tabIndex={0}
-        className="focus-inset max-h-[calc(100dvh-14rem)] overflow-y-auto overscroll-contain px-3 py-4 md:px-5"
+        className={cx("focus-inset px-3 py-3", "min-h-0 flex-1 overflow-y-auto overscroll-contain")}
       >
-        <div className="mx-auto flex max-w-4xl flex-col gap-3">
-          {milestones.length > 0 && (
-            <p className="text-body-sm text-subtle">{milestones.join(" · ")}</p>
+        <div className="flex max-w-[70ch] flex-col gap-3 [&_h1]:mt-3 [&_h2]:mt-3 [&_h3]:mt-2 [&_li+li]:mt-1 [&_ol]:my-2 [&_p+p]:mt-2 [&_ul]:my-2">
+          {(pulls.length > 0 || closing !== null) && (
+            <section aria-label="Run summary" className="flex flex-col gap-2">
+              <Chips chips={pulls} />
+              {closing !== null && <ClosingSummary text={closing} />}
+            </section>
           )}
-          {runs.map((run, i) => (
-            <Turn key={run[0].index} run={run} live={live && i === runs.length - 1} />
-          ))}
-          {live && (
-            <p className="flex items-center gap-2 text-body-sm text-subtle">
+          <ol className="ml-1 flex flex-col gap-3 border-l border-default">
+            {runs.map((turnRun, i) => {
+              const failed = turnRun.some((turn) => turn.tools.some((call) => call.ok === false));
+              const dot = failed
+                ? "bg-chart-danger"
+                : ended && i === runs.length - 1
+                  ? ending
+                  : "bg-chart-neutral";
+              return (
+                <li key={turnRun[0].index} className="relative flex flex-col gap-2 pl-4">
+                  <span data-turn-dot={dot} className="absolute top-1.5 -left-[4.5px] flex">
+                    <PulseDot tone={dot} />
+                  </span>
+                  {failed && <VisuallyHidden>A tool call failed in this turn.</VisuallyHidden>}
+                  <Turn run={turnRun} live={live && i === runs.length - 1} />
+                </li>
+              );
+            })}
+          </ol>
+          {live && foldSummary && (
+            <p className="flex items-center gap-2 text-body-sm text-information">
               <SpinnerGlyph size="small" />
-              Still running
+              <span className="min-w-0 truncate">{doingNow(turns)}</span>
+              {run.started_at && (
+                <span aria-live="off" className="shrink-0 tabular-nums">
+                  · {formatRunTime(run.started_at, null)}
+                </span>
+              )}
+            </p>
+          )}
+          {live && !foldSummary && (
+            <p className="flex items-center gap-2 text-body-sm text-subtle">
+              <PulseDot tone="bg-chart-information" live />
+              Working…
+              {/* Inside the log, which is polite live: the ticking time must not be read out. */}
+              {run.started_at && (
+                <span aria-live="off">{` (${formatRunTime(run.started_at, null)})`}</span>
+              )}
             </p>
           )}
         </div>
@@ -279,6 +432,73 @@ function Stream({
   );
 }
 
+/** `turns` without the last text any of them holds, and without a turn that leaves empty. */
+function withoutClosing(turns: ActivityTurn[]): ActivityTurn[] {
+  const at = turns.findLastIndex((turn) => turn.text.length > 0);
+  const last = turns[at];
+  if (!last) return turns;
+  const turn: ActivityTurn = { ...last, text: last.text.slice(0, -1) };
+  const empty = turn.text.length === 0 && turn.tools.length === 0 && turn.thinking.length === 0;
+  return [...turns.slice(0, at), ...(empty ? [] : [turn]), ...turns.slice(at + 1)];
+}
+
+/** What the agent said last, folded: a reader who wants the outcome opens it, one who reads the
+ *  log is not made to scroll past it. */
+function ClosingSummary({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <Disclosure controls={id} open={open} onToggle={() => setOpen((v) => !v)}>
+        <span className="font-medium text-default">Summary</span>
+      </Disclosure>
+      <div id={id} hidden={!open} className="pl-2">
+        {open && <AssistantText text={text} plainLinks />}
+      </div>
+    </div>
+  );
+}
+
+/** What a live run is doing, from its latest tool call: "Read src/app.ts", else "Working". */
+export function doingNow(turns: ActivityTurn[]): string {
+  const call = turns.at(-1)?.tools.at(-1);
+  if (!call) return "Working";
+  const { verb, noun } = kindOf(call.tool);
+  if (call.target) return `${verb} ${call.target}`;
+  return noun && noun[0] !== "time" ? `${verb} a ${noun[0]}` : verb;
+}
+
+/** Reasoning, quiet: a line of it, and the whole on a press. */
+function Reasoning({ thinking }: { thinking: string[] }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const preview = useMemo(
+    () => thinking.join(" ").slice(0, 300).replace(/\s+/g, " ").trim(),
+    [thinking],
+  );
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <Disclosure controls={id} open={open} onToggle={() => setOpen((v) => !v)}>
+        {/* The name starts with the words in sight, so a voice command can say them. */}
+        <span className="truncate text-subtlest italic">{preview}</span>
+        <VisuallyHidden> (reasoning)</VisuallyHidden>
+      </Disclosure>
+      <div id={id} hidden={!open} className="contents">
+        {open &&
+          thinking.map((text, i) => (
+            <p
+              // biome-ignore lint/suspicious/noArrayIndexKey: append-only transcript, index is stable
+              key={i}
+              className="ml-2 border-l border-default pl-3 whitespace-pre-wrap text-body-sm text-subtle italic"
+            >
+              {text}
+            </p>
+          ))}
+      </div>
+    </div>
+  );
+}
+
 /**
  * A run of turns, in the order it happened: what was said, then what was run, then its reasoning.
  * Only the first turn of a run says anything, and only its last tool turn asks (`foldTurns`).
@@ -286,20 +506,37 @@ function Stream({
 const Turn = memo(
   function Turn({ run, live }: { run: TurnRun; live: boolean }) {
     const [toolsOpen, setToolsOpen] = useState(false);
-    const [showThinking, setShowThinking] = useState(false);
     const first = run[0];
     const calls = useMemo(() => chatCalls(run, live), [run, live]);
-    const asked = run.flatMap((turn) => turn.tools).filter((call) => call.question);
-    const thinking = run.flatMap((turn) => turn.thinking);
+    const tools = useMemo(() => run.flatMap((turn) => turn.tools), [run]);
+    const summary = useMemo(() => toolSummary(tools), [tools]);
+    // A live turn's text can still grow; its chips wait until it is done.
+    const repo = useContext(RepoOf);
+    const chips = useMemo(
+      () => (live ? [] : first.text.map((text) => chipsOf(text, repo))),
+      [live, first.text, repo],
+    );
+    const asked = tools.filter((call) => call.question);
+    const thinking = useMemo(() => run.flatMap((turn) => turn.thinking), [run]);
 
     return (
       <>
         {first.text.map((text, i) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: append-only transcript, index is stable
-          <AssistantText key={i} text={text} plainLinks />
+          <div key={i} className="flex flex-col gap-1">
+            <AssistantText text={text} plainLinks />
+            <Chips chips={chips[i] ?? []} />
+          </div>
         ))}
         {calls.length > 0 && (
-          <ToolGroup calls={calls} open={toolsOpen} onToggle={() => setToolsOpen((v) => !v)} raw />
+          <ToolGroup
+            calls={calls}
+            open={toolsOpen}
+            onToggle={() => setToolsOpen((v) => !v)}
+            raw
+            flush
+            summary={summary}
+          />
         )}
         {asked.map((call, i) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: append-only transcript, index is stable
@@ -312,28 +549,7 @@ const Turn = memo(
             )}
           </p>
         ))}
-        {thinking.length > 0 && (
-          <div className="flex flex-col gap-1.5 self-start">
-            <Button
-              spacing="compact"
-              iconBefore={showThinking ? "chevron-down" : "chevron-right"}
-              aria-expanded={showThinking}
-              onClick={() => setShowThinking((v) => !v)}
-            >
-              Reasoning ({thinking.length})
-            </Button>
-            {showThinking &&
-              thinking.map((text, i) => (
-                <p
-                  // biome-ignore lint/suspicious/noArrayIndexKey: append-only transcript, index is stable
-                  key={i}
-                  className="ml-2 border-l border-default pl-3 whitespace-pre-wrap text-body-sm text-subtle italic"
-                >
-                  {text}
-                </p>
-              ))}
-          </div>
-        )}
+        {thinking.length > 0 && <Reasoning thinking={thinking} />}
       </>
     );
   },

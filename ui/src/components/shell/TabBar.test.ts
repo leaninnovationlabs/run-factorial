@@ -23,7 +23,7 @@ describe("tabTargets", () => {
   it("sends Tickets to the project's list inside one, and opens the Assistant over the page", () => {
     expect(tabTargets(inProject("dashboard"), "/projects/7", true)).toEqual({
       tickets: { to: "/projects/7/tickets", isCurrent: false },
-      assistant: { kind: "drawer" },
+      assistant: { kind: "open" },
     });
     expect(tabTargets(inProject("tickets"), "/projects/7/tickets", true).tickets?.isCurrent).toBe(
       true,

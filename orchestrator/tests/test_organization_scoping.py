@@ -106,11 +106,11 @@ async def test_each_organization_reads_its_own_assistant_settings(
     await save_assistant_settings(
         async_session,
         theirs,
-        AssistantSettings(enabled=True, daily_budget_usd=Decimal(5)),
+        AssistantSettings(enabled=True, turn_budget_usd=Decimal(5)),
         by="test",
     )
 
     theirs_loaded = await load_assistant_settings(async_session, theirs, managed_key=False)
-    assert theirs_loaded == AssistantSettings(enabled=True, daily_budget_usd=Decimal(5))
+    assert theirs_loaded == AssistantSettings(enabled=True, turn_budget_usd=Decimal(5))
     ours_loaded = await load_assistant_settings(async_session, ours, managed_key=False)
-    assert ours_loaded.daily_budget_usd != Decimal(5)
+    assert ours_loaded.turn_budget_usd != Decimal(5)

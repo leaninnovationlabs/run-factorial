@@ -32,6 +32,7 @@ import {
   VisuallyHidden,
 } from "../ui";
 import { unifiedDiff } from "../ui/diff";
+import { ResizeEdge } from "../ui/ResizeEdge";
 import { commitButtonState, unconfirmedStaleCount } from "./commitGate";
 import { EditorActions, type EditorHeading } from "./EditorActions";
 import { commitFlag, editorNotices, validFlag } from "./EditorMessages";
@@ -67,8 +68,13 @@ import {
 } from "./explorer/deletedFiles";
 import { ChangesToggle, ConfigFilePane } from "./explorer/FilePane";
 import { NewEntry } from "./explorer/NewEntry";
-import { PaneResizer } from "./explorer/PaneResizer";
-import { clampWidth, MIN_WIDTH, readPaneWidth, writePaneWidth } from "./explorer/paneWidth";
+import {
+  clampWidth,
+  DEFAULT_WIDTH,
+  MIN_WIDTH,
+  readPaneWidth,
+  writePaneWidth,
+} from "./explorer/paneWidth";
 import {
   type RepoEdits,
   readRepoEdits,
@@ -297,7 +303,6 @@ export function ProcessEditorBody({
   const [folders, setFolders] = useState<string[]>([]);
   const [making, setMaking] = useState<Making | null>(null);
   const panes = useRef<HTMLDivElement>(null);
-  const filePanel = useRef<HTMLDivElement>(null);
   const [paneWidth, setPaneWidth] = useState(readPaneWidth);
   /** The width as last asked for, for the write that follows a key press in the same event. */
   const keptWidth = useRef(paneWidth);
@@ -1179,130 +1184,145 @@ export function ProcessEditorBody({
       />
       <div ref={panes} className="flex min-h-0 flex-1 flex-col md:flex-row">
         <div
-          ref={filePanel}
           style={{ "--explorer-width": `${paneWidth}px` } as CSSProperties}
-          className="max-h-64 shrink-0 overflow-y-auto border-b border-default p-3 md:max-h-none md:w-(--explorer-width) md:max-w-[40%] md:border-b-0"
+          className="relative flex shrink-0 flex-col md:w-(--explorer-width) md:max-w-[40%]"
         >
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="text-heading-xxs text-subtle">Files</span>
-            {!readOnly && (
-              <span className="flex gap-1">
-                <IconButton
-                  icon="plus"
-                  label="New file"
-                  spacing="compact"
-                  isSelected={makingKind === "file"}
-                  onClick={(event) =>
-                    setMaking({ kind: "file", start: null, at: below(event.currentTarget) })
-                  }
-                />
-                <IconButton
-                  icon="folder"
-                  label="New folder"
-                  spacing="compact"
-                  isSelected={makingKind === "folder"}
-                  onClick={(event) =>
-                    setMaking({ kind: "folder", start: null, at: below(event.currentTarget) })
-                  }
-                />
-                {/* The way to a construct without a folder to right-click, and from a keyboard. */}
-                <DropdownMenu
-                  trigger={{
-                    label: "Add an agent, MCP server, process or skill",
-                    icon: "more",
-                    iconOnly: true,
-                    appearance: "ghost",
-                    spacing: "compact",
-                  }}
-                  items={[{ group: "Add new", items: constructEntries(configDir) }]}
-                />
-              </span>
-            )}
-          </div>
-          {/* The name is asked for where the person pressed to add, not at the top of the panel,
-              which may be a long way from the folder they were looking at. */}
-          {making && "kind" in making && (
-            <PopupAt
-              at={making.at}
-              label={making.kind === "file" ? "New file" : "New folder"}
-              onClose={() => setMaking(null)}
-            >
-              <NewEntry
-                key={`${making.kind}:${making.start ?? ""}`}
-                kind={making.kind}
-                configDir={configDir}
-                start={making.start ?? startIn}
-                problemOf={(path) =>
-                  newPathProblem(path, making.kind, configDir, knownPaths, folders)
-                }
-                onCreate={create}
-                onCancel={() => setMaking(null)}
-              />
-            </PopupAt>
-          )}
-          {making && "construct" in making && (
-            <PopupAt
-              at={making.at}
-              label={constructLabel(making.construct)}
-              onClose={() => setMaking(null)}
-            >
-              <NewEntry
-                key={constructLabel(making.construct)}
-                kind="file"
-                configDir={configDir}
-                start=""
-                naming={{
-                  label: `${constructLabel(making.construct)} in ${constructFolder(making.construct, configDir)}/`,
-                  ...NAMING[making.construct.kind],
-                }}
-                problemOf={(name) =>
-                  constructNameProblem(making.construct, name, configDir, knownPaths, proposedPaths)
-                }
-                onCreate={(name) => createConstruct(making.construct, name)}
-                onCancel={() => setMaking(null)}
-              />
-            </PopupAt>
-          )}
-          {listedFrom && listing.isPending && (
-            <div role="status" aria-label="Loading the files" className="space-y-2 py-1">
-              {[60, 80, 70, 50].map((width) => (
-                <Skeleton key={width} width={`${width}%`} />
-              ))}
+          <div className="max-h-64 min-h-0 flex-1 overflow-y-auto border-b border-default p-3 md:max-h-none md:border-r md:border-b-0">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-heading-xxs text-subtle">Files</span>
+              {!readOnly && (
+                <span className="flex gap-1">
+                  <IconButton
+                    icon="plus"
+                    label="New file"
+                    spacing="compact"
+                    isSelected={makingKind === "file"}
+                    onClick={(event) =>
+                      setMaking({ kind: "file", start: null, at: below(event.currentTarget) })
+                    }
+                  />
+                  <IconButton
+                    icon="folder"
+                    label="New folder"
+                    spacing="compact"
+                    isSelected={makingKind === "folder"}
+                    onClick={(event) =>
+                      setMaking({ kind: "folder", start: null, at: below(event.currentTarget) })
+                    }
+                  />
+                  {/* The way to a construct without a folder to right-click, and from a keyboard. */}
+                  <DropdownMenu
+                    trigger={{
+                      label: "Add an agent, MCP server, process or skill",
+                      icon: "more",
+                      iconOnly: true,
+                      appearance: "ghost",
+                      spacing: "compact",
+                    }}
+                    items={[{ group: "Add new", items: constructEntries(configDir) }]}
+                  />
+                </span>
+              )}
             </div>
-          )}
-          <ConfigTree
-            files={explorerFiles}
-            expanded={expanded}
-            selected={selected}
-            edited={edited}
-            stale={staleSet}
-            modified={modified}
-            created={created}
-            deleted={deletedSet}
-            deletable={deletable}
-            openPath={openPath}
-            onToggle={readOnly ? undefined : toggleSelected}
-            onExpand={toggleExpanded}
-            folders={folders}
-            onOpen={openTab}
-            onDelete={readOnly ? undefined : deletePaths}
-            onRestore={readOnly ? undefined : restorePaths}
-            menuFor={readOnly ? undefined : menuFor}
-            onContextMenu={readOnly ? undefined : (node, at) => setMenu({ node, at })}
-            problems={problemsByFile(problems, processPath)}
-          />
-          <ErrorMessage error={listing.error} />
-        </div>
+            {/* The name is asked for where the person pressed to add, not at the top of the panel,
+              which may be a long way from the folder they were looking at. */}
+            {making && "kind" in making && (
+              <PopupAt
+                at={making.at}
+                label={making.kind === "file" ? "New file" : "New folder"}
+                onClose={() => setMaking(null)}
+              >
+                <NewEntry
+                  key={`${making.kind}:${making.start ?? ""}`}
+                  kind={making.kind}
+                  configDir={configDir}
+                  start={making.start ?? startIn}
+                  problemOf={(path) =>
+                    newPathProblem(path, making.kind, configDir, knownPaths, folders)
+                  }
+                  onCreate={create}
+                  onCancel={() => setMaking(null)}
+                />
+              </PopupAt>
+            )}
+            {making && "construct" in making && (
+              <PopupAt
+                at={making.at}
+                label={constructLabel(making.construct)}
+                onClose={() => setMaking(null)}
+              >
+                <NewEntry
+                  key={constructLabel(making.construct)}
+                  kind="file"
+                  configDir={configDir}
+                  start=""
+                  naming={{
+                    label: `${constructLabel(making.construct)} in ${constructFolder(making.construct, configDir)}/`,
+                    ...NAMING[making.construct.kind],
+                  }}
+                  problemOf={(name) =>
+                    constructNameProblem(
+                      making.construct,
+                      name,
+                      configDir,
+                      knownPaths,
+                      proposedPaths,
+                    )
+                  }
+                  onCreate={(name) => createConstruct(making.construct, name)}
+                  onCancel={() => setMaking(null)}
+                />
+              </PopupAt>
+            )}
+            {listedFrom && listing.isPending && (
+              <div role="status" aria-label="Loading the files" className="space-y-2 py-1">
+                {[60, 80, 70, 50].map((width) => (
+                  <Skeleton key={width} width={`${width}%`} />
+                ))}
+              </div>
+            )}
+            <ConfigTree
+              files={explorerFiles}
+              expanded={expanded}
+              selected={selected}
+              edited={edited}
+              stale={staleSet}
+              modified={modified}
+              created={created}
+              deleted={deletedSet}
+              deletable={deletable}
+              openPath={openPath}
+              onToggle={readOnly ? undefined : toggleSelected}
+              onExpand={toggleExpanded}
+              folders={folders}
+              onOpen={openTab}
+              onDelete={readOnly ? undefined : deletePaths}
+              onRestore={readOnly ? undefined : restorePaths}
+              menuFor={readOnly ? undefined : menuFor}
+              onContextMenu={readOnly ? undefined : (node, at) => setMenu({ node, at })}
+              problems={problemsByFile(problems, processPath)}
+            />
+            <ErrorMessage error={listing.error} />
+          </div>
 
-        <PaneResizer
-          label="Resize the file panel"
-          size={paneWidth}
-          min={MIN_WIDTH}
-          max={clampWidth(Number.MAX_SAFE_INTEGER, panesWidth()) || paneWidth}
-          edge={() => filePanel.current?.getBoundingClientRect().left ?? 0}
-          onResize={resizePane}
-          onDone={() => writePaneWidth(keptWidth.current)}
-        />
+          <div className="hidden md:block">
+            <ResizeEdge
+              side="right"
+              label="Resize the file panel"
+              value={paneWidth}
+              min={MIN_WIDTH}
+              max={clampWidth(Number.MAX_SAFE_INTEGER, panesWidth()) || paneWidth}
+              onChange={(width, done) => {
+                resizePane(width);
+                if (done) writePaneWidth(keptWidth.current);
+              }}
+              onReset={() => {
+                resizePane(DEFAULT_WIDTH);
+                writePaneWidth(keptWidth.current);
+              }}
+            />
+          </div>
+        </div>
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <FileTabs
             tabs={fileTabs}

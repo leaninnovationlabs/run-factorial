@@ -46,8 +46,7 @@ export function hasEnded(run: StepRun): boolean {
  *
  * `runtimeSlug` is the registry row the run was spawned against, which a reader can open at
  * `/runtimes/<slug>`; null on an event that names none. `substrate` is the adapter kind
- * (`claude_cli`), which names no runtime row, so it is kept for `sessionReference` alone and never
- * printed as the runtime.
+ * (`claude_cli`), which names no runtime row, so it is never printed as the runtime.
  */
 export interface Spawn {
   agent: string | null;

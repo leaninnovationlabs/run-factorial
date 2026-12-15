@@ -276,11 +276,11 @@ first, match the instructions to that different workflow.
 3. Check that sync succeeded. In the editor, **Commit and sync** is the alternative route.
 4. Admit a new ticket after sync, using the process's entry label and assignee rules.
 5. Move it through the gates until the build run starts.
-6. On the ticket page, open **Activity**, then the **Output** of the build run, during the session. Confirm that Terminal and
-   Preview open side by side.
+6. On the ticket page, select the build step in the **Steps** column during the session. Confirm that its step tab opens on **Transcript**, and that the side panel lists **Live preview** under **Outputs**. Open it: the live preview opens as a tab of its own.
 7. Let the preview reach READY. Test the page, API-dependent actions, and **Open in new tab**.
-8. Send **Request changes** at the gate. Confirm that the drawer closes and **Activity** shows the
-   change request. Open the **Output** of the rework. Confirm that the preview is still up.
+8. Send **Request changes** from the gate's **Approval** view. Confirm that the activity on the
+   **Ticket** tab shows the change request. Open the live preview of the rework. Confirm that the
+   preview is still up.
 9. Leave the preview idle. Confirm the five-minute warning and **Keep running**.
 10. Press **Restart**, then **Stop preview**, and start it again.
 
@@ -332,12 +332,13 @@ plan step, a summary page, then `spec.md`, `plan.md` and `tasks.md`.
 - **The API serves them inert.** A file runs no script and loads nothing from outside itself.
   Its extension sets how it shows: `.html` as written, `.md` rendered as Markdown, and any other
   as plain text. A file is at most 1 MB, and its link is signed for one run. When Google sign-in
-  is on, a reader must also sign in with Google. Links in a file open in a new tab.
+  is on, a reader must also sign in with Google. Links in an HTML file open in a new tab. A
+  Markdown file's links show their address as text and do not open.
 - **It blocks nothing.** A declared file that the step did not write shows as missing. To make the
   file necessary, add `file_exists` to the postconditions.
 
-Do not type a credential into a file in the drawer. A link without `target="_blank"` in an HTML
-file can move the frame to another site. Use **New tab** to get an address bar.
+Do not type a credential into a file in its tab. A link without `target="_blank"` in an HTML
+file can move the frame to another site. Use **Open in new tab** to get an address bar.
 
 ## Step 7: declare the files a step writes [Procedure]
 
@@ -371,14 +372,14 @@ file can move the frame to another site. Use **New tab** to get an address bar.
 5. Open a PR into `factorial`, merge it, and press **Sync**.
 6. Admit a new ticket, or press **Restart on latest** on an open ticket. Wait for the step's run
    to end.
-7. On the ticket page, open **Activity**, then the **Output** of the plan run. Make sure that the Files section shows a tab
-   for each file.
-8. Open each tab. Make sure that the toolbar names the file and its commit, such as
-   `specs/12-widget/summary.html at 1a2b3c4`.
-9. Test **Reload**, **New tab** and **GitHub**. Click a link in the summary: it must open in a
-   new tab.
+7. On the ticket page, select the plan step in the **Steps** column. Make sure that the side
+   panel lists each file under **Outputs**.
+8. Open each file. It opens as a tab of its own. Make sure that the tab's bar names the file, such
+   as `specs/12-widget/summary.html`.
+9. Test **Rendered** and **Source**, and **Open in new tab** and **Open on GitHub** in the bar's
+   menu. Click a link in the summary: it must open in a new tab.
 
-A rework shows every file, and the toolbar says which files the attempt did not change. A change
+A rework shows every file, and says which files the attempt did not change. A change
 request about the summary is answered like any other: the rework pushes a new commit to the pull
 request.
 
@@ -394,7 +395,7 @@ Use a pattern when the agent chooses the file names, for example one report for 
 3. Put `*` in the file name. Add `**/` only if the files are in subfolders.
 4. Keep the extension, so that only files of that type match: `reports/{ticket}/*.html`.
 5. Give the pattern a label, such as `Reports`. The label names the set of files.
-6. Sync, then press **Restart on latest** on a ticket, and open its Files section.
+6. Sync, then press **Restart on latest** on a ticket, and select the step in the **Steps** column.
 
 Each file that matches gets a tab. The tab name is the path below the fixed folder, so
 `reports/12/lint.html` gets `lint.html`. A pattern shows at most 50 files. A file that a path
@@ -404,7 +405,7 @@ without `*` already shows does not show again under a pattern.
 
 | Symptom | Check and action |
 |---|---|
-| No **Preview** or **Files** section in **Output** | Check the step's enabled `preview:` in the ticket's pinned config. Sync corrections, then press **Restart on latest** or admit a new ticket. |
+| No file or **Live preview** under **Outputs** in the side panel | Check the step's enabled `preview:` in the ticket's pinned config. Sync corrections, then press **Restart on latest** or admit a new ticket. |
 | **No preview published** | This toolbar text only means no URL is available. Press **Start preview** if present; read the status beneath it. |
 | **Preview not available yet**, no Start button | Check for `services` in the pinned block. Without it, Factorial waits for an external URL producer. |
 | **Renewing the sandbox** | E2B allows a sandbox an hour between pauses. The preview restarts by itself; wait for it. |
@@ -424,7 +425,7 @@ without `*` already shows does not show again under a pattern.
 | A later attempt continues in this workspace | A rework resumes in the previous attempt's sandbox, and the preview carries over to the newer run. Open the newer run's preview. |
 | Three previews or open sessions already awake | Stop another preview or close an open session, then retry. A preview beside a live run is not counted. |
 | The configuration page says `preview.page is retired` | The block shows nothing. Move the summary under `files` and give the agent the `spec-page` skill, as Step 7 says. |
-| **The file comes when attempt N ends** does not change | The run has not ended, or it is interrupted. The worker records an interrupted run only when it ends, because its resume can still push. |
+| **Not ready yet** does not change | The run has not ended, or it is interrupted. The worker records an interrupted run only when it ends, because its resume can still push. |
 | **Getting the file from GitHub** does not change | The worker waits while the ticket is exited, and retries while GitHub fails. |
 | **The file could not be looked up** | GitHub failed until the next attempt started, or the commit's tree was too large to list. |
 | **The file is over 1 MB** | The file is over the 1 MB limit, so it is not framed. Make it smaller, or read it on GitHub. Draw diagrams as SVG, not as large raster `data:` images. |
@@ -433,14 +434,14 @@ without `*` already shows does not show again under a pattern.
 | A file shows as plain text | The path does not end in `.html` or `.md`. Change the path under `files` (Step 7). |
 | **The file has no link** | `FACTORIAL_API_TOKEN` is empty, or the record has no file hash. Read the run's `run_outputs_observed` event, and read the file on GitHub. |
 | A chart, image or font does not show | The file runs no script and loads nothing from outside itself. In an HTML file, use inline SVG, a `<style>` element and `data:` URIs. In a Markdown file, use `data:` images: raw HTML such as `<svg>` shows as text. |
-| A link opens inside the drawer | The HTML file's link has no `target="_blank"`. Use **New tab**, and correct the skill or the file. A Markdown file's links always open a new tab. |
+| A link opens inside the file's tab | The HTML file's link has no `target="_blank"`. Use **Open in new tab**, and correct the skill or the file. A Markdown file's links show their address as text and do not open. |
 | Sync refuses the `files` block | The message names the rule. Correct the path as Step 7 says. |
-| A file tab says **File not found** | The step did not change the file on its branch. The tab lists the files that the step changed: find the file there, and correct the path. Check the slug in the directory name: it must be the same as the branch's slug. For a file such as the summary, check that the agent's instructions or skill tell it to write the file (Step 7). |
-| A pattern shows no file, or the wrong files | Open its tab. A pattern with no match lists the files that the step changed. Correct the pattern as **Choose a pattern** says, sync, then press **Restart on latest** on the ticket. A `*` does not match `/`: use `**/` for files in subfolders. |
-| A pattern says that it matched more files than it shows | A pattern shows 50 files at most. Open the folder on GitHub from the notice, or make the pattern narrower. |
-| The Summary tab says **File not found**, and the agent's `spec-page` skill mentions a `# Page` section | The repository has the skill and the plan agent from before the summary was a declared file. Update both as Step 7 says. |
-| A file tab says **More than one file matches** | The run did not name one branch slug, and two directories match. Delete the stale directory or branch. |
-| A file tab says the record was cut off | The step changed more than 300 files. A path without `*` still shows its file. A pattern shows only the files in the record. |
+| A file's row under **Outputs** says **File not found** | The step did not change the file on its branch. The tab lists the files that the step changed: find the file there, and correct the path. Check the slug in the directory name: it must be the same as the branch's slug. For a file such as the summary, check that the agent's instructions or skill tell it to write the file (Step 7). |
+| A pattern shows no file, or the wrong files | Read **Outputs** in the side panel. It lists the files that the step changed. Correct the pattern as **Choose a pattern** says, sync, then press **Restart on latest** on the ticket. A `*` does not match `/`: use `**/` for files in subfolders. |
+| **Outputs** says that a pattern matched more files than it shows | A pattern shows 50 files at most. Open the folder on GitHub from the note, or make the pattern narrower. |
+| The summary's row under **Outputs** says **File not found**, and the agent's `spec-page` skill mentions a `# Page` section | The repository has the skill and the plan agent from before the summary was a declared file. Update both as Step 7 says. |
+| A file's row under **Outputs** says **More than one file matches** | The run did not name one branch slug, and two directories match. Delete the stale directory or branch. |
+| **Outputs** says that the record was cut off | The step changed more than 300 files. A path without `*` still shows its file. A pattern shows only the files in the record. |
 
 ### Which changes need a new run? [Reference]
 

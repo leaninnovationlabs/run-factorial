@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,7 +30,7 @@ from orchestrator.db.models import Event, StepKind, StepRun, StepRunStatus
 from orchestrator.events import EventType
 from orchestrator.events.types import REQUESTED_VIA_WORDS, requested_via
 from orchestrator.logs import revert_on_error
-from orchestrator.predicates import evaluate, needs
+from orchestrator.predicates import checks_of, evaluate, needs
 from orchestrator.predicates import failures as false_leaves
 from orchestrator.worker.acceptance import (
     Verdict,
@@ -283,9 +283,15 @@ async def answer_completion(tick: _Tick, request: Event) -> bool:
             evaluate(step.conditions, tick.ctx, every_leaf=True),
             what=f"step {step.name} attempt {run.attempt}: conditions",
         )
-        verdict = Verdict(result.value, false_leaves(result), (), needs=needs(result))
+        verdict = Verdict(
+            result.value,
+            false_leaves(result),
+            (),
+            needs=needs(result),
+            checks=tuple(checks_of(step.conditions, result, tick.ctx.values)),
+        )
     if verdict.met and not verdict.unmoved:
-        return await _accept_on_request(tick, step, run, request)
+        return await _accept_on_request(tick, step, run, request, checks=verdict.checks)
     if verdict.unmoved:
         await refuse_completion(
             tick,
@@ -307,7 +313,13 @@ async def answer_completion(tick: _Tick, request: Event) -> bool:
     # Every false leaf, never a short-circuit's first: a leaf the person never read cannot pass.
     if set(verdict.failures) <= set(request.details.get("seen_failures") or ()):
         return await _accept_on_request(
-            tick, step, run, request, forced=verdict.failures, missing=verdict.needs
+            tick,
+            step,
+            run,
+            request,
+            forced=verdict.failures,
+            missing=verdict.needs,
+            checks=verdict.checks,
         )
     await refuse_completion(
         tick,
@@ -378,9 +390,10 @@ async def _accept_on_request(
     *,
     forced: tuple[str, ...] | None = None,
     missing: tuple[str, ...] = (),
+    checks: Sequence[Mapping[str, Any]] = (),
 ) -> bool:
     """Accept `run`, or force it over `forced`, the failures that still hold, `missing` in
-    words."""
+    words. `checks` is the verdict's per-call record (`Verdict.checks`)."""
     from_status = StepRunStatus(run.status)
     by = request.details.get("requested_by")
     # Before any write: the API names who asked on every request (`Actor.fields`), and a forced
@@ -422,7 +435,13 @@ async def _accept_on_request(
         )
     else:
         run.forced_by = by
-        await tick.emit(EventType.STEP_FORCED, run=run, **answer, failures=list(forced))
+        await tick.emit(
+            EventType.STEP_FORCED,
+            run=run,
+            **answer,
+            failures=list(forced),
+            checks=[dict(check) for check in checks],
+        )
         still = "\n".join(f"- {need}" for need in missing) or "\n".join(f"- `{f}`" for f in forced)
         tick.plan.comments.append(
             f"`{step.name}` (attempt {run.attempt}) was forced complete by {by} from the "
@@ -430,7 +449,7 @@ async def _accept_on_request(
         )
     tick.deps.unreadable_requests.pop(request.id, None)
     if isinstance(step, AgentStep):
-        await accepted(tick, step, run, extra=extra)
+        await accepted(tick, step, run, extra=extra, checks=checks)
     else:
         await check_accepted(tick, step, run)
     return True

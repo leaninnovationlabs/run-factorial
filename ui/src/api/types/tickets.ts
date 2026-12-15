@@ -135,6 +135,16 @@ export interface StepRun {
   /** The gate sent its pull request to the lane's fix step. `status` reads `rejected`, which
    *  is not a reviewer's rejection and is never shown as one. */
   conflict_send_back: boolean;
+  /** Each predicate call of the run's newest acceptance and whether it held. Null for a gate, or
+   *  a run recorded before checks were kept: its expectations show unmarked. */
+  checks: Check[] | null;
+}
+
+/** One expected result as the acceptance evaluated it: `holds` is null for a call the verdict
+ *  never reached. `call` is config text with values filled in, shown as text. */
+export interface Check {
+  call: string;
+  holds: boolean | null;
 }
 
 /** A session waiting at its prompt with its postconditions unmet. */
@@ -355,6 +365,69 @@ export interface TicketIssue {
   body: string;
   /** `open` or `closed`, as GitHub spells it — not the ticket's pipeline status. */
   state: string;
+  /** Null where the tracker does not say. */
+  author: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  comment_count: number | null;
+  assignees: string[];
+  /** Sorted. */
+  labels: string[];
+}
+
+/** One thing a run was given, by name and location; never its content. Only an `answer` carries
+ *  `text`: the person's own words. */
+export interface RunInput {
+  name: string;
+  kind:
+    | "file"
+    | "ticket_body"
+    | "ticket_comments"
+    | "pr_review_comments"
+    | "retry_briefing"
+    | "change_request"
+    | "redo_note"
+    | "answer";
+  path: string | null;
+  url: string | null;
+  text: string | null;
+  at: string | null;
+}
+
+/** `GET /step-runs/{id}/inputs`. */
+export interface RunInputs {
+  step_run_id: number;
+  items: RunInput[];
+}
+
+/** One comment or event of the issue, read live from its tracker. `body` is tracker text: render
+ *  it as text or sanitised Markdown, never as HTML. */
+export interface IssueActivityItem {
+  kind: "comment" | "event";
+  id: string;
+  at: string;
+  actor: string | null;
+  is_bot: boolean;
+  body: string | null;
+  event:
+    | "labeled"
+    | "unlabeled"
+    | "assigned"
+    | "unassigned"
+    | "review_requested"
+    | "closed"
+    | "reopened"
+    | "renamed"
+    | null;
+  labels: string[];
+  /** The assignee, the requested reviewer, or the new title. */
+  detail: string | null;
+}
+
+/** `GET /tickets/{id}/issue/activity`: oldest first; `older` is the cursor for the page before. */
+export interface IssueActivity {
+  items: IssueActivityItem[];
+  older: string | null;
 }
 
 /** Live gate pull/MR pick from `GET /tickets/{id}/gate-pull-request`. */
@@ -363,6 +436,12 @@ export interface GatePullRequest {
   number: number | null;
   url: string | null;
   head_ref: string | null;
+  base_ref?: string | null;
+  /** CI on the head; null when the forge could not be read. */
+  ci?: "passing" | "failing" | "pending" | "none" | null;
+  /** Logins whose latest review approves, and whose latest review requests changes. */
+  approved_by?: string[];
+  changes_requested_by?: string[];
   /** `closed` and not `merged` is a gate holding on a close (decision 79). */
   state: string | null;
   merged: boolean | null;

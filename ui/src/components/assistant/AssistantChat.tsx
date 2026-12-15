@@ -31,7 +31,7 @@
  * composer waiting until the stream shows that turn end: the stream is what says when it is over.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import logoUrl from "../../../logo.svg";
 import { ApiError } from "../../api/http";
 import { useCan } from "../../api/organizationQueries";
@@ -45,7 +45,15 @@ import {
   useSendMessage,
 } from "../../api/queries";
 import type { ChatPointed } from "../../api/types/assistant";
-import { Drawer, ErrorMessage, IconButton, SectionMessage } from "../ui";
+import {
+  Drawer,
+  DropdownMenu,
+  ErrorMessage,
+  IconButton,
+  type MenuEntry,
+  type MenuItem,
+  SectionMessage,
+} from "../ui";
 import { useIsPhone } from "../ui/media";
 import { AskingAbout, useProjectIdOf } from "./AskingAbout";
 import { type AssistantSession, DashboardLink, useAssistant } from "./AssistantProvider";
@@ -54,17 +62,24 @@ import { ConversationSwitcher } from "./ConversationSwitcher";
 import { DockPanel } from "./DockPanel";
 import { DropOverlay } from "./DropOverlay";
 import type { Draft, Pointed } from "./draft";
-import { TextStepContext } from "./frames";
+import { MINI_PRESETS, type MiniPreset, presetOf, TextStepContext } from "./frames";
 import { ItemStream } from "./ItemStream";
 import { ChatProject } from "./items/AssistantText";
 import { MiniWindow } from "./MiniWindow";
 import { isBlank, isTurnLive } from "./useConversationStream";
 import { useFileDrop } from "./useFileDrop";
-import { ViewOptions } from "./ViewOptions";
 
 const TITLE_MAX = 80;
 
 /** What was pointed at, as the API takes it: nothing that is not there. */
+/** The small window's sizes in its More menu: its corner drags to any size, and this is the same
+ *  thing for a keyboard. */
+const WINDOW_SIZES: readonly { value: MiniPreset; label: string }[] = [
+  { value: "small", label: "Small" },
+  { value: "medium", label: "Medium" },
+  { value: "large", label: "Large" },
+];
+
 function told(pointed: Pointed): ChatPointed {
   const { label, text, page, href, anchor, file, lines } = pointed;
   return {
@@ -325,6 +340,23 @@ export function AssistantChat({
     </div>
   );
 
+  // The frame switches, shared by every header's More menu.
+  const { canDock, dock, float: toFloat, minimize: toMinimize, openDrawer } = assistant;
+  const frames = useMemo(() => {
+    const dockItem: MenuItem[] = canDock
+      ? [{ label: "Dock to the side", icon: "dock", onClick: dock }]
+      : [];
+    const float: MenuItem = { label: "Float", icon: "float", onClick: toFloat };
+    const minimize: MenuItem = { label: "Minimize", icon: "minimize", onClick: toMinimize };
+    const toDrawer: MenuItem = {
+      label: "Open in the drawer",
+      icon: "maximize",
+      onClick: openDrawer,
+    };
+    return { dockItem, float, minimize, toDrawer };
+  }, [canDock, dock, toFloat, toMinimize, openDrawer]);
+  const { dockItem, float, minimize, toDrawer } = frames;
+
   if (variant === "drawer") {
     return (
       <Drawer
@@ -343,18 +375,18 @@ export function AssistantChat({
           <>
             {switcher}
             {!phone && (
-              <>
-                {assistant.canDock && (
-                  <IconButton icon="dock" label="Dock to the side" onClick={assistant.dock} />
-                )}
-                <IconButton icon="float" label="Float" onClick={assistant.float} />
-                <IconButton icon="minimize" label="Minimize" onClick={assistant.minimize} />
-                <IconButton
-                  icon="maximize"
-                  label={isWide ? "Restore width" : "Maximize"}
-                  onClick={() => setWide(!isWide)}
-                />
-              </>
+              <FrameMenu
+                items={[
+                  ...dockItem,
+                  float,
+                  minimize,
+                  {
+                    label: isWide ? "Restore width" : "Maximize",
+                    icon: "maximize",
+                    onClick: () => setWide(!isWide),
+                  },
+                ]}
+              />
             )}
           </>
         }
@@ -366,18 +398,7 @@ export function AssistantChat({
     );
   }
 
-  const besideActions = (
-    <>
-      <IconButton icon="minimize" label="Minimize" spacing="compact" onClick={assistant.minimize} />
-      <IconButton
-        icon="maximize"
-        label="Open in the drawer"
-        spacing="compact"
-        onClick={assistant.openDrawer}
-      />
-      <IconButton icon="close" label="Close" spacing="compact" onClick={onClose} />
-    </>
-  );
+  const close = <IconButton icon="close" label="Close" spacing="compact" onClick={onClose} />;
 
   if (variant === "dock") {
     return (
@@ -390,9 +411,8 @@ export function AssistantChat({
           actions={
             <>
               {switcher}
-              <ViewOptions />
-              <IconButton icon="float" label="Float" spacing="compact" onClick={assistant.float} />
-              {besideActions}
+              <FrameMenu items={[float, minimize, toDrawer]} />
+              {close}
             </>
           }
           footer={foot}
@@ -411,18 +431,24 @@ export function AssistantChat({
           onResize={(mini) => assistant.setPrefs({ mini })}
           panelRef={setZone}
           overlay={overlay}
-          before={<ViewOptions windowSize />}
           after={
             <>
-              {assistant.canDock && (
-                <IconButton
-                  icon="dock"
-                  label="Dock to the side"
-                  spacing="compact"
-                  onClick={assistant.dock}
-                />
-              )}
-              {besideActions}
+              <FrameMenu
+                items={[
+                  ...dockItem,
+                  minimize,
+                  toDrawer,
+                  {
+                    label: "Window size",
+                    submenu: WINDOW_SIZES.map(({ value, label }) => ({
+                      label,
+                      isSelected: presetOf(assistant.prefs.mini) === value,
+                      onClick: () => assistant.setPrefs({ mini: MINI_PRESETS[value] }),
+                    })),
+                  },
+                ]}
+              />
+              {close}
             </>
           }
           footer={foot}
@@ -460,5 +486,16 @@ export function AssistantChat({
       </footer>
       {overlay}
     </section>
+  );
+}
+
+/** A frame's switches and the window's size, behind one button: the header keeps New chat, the
+ *  history and Close in sight. */
+function FrameMenu({ items }: { items: MenuEntry[] }) {
+  return (
+    <DropdownMenu
+      trigger={{ label: "More", icon: "more", iconOnly: true, spacing: "compact" }}
+      items={items}
+    />
   );
 }

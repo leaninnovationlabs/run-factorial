@@ -58,6 +58,7 @@ export function run(id: number, step_name: string, attempt: number, status: stri
     can_fix_conflict: false,
     conflict_fix_pending: false,
     conflict_send_back: false,
+    checks: null,
     ...extra,
   };
 }

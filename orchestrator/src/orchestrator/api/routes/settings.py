@@ -264,7 +264,6 @@ async def test_assistant(
         await queue_user_message(
             session,
             conversation.id,
-            principal,
             text=_TEST_PROMPT,
             page=None,
             multi_org=settings.multi_org.enabled,

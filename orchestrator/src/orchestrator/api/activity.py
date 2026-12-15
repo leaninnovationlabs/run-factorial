@@ -16,9 +16,7 @@ credential sitting in an unread field is not scrubbed by a filter that might be 
 never looked at. `event.details` gets that guarantee structurally (`events.writer.
 _reject_credentials`, design.md §7.1); a run's log cannot, because the run holds a minted
 `GH_TOKEN` and an `ANTHROPIC_API_KEY` and anything echoed lands in the stream verbatim.
-A read key's value is still shown, clipped: 160 characters for a path, pattern, url, query,
-name or skill, and up to 2,000 for a shell command, so a command that spells out a secret
-shows it.
+A read key's value is still shown, whole, so a command that spells out a secret shows it.
 
 One tool has a closed extractor of its own: `AskUserQuestion` shows each question's `question`
 and, from the user line that answers it, `tool_use_result.answers` for those questions — no
@@ -27,9 +25,13 @@ target, no result text (the CLI renders it from the input), and no other key of 
 **`text` and `thinking` are the exception, and it is not a small one.** They are free-form model
 output with no fields to restrict, so including them is a passthrough of whatever the model
 wrote — including, if it read a secret and reasoned about it, that secret. They are here because
-a transcript without the agent's own words is not a transcript. Both are truncated, and
-`thinking` is marked so a viewer can be told what it is looking at, but neither can be made safe
-the way a tool input can. That is a deliberate trade, not an oversight.
+a transcript without the agent's own words is not a transcript. Only the budget below clips
+them, and `thinking` is marked so a viewer can be told what it is looking at, but neither can be
+made safe the way a tool input can. That is a deliberate trade, not an oversight.
+
+A tool result is clipped at 200,000 characters. Past 2,000,000 characters in all of words,
+thinking, targets and results, the newest are kept whole and each older one is clipped to 2,000,
+and the activity is marked `truncated`.
 
 ## Turn grouping
 
@@ -47,7 +49,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 from runtime.adapters._cli.session_signals import QUESTION_LIMIT, QUESTIONS_SHOWN
@@ -94,21 +96,15 @@ _CODEX_TYPES: Final = frozenset(
     }
 )
 
-#: Longest tool target kept. A tool input can be a whole file; the point is WHICH file.
-_TARGET_LIMIT: Final = 160
-
-#: Longest shell command kept: the transcript shows a command whole.
-_COMMAND_LIMIT: Final = 2000
-
 #: Longest error message kept as a milestone.
 _ERROR_LIMIT: Final = 160
 
-#: Longest model prose kept per block. Enough to read, short enough that a dashboard row is not
-#: a document — and short enough that an accidental paste of something large is bounded.
-_PROSE_LIMIT: Final = 2000
-
-#: Longest tool result kept. Results are often entire command outputs.
-_RESULT_LIMIT: Final = 400
+#: Longest tool result kept, its lines with it.
+_RESULT_LIMIT: Final = 200_000
+#: Every word, thought, target and result of one transcript together: past it, each older one is
+#: clipped to `_OLDER_LIMIT`, so a long run's payload stays bounded.
+_BUDGET: Final = 2_000_000
+_OLDER_LIMIT: Final = 2_000
 
 #: Input keys worth showing, most specific first. Anything not named here yields no target rather
 #: than a guess — an unrecognised tool renders as its name alone, which is honest.
@@ -128,6 +124,13 @@ _MILESTONES: Final = {
 def _clip(text: str, limit: int) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _clip_prose(text: str, limit: int | None = None) -> str:
+    """Trimmed, its lines kept: a model's words are markdown and a command reads only with its
+    own line breaks. Only a tool result passes a limit."""
+    kept = text.strip()
+    return kept if limit is None or len(kept) <= limit else kept[: limit - 1] + "…"
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,7 +174,9 @@ def _target(payload: Any) -> str | None:
     for key in _TARGET_KEYS:
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
-            return _clip(value, _COMMAND_LIMIT if key == "command" else _TARGET_LIMIT)
+            if key == "command":
+                return _clip_prose(value)
+            return " ".join(value.split())
     return None
 
 
@@ -214,11 +219,11 @@ def _answer(event: dict[str, Any], questions: tuple[str, ...]) -> str | None:
 def _result_text(block: dict[str, Any]) -> str | None:
     content = block.get("content")
     if isinstance(content, str):
-        return _clip(content, _RESULT_LIMIT)
+        return _clip_prose(content, _RESULT_LIMIT)
     if isinstance(content, list):
         parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("text")]
         if parts:
-            return _clip(" ".join(parts), _RESULT_LIMIT)
+            return _clip_prose("\n".join(parts), _RESULT_LIMIT)
     return None
 
 
@@ -279,7 +284,7 @@ class _CodexTurns:
                 self._pending.clear()
             case AgentMessage(text=text):
                 if text.strip():
-                    self._current().text.append(_clip(text, _PROSE_LIMIT))
+                    self._current().text.append(_clip_prose(text))
                     self._spoke = True
             case CommandExecution() as command:
                 self._command(command)
@@ -310,7 +315,7 @@ class _CodexTurns:
         turn = self._current()
         target = None
         if command.command.strip():
-            target = _clip(command.command, _COMMAND_LIMIT)
+            target = _clip_prose(command.command)
             if self._workspace is not None:
                 target = self._workspace.sub("", target)
         if not command.completed:
@@ -323,7 +328,7 @@ class _CodexTurns:
             target=target,
             ok=command.exit_code == 0,
             result=(
-                _clip(command.aggregated_output, _RESULT_LIMIT)
+                _clip_prose(command.aggregated_output, _RESULT_LIMIT)
                 if command.aggregated_output.strip()
                 else None
             ),
@@ -425,10 +430,10 @@ async def parse_activity(
             btype = block.get("type")
             if btype == "text" and isinstance(block.get("text"), str):
                 if block["text"].strip():
-                    turn.text.append(_clip(block["text"], _PROSE_LIMIT))
+                    turn.text.append(_clip_prose(block["text"]))
             elif btype == "thinking" and isinstance(block.get("thinking"), str):
                 if block["thinking"].strip():
-                    turn.thinking.append(_clip(block["thinking"], _PROSE_LIMIT))
+                    turn.thinking.append(_clip_prose(block["thinking"]))
             elif btype == "tool_use":
                 name = block.get("name")
                 if not isinstance(name, str) or not name:
@@ -455,4 +460,34 @@ async def parse_activity(
         if turn.text or turn.thinking or turn.tools:
             activity.turns.append(turn)
 
+    _fit(activity)
     return activity
+
+
+class _Budget:
+    def __init__(self) -> None:
+        self.spent = 0
+        self.clipped = False
+
+    def fit(self, text: str) -> str:
+        if self.spent + len(text) > _BUDGET and len(text) > _OLDER_LIMIT:
+            text = _clip_prose(text, _OLDER_LIMIT)
+            self.clipped = True
+        self.spent += len(text)
+        return text
+
+
+def _fit(activity: RunActivity) -> None:
+    """Keep the newest words, thoughts, targets and results whole up to `_BUDGET` characters in
+    all, and clip each older one to `_OLDER_LIMIT`."""
+    budget = _Budget()
+    for turn in reversed(activity.turns):
+        for position in range(len(turn.tools) - 1, -1, -1):
+            call = turn.tools[position]
+            result = None if call.result is None else budget.fit(call.result)
+            target = None if call.target is None else budget.fit(call.target)
+            if result != call.result or target != call.target:
+                turn.tools[position] = replace(call, result=result, target=target)
+        turn.thinking = [budget.fit(text) for text in reversed(turn.thinking)][::-1]
+        turn.text = [budget.fit(text) for text in reversed(turn.text)][::-1]
+    activity.truncated = activity.truncated or budget.clipped

@@ -401,6 +401,16 @@
   fill: var(--flow-node-error);
 }
 
+/* The workspace's current step, by what it waits on (`FlowGraph`'s `currentTone`). Last of the
+   fills, so it wins over the tone and the kind colour. */
+.flow-node--filled.flow-node--now-warning {
+  fill: var(--ds-background-warning-bold);
+}
+
+.flow-node--filled.flow-node--now-information {
+  fill: var(--ds-background-information-bold);
+}
+
 .flow-node-group--muted {
   pointer-events: none;
 }

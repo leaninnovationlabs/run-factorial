@@ -139,7 +139,7 @@ export const ROUTES: AppRoute[] = [
     needs: "assistant:use",
   },
   { path: "/account/mcp", page: PAGES.mcpAccess, width: "full", needs: "mcp_tokens:mint" },
-  { path: "/settings", page: PAGES.settings, width: "full", needs: "assistant:configure" },
+  { path: "/settings", page: PAGES.settings, width: "full", needs: "assistant:use" },
   ...billingRoute("UsagePage", { path: "/usage", width: "full", needs: "org:read" }),
   // Every reader sees the plan; the page keeps its buttons and invoices for owners.
   ...billingRoute("BillingPage", { path: "/billing", width: "full", needs: "org:read" }),

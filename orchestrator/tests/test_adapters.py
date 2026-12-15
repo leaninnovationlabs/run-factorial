@@ -273,6 +273,11 @@ _ALLOWED: tuple[tuple[str, str, str], ...] = (
         "An output's file link points into the code repository.",
     ),
     (
+        "api/services/inputs.py",
+        'gitlab = await project_forge(session, project) == "gitlab"',
+        "An input file's link points into the code repository.",
+    ),
+    (
         "api/routes/webhooks.py",
         'if forge_kind_for(project, kind) != "gitlab":',
         "A GitLab delivery feeds only the projects whose code is on GitLab.",

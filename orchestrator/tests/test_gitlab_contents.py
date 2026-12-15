@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import asdict
 
+from orchestrator.api.schemas.admin import ComparedFileOut
 from orchestrator.gitlab.contents import GitLabContents
 
 
@@ -81,3 +83,20 @@ async def test_compare_maps_commits_and_diffs() -> None:
             {"from": "a" * 40, "to": "b" * 40, "straight": "true"},
         )
     ]
+
+
+async def test_a_gitlab_file_with_no_diff_has_no_counts() -> None:
+    """GitLab omits a diff it judges too large; zero counts would read as an unchanged file."""
+    payload = {
+        "commits": [],
+        "diffs": [{"new_path": "big.bin", "old_path": "big.bin", "too_large": True}],
+    }
+
+    comparison = await GitLabContents(_CompareClient(payload)).compare(  # type: ignore[arg-type]
+        "group/app", "a" * 40, "b" * 40
+    )
+
+    (compared,) = comparison.files
+    assert compared.additions is None and compared.deletions is None
+    # The adopt-head preview serves it as is: a required int here answered 500.
+    assert ComparedFileOut(**asdict(compared)).additions is None

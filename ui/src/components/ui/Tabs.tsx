@@ -7,8 +7,7 @@
  * sort — a choice among peers that narrows what one view shows, not a different view.
  *
  * The two look apart on purpose. A tab's selection is a bar under it, drawn by its `::after` over
- * its own transparent bottom edge so the tab's box never changes (`PreviewPane` measures a copy of
- * it); the bar grows out from the centre, grey on hover and dark once chosen. A segmented
+ * its own transparent bottom edge so the tab's box never changes; the bar grows out from the centre, grey on hover and dark once chosen. A segmented
  * control is a sunken track whose chosen option is raised out of it, with the button's edge
  * and shadow (`--button-*`), so the choice keeps an edge in dark mode, where there is no shadow.
  *
@@ -18,7 +17,10 @@
 
 import { createContext, Fragment, type KeyboardEvent, type ReactNode, useContext } from "react";
 import { cx } from "./cx";
+import { type Glyph, Icon } from "./icons";
 import { Badge } from "./Lozenge";
+import { Tooltip } from "./Tooltip";
+import { VisuallyHidden } from "./VisuallyHidden";
 
 type TabsState = { id: string; selected: string; onChange: (value: string) => void };
 
@@ -185,6 +187,11 @@ export type SegmentOption<T extends string> = {
   value: T;
   label: string;
   count?: number;
+  /** Draws the option as this icon alone; `label` is then its tooltip and its accessible name. */
+  icon?: Glyph;
+  /** A status dot before the label, as a fill class (`ROLE_DOT`): an attempt's outcome, say. The
+   *  label still names the option; the dot repeats a status that is written elsewhere. */
+  dot?: string;
   /** A rule drawn before this option, for one that selects a different kind of thing from the
    *  ones before it rather than another slice of the same set. */
   separatorBefore?: boolean;
@@ -217,15 +224,32 @@ export function SegmentedControl<T extends string>({
             {option.separatorBefore && (
               <span aria-hidden="true" className="mx-1 h-4 shrink-0 border-l border-bold" />
             )}
-            <button
-              type="button"
-              aria-pressed={isSelected}
-              onClick={() => onChange(option.value)}
-              className={segmentLook(spacing, isSelected)}
-            >
-              {option.label}
-              {option.count !== undefined && <Badge>{option.count}</Badge>}
-            </button>
+            {option.icon ? (
+              <Tooltip content={option.label}>
+                <button
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => onChange(option.value)}
+                  className={segmentLook(spacing, isSelected)}
+                >
+                  <Icon glyph={option.icon} size="small" />
+                  <VisuallyHidden>{option.label}</VisuallyHidden>
+                </button>
+              </Tooltip>
+            ) : (
+              <button
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => onChange(option.value)}
+                className={segmentLook(spacing, isSelected)}
+              >
+                {option.dot && (
+                  <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", option.dot)} />
+                )}
+                {option.label}
+                {option.count !== undefined && <Badge>{option.count}</Badge>}
+              </button>
+            )}
           </Fragment>
         );
       })}

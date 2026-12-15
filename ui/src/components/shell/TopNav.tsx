@@ -44,7 +44,7 @@ export function TopNav({
   const canAsk = useCan("assistant:use");
   const place = useProjectPlace();
   const assistant = useAssistant();
-  // Outside a project (creating an organization) the drawer would have no project to ask about.
+  // Outside a project (creating an organization) the assistant would have no project to ask about.
   const asks = showAssistant && canAsk && place !== null;
   const folds = useMedia(BELOW_LG);
   const [searching, setSearching] = useState(false);
@@ -81,12 +81,7 @@ export function TopNav({
       {/* The third column keeps the search on the centre line, whether or not it holds a button. */}
       {asks ? (
         <div className="flex shrink-0 justify-end">
-          <IconButton
-            icon="sparkles"
-            label="Assistant"
-            aria-haspopup="dialog"
-            onClick={assistant.openDrawer}
-          />
+          <IconButton icon="sparkles" label="Assistant" onClick={assistant.openAssistant} />
         </div>
       ) : (
         <div aria-hidden="true" className="hidden lg:block" />

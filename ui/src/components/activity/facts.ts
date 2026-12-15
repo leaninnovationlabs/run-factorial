@@ -87,5 +87,6 @@ export function factsFor(entry: TimelineEntry, current = false, forge?: ForgeHos
     long: null,
     tone: "neutral",
     significant: false,
+    raw: true,
   };
 }

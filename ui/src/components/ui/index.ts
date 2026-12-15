@@ -21,7 +21,8 @@ export {
   useStableOrder,
 } from "./DataTable";
 export { DiffBlock } from "./DiffBlock";
-export { ConfirmDialog, Drawer, type DrawerHandle, ModalDialog, TextDrawer } from "./dialog";
+export { Disclosure } from "./Disclosure";
+export { ConfirmDialog, Drawer, type DrawerHandle, ModalDialog } from "./dialog";
 export {
   announce,
   FlagGroup,
@@ -31,12 +32,10 @@ export {
   useActionFeedback,
   WAITING_FOR_WORKER,
 } from "./Flag";
-export { useFitsInRow } from "./fits";
 export { Field, Form, FormFooter, RequiredLegend } from "./form";
 export { HoverCard } from "./HoverCard";
 export { InlineEditText } from "./InlineEdit";
 export { type Glyph, Icon } from "./icons";
-export { JumpRail, type JumpRailItem } from "./JumpRail";
 export { Legend } from "./Legend";
 export { Badge, Lozenge, StatusLozenge, statusFacts, Tag, TagGroup } from "./Lozenge";
 export { Meter, type MeterAppearance } from "./Meter";
@@ -64,12 +63,21 @@ export {
 } from "./NavItem";
 export { PageHeader, pageTitle, usePageTitle } from "./PageHeader";
 export { Panel } from "./Panel";
-export { ContextMenu, DropdownMenu, type MenuEntry, Popup, PopupAt } from "./Popup";
+export {
+  ContextMenu,
+  DropdownMenu,
+  type MenuEntry,
+  type MenuItem,
+  Popup,
+  PopupAt,
+} from "./Popup";
 export { Pressable } from "./Pressable";
+export { PulseDot } from "./PulseDot";
 export { RelativeTime } from "./RelativeTime";
+export { ResizeEdge } from "./ResizeEdge";
+export { SpinnerGlyph } from "./SpinnerGlyph";
 export { StackedBar } from "./StackedBar";
 export { StatTile } from "./StatTile";
-export { useScrollSpy } from "./scrollSpy";
 export {
   EmptyState,
   ErrorBoundary,

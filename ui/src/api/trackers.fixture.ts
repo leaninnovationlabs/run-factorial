@@ -67,7 +67,7 @@ export const JIRA_TRACKER: TrackerOut = {
       label: "Certificate authority",
       kind: "pem",
       required: false,
-      help: "The PEM certificate of the private authority that signed Jira's HTTPS certificate. Leave it empty when a public authority signed it.",
+      help: "The PEM certificate of the private authority that signed Jira's HTTPS certificate. Leave it empty when a public authority signed it, or one this deployment already trusts.",
       choices: [],
       default: null,
     },

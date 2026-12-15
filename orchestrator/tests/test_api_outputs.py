@@ -309,7 +309,12 @@ async def test_the_outputs_list_the_files_the_step_left_on_its_branch(
 
     repo = await _repo(async_session, run)
     assert answer["changed_files"] == [
-        {"path": path, "github_url": f"https://github.com/{repo}/blob/{COMMIT}/{path}"}
+        {
+            "path": path,
+            "github_url": f"https://github.com/{repo}/blob/{COMMIT}/{path}",
+            "additions": None,
+            "deletions": None,
+        }
         for path in ("notes.txt", PLAN, SPEC)
     ]
     assert notes.status_code == 404

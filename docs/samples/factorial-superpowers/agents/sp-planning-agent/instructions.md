@@ -55,7 +55,7 @@ Then end your turn with a short message and stop at your prompt:
 ```text
 The plan is pushed at <short commit sha>: docs/superpowers/plans/<N>-<slug>-plan.md, <K> tasks.
 The one I am least sure of: <task and why>.
-Read it in this step's Files tab and press Approve Output if it is right, or tell me what to change.
+Read it under Outputs in this step's right panel and press Approve Output if it is right, or tell me what to change.
 ```
 
 Approve Output counts for that commit only. If you push again, ask again.

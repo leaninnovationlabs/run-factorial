@@ -3,6 +3,7 @@ importing it registers both."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,10 +16,13 @@ from pydantic import SecretStr
 
 from orchestrator.actions import ContractGitHub
 from orchestrator.adapters.bindings import (
+    ActivityItem,
+    ActivityPage,
     CodeWrites,
     TicketWrites,
     TrackerCheck,
     TrackerPerson,
+    activity_page,
 )
 from orchestrator.adapters.display import GITHUB_DISPLAY, HostDisplay, TrackerDisplay
 from orchestrator.adapters.keys import NUMERIC_KEYS, KeyGrammar
@@ -30,7 +34,7 @@ from orchestrator.adapters.registry import (
     register_forge,
     register_tracker,
 )
-from orchestrator.adapters.split import SourceForge, SourceTracker
+from orchestrator.adapters.split import SourceForge, SourceTracker, login_matches
 from orchestrator.adapters.state import CommentState, IssueState, StateSource
 from orchestrator.forge.ca_file import CA_ENV_KEYS, write_run_ca_file
 from orchestrator.forge.host import GITHUB_ORIGIN, ForgeHost, github_host
@@ -103,6 +107,84 @@ def _display(ref: str, settings: object) -> TrackerDisplay:
     return _tickets(github_host(settings).web_origin, ref)
 
 
+#: How many pages of a ticket's timeline one read takes: a longer history shows its newest part.
+_ACTIVITY_PAGES: Final = 10
+
+_TIMELINE_EVENTS: Final = frozenset(
+    {"labeled", "unlabeled", "assigned", "unassigned", "review_requested", "closed", "reopened",
+     "renamed"}
+)
+
+
+_LAST_PAGE: Final = re.compile(r'[?&]page=(\d+)[^>]*>;\s*rel="last"')
+
+
+def _last_page(link: str) -> int:
+    """The page number a `Link` header's `rel="last"` names; 1 when there is no other page."""
+    found = _LAST_PAGE.search(link)
+    return int(found.group(1)) if found else 1
+
+
+def github_activity(timeline: Sequence[Any], bot_login: str) -> list[ActivityItem]:
+    """A GitHub issue timeline as activity: its comments, and the events the Ticket tab shows."""
+    items: list[ActivityItem] = []
+    for entry in timeline:
+        if not isinstance(entry, dict):
+            continue
+        event = entry.get("event")
+        at = entry.get("created_at")
+        if not isinstance(at, str) or entry.get("id") is None:
+            continue
+        if event == "commented":
+            user = entry.get("user") or {}
+            items.append(
+                ActivityItem(
+                    kind="comment",
+                    id=f"comment-{entry['id']}",
+                    at=at,
+                    actor=user.get("login"),
+                    is_bot=_is_bot(user, bot_login),
+                    body=entry.get("body") or "",
+                )
+            )
+        elif event in _TIMELINE_EVENTS:
+            actor = entry.get("actor") or {}
+            label = (entry.get("label") or {}).get("name")
+            items.append(
+                ActivityItem(
+                    kind="event",
+                    id=f"event-{entry['id']}",
+                    at=at,
+                    actor=actor.get("login"),
+                    is_bot=_is_bot(actor, bot_login),
+                    event=event,
+                    labels=(label,) if isinstance(label, str) else (),
+                    detail=_event_detail(entry),
+                )
+            )
+    return items
+
+
+def _is_bot(user: Mapping[str, Any], bot_login: str) -> bool:
+    login = user.get("login")
+    return user.get("type") == "Bot" or (
+        isinstance(login, str) and login_matches(login, bot_login)
+    )
+
+
+def _event_detail(entry: Mapping[str, Any]) -> str | None:
+    match entry.get("event"):
+        case "assigned" | "unassigned":
+            return (entry.get("assignee") or {}).get("login")
+        case "review_requested":
+            reviewer = entry.get("requested_reviewer") or entry.get("requested_team") or {}
+            return reviewer.get("login") or reviewer.get("name")
+        case "renamed":
+            return (entry.get("rename") or {}).get("to")
+        case _:
+            return None
+
+
 @dataclass(frozen=True, slots=True)
 class GitHubTracker:
     github: GitHubBundle
@@ -165,6 +247,27 @@ class GitHubTracker:
 
     def ticket_href(self, ref: str, key: str) -> str:
         return _tickets(_host(self.github).web_origin, ref).ticket_href(key)
+
+    async def issue_activity(
+        self, ref: str, key: str, *, before: str | None = None, limit: int = 100
+    ) -> ActivityPage:
+        api = await self.github.client.api(ref)
+        url = f"/repos/{ref}/issues/{int(key)}/timeline"
+
+        async def read(page: int) -> tuple[list[Any], str]:
+            response = await api.arequest("GET", url, params={"per_page": 100, "page": page})
+            batch = response.json()
+            return (batch if isinstance(batch, list) else []), response.headers.get("link", "")
+
+        # The timeline is oldest first: the newest entries are on the last pages.
+        first, link = await read(1)
+        last = _last_page(link)
+        start = max(1, last - _ACTIVITY_PAGES + 1)
+        raw: list[Any] = first if start == 1 else []
+        for page in range(max(2, start), last + 1):
+            batch, _ = await read(page)
+            raw.extend(batch)
+        return activity_page(github_activity(raw, self.bot_login), before=before, limit=limit)
 
     def media(self, ref: str) -> Any:
         del ref

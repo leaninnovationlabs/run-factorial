@@ -11,12 +11,22 @@
  * `resetKey` is what the confirmation belongs to: a new key — the ticket's condition changed under
  * a poll — closes one nobody gave for the new state. `handle` lets another control on the page
  * open it — a message whose remedy is this action — so there is still one confirmation, not two.
+ * With `anchorRef` and no trigger of its own, it hangs from another control — the More button
+ * of a menu that offers the action, which `handle` arms — and hands the focus back there.
  * `children`, when given, sit under the consequence: an optional field the confirm sends along.
  * `onDismiss` runs on Cancel and Escape, the two deliberate ways back, so such a field starts
  * empty next time; a press outside or the button pressed again keeps what was typed.
  */
 
-import { type ReactNode, type Ref, useEffect, useImperativeHandle, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type Ref,
+  type RefObject,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import { Button, type ButtonAppearance, type ButtonSpacing } from "./Button";
 import { announce } from "./Flag";
 import type { Glyph } from "./icons";
@@ -38,6 +48,7 @@ export function ConfirmPopup({
   triggerAppearance = "default",
   spacing = "default",
   handle,
+  anchorRef,
   onConfirm,
   onDismiss,
   children,
@@ -60,6 +71,8 @@ export function ConfirmPopup({
   triggerAppearance?: ButtonAppearance;
   spacing?: ButtonSpacing;
   handle?: Ref<ConfirmPopupHandle>;
+  /** Drawn with no button: the popup hangs from this element and the focus returns to it. */
+  anchorRef?: RefObject<HTMLElement | null>;
   onConfirm: () => void;
   /** Cancel or Escape. */
   onDismiss?: () => void;
@@ -75,9 +88,14 @@ export function ConfirmPopup({
     if (armed) announce(consequence);
   }, [armed, consequence]);
 
+  function focusBack() {
+    const anchor = anchorRef?.current;
+    if (!anchor) return trigger.current?.focus();
+    (anchor.matches("button") ? anchor : anchor.querySelector("button"))?.focus();
+  }
   function close() {
     setArmedFor(null);
-    requestAnimationFrame(() => trigger.current?.focus());
+    requestAnimationFrame(() => focusBack());
   }
   function dismiss() {
     close();
@@ -89,32 +107,40 @@ export function ConfirmPopup({
       isOpen={armed}
       onClose={(how) => {
         setArmedFor(null);
-        if (how === "escape") onDismiss?.();
+        if (how === "escape") {
+          onDismiss?.();
+          if (anchorRef) focusBack();
+        }
       }}
       role="dialog"
       label={title}
       placement="bottom-end"
       initialFocusRef={cancel}
-      trigger={({ ref, ...aria }) => (
-        <Button
-          {...aria}
-          ref={(node) => {
-            trigger.current = node;
-            if (typeof ref === "function") ref(node);
-            else if (ref) ref.current = node;
-          }}
-          appearance={triggerAppearance}
-          spacing={spacing}
-          iconBefore={iconBefore}
-          isSelected={armed ? true : undefined}
-          isLoading={isPending}
-          disabledReason={disabledReason}
-          aria-label={name}
-          onClick={() => (armed ? close() : setArmedFor(resetKey))}
-        >
-          {label}
-        </Button>
-      )}
+      anchorRef={anchorRef}
+      trigger={({ ref, ...aria }) =>
+        anchorRef ? (
+          <button type="button" ref={ref} hidden tabIndex={-1} aria-hidden />
+        ) : (
+          <Button
+            {...aria}
+            ref={(node) => {
+              trigger.current = node;
+              if (typeof ref === "function") ref(node);
+              else if (ref) ref.current = node;
+            }}
+            appearance={triggerAppearance}
+            spacing={spacing}
+            iconBefore={iconBefore}
+            isSelected={armed ? true : undefined}
+            isLoading={isPending}
+            disabledReason={disabledReason}
+            aria-label={name}
+            onClick={() => (armed ? close() : setArmedFor(resetKey))}
+          >
+            {label}
+          </Button>
+        )
+      }
     >
       <div className="grid w-80 max-w-full gap-3 p-4">
         <p className="text-heading-xs text-default">{title}</p>

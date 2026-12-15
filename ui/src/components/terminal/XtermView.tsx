@@ -1,6 +1,6 @@
 /**
  * The terminal emulator itself. Only ever imported lazily (`TerminalTab.tsx`): xterm and its
- * stylesheet are a chunk of their own, loaded the first time a Terminal section expands, and never
+ * stylesheet are a chunk of their own, loaded the first time the Terminal view opens, and never
  * part of the entry chunk (decision 57).
  *
  * Keys, by `typing`: `off` (someone else holds the writer seat, or nobody may type) turns xterm's

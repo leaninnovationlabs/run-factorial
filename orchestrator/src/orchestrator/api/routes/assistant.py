@@ -319,7 +319,6 @@ async def send_message(
         turn = await queue_user_message(
             session,
             conversation_id,
-            principal,
             text=body.text,
             page=body.page,
             context=[pointed.model_dump(exclude_none=True) for pointed in body.context],

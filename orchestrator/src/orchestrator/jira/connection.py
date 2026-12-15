@@ -81,7 +81,7 @@ _FIELDS: Final = (
         "pem",
         False,
         "The PEM certificate of the private authority that signed Jira's HTTPS certificate. "
-        "Leave it empty when a public authority signed it.",
+        "Leave it empty when a public authority signed it, or one this deployment already trusts.",
     ),
 )
 

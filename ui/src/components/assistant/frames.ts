@@ -39,7 +39,11 @@ export const MINI_MIN: Size = { width: 280, height: 240 };
 export const MINI_MARGIN = 16;
 
 export const DOCK_MIN = 320;
-export const DOCK_MAX = 640;
+export const DOCK_DEFAULT = 400;
+/** The narrowest window a column docks in. */
+const DOCK_WINDOW_MIN = 1280;
+/** The least the page keeps beside the column and the nav. */
+export const PAGE_MIN = 640;
 
 const between = (value: number, low: number, high: number) =>
   Math.round(Math.max(low, Math.min(high, value)));
@@ -52,8 +56,20 @@ export function clampMini(size: Size, within: Size): Size {
   };
 }
 
-export function clampDock(width: number): number {
-  return between(width, DOCK_MIN, DOCK_MAX);
+/** The column's widest: half the window, or what leaves the page its minimum beside the nav. */
+export function dockMax(windowWidth: number, navWidth: number): number {
+  return Math.max(DOCK_MIN, Math.min(windowWidth / 2, windowWidth - navWidth - PAGE_MIN));
+}
+
+export function clampDock(width: number, windowWidth: number, navWidth: number): number {
+  return between(width, DOCK_MIN, dockMax(windowWidth, navWidth));
+}
+
+/** Whether the window is wide enough to dock the column and still leave the page its minimum.
+ *  `navWidth` is the width the reader chose, not the one the column narrows it to, or showing the
+ *  column would change whether it fits. */
+export function dockFits(windowWidth: number, navWidth: number): boolean {
+  return windowWidth >= DOCK_WINDOW_MIN && windowWidth - navWidth - DOCK_MIN >= PAGE_MIN;
 }
 
 export function presetOf(size: Size): MiniPreset | null {
@@ -64,13 +80,56 @@ export function presetOf(size: Size): MiniPreset | null {
   return null;
 }
 
-export type FramePrefs = { mini: Size; dock: number; text: TextStep };
+/** `closed`: the reader closed the conversation, so a project's page no longer docks it.
+ *  `chose`: the frame beside the page the reader last asked for, if any. */
+export type FramePrefs = {
+  mini: Size;
+  dock: number;
+  text: TextStep;
+  closed: boolean;
+  chose: Frame | null;
+};
 
 export const DEFAULT_FRAME_PREFS: FramePrefs = {
   mini: MINI_PRESETS.medium,
-  dock: 400,
+  dock: DOCK_DEFAULT,
   text: "small",
+  closed: false,
+  chose: null,
 };
+
+const CHOSEN: readonly Frame[] = ["dock", "mini"];
+
+/**
+ * The frame drawn, from the one held. Inside a project a conversation the reader has not closed
+ * docks by default, for a reader who may use the assistant, or floats if the window is the frame they last chose. A dock that cannot fit
+ * floats if the reader chose it or opened it, and closes if it was only the default. Nothing is beside the page
+ * on a phone or on the assistant's own page.
+ */
+export function placeFrame(at: {
+  held: Frame;
+  inProject: boolean;
+  canAsk: boolean;
+  closed: boolean;
+  chose: Frame | null;
+  fits: boolean;
+  phone: boolean;
+  onOwnPage: boolean;
+}): Frame {
+  const wanted =
+    at.held === "closed" && at.inProject && at.canAsk && !at.closed
+      ? at.chose === "mini"
+        ? "mini"
+        : "dock"
+      : at.held;
+  if (wanted === "drawer" || wanted === "closed") return wanted;
+  if (at.phone || at.onOwnPage) return "closed";
+  // A held dock was asked for, by Dock or by opening the assistant: only the default one closes.
+  if (wanted === "dock" && !at.fits) {
+    return at.held === "dock" || at.chose === "dock" ? "mini" : "closed";
+  }
+  return wanted;
+}
 
 export const FRAMES_KEY = "sf-ui:assistant-frames";
 
@@ -85,7 +144,7 @@ export function parseFramePrefs(stored: string | null): FramePrefs {
     read = null;
   }
   if (typeof read !== "object" || read === null) return DEFAULT_FRAME_PREFS;
-  const { mini, dock, text } = read as Record<string, unknown>;
+  const { mini, dock, text, closed, chose } = read as Record<string, unknown>;
   const size = mini as Partial<Size> | null | undefined;
   return {
     // Its upper limit is the window's, which is known only where the window is drawn.
@@ -96,8 +155,11 @@ export function parseFramePrefs(stored: string | null): FramePrefs {
             height: Math.round(Math.max(MINI_MIN.height, size.height)),
           }
         : DEFAULT_FRAME_PREFS.mini,
-    dock: finite(dock) ? clampDock(dock) : DEFAULT_FRAME_PREFS.dock,
+    // Its upper limit is the window's too, applied where the column is drawn.
+    dock: finite(dock) ? Math.round(Math.max(DOCK_MIN, dock)) : DEFAULT_FRAME_PREFS.dock,
     text: TEXT_STEPS.includes(text as TextStep) ? (text as TextStep) : DEFAULT_FRAME_PREFS.text,
+    closed: closed === true,
+    chose: CHOSEN.includes(chose as Frame) ? (chose as Frame) : null,
   };
 }
 

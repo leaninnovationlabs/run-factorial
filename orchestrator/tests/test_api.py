@@ -624,6 +624,12 @@ async def test_ticket_issue_reads_the_project_repo_live(
         "body": "The remit-to address is wrong.",
         "state": "open",
         "url": "https://tracker.test/northwind/harbor-invoices/204",
+        "author": None,
+        "created_at": None,
+        "updated_at": None,
+        "comment_count": None,
+        "assignees": ["operator"],
+        "labels": ["factorial:plan"],
     }
 
 

@@ -23,7 +23,7 @@ export interface EventFacts {
    * formatted one — the value changes every second and `factsFor` is computed once per poll.
    */
   dueAt?: string;
-  /** Folded behind a click, because it has no bounded length. */
+  /** Folded under its row behind a Disclosure. */
   long: LongContent | null;
   tone: ConditionTone;
   /**
@@ -32,6 +32,8 @@ export interface EventFacts {
    * that scanning lands on the events that mean something.
    */
   significant: boolean;
+  /** The row of a type this dashboard does not know, whose fact is a raw field and its value. */
+  raw?: boolean;
 }
 
 export type Say = (text: string) => string;

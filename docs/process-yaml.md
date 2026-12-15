@@ -265,7 +265,7 @@ is not the one the step's `workspace.branch` names, the step's own postcondition
 accept a rework that needs no change, push a commit to the PR: the gate cannot be
 approved until the rework is accepted.
 
-**Request changes from the dashboard.** While a gate waits, and its `onReject.rerunStep` is an agent step whose latest run succeeded, the dashboard offers **Request changes**: on the ticket's "Waiting for a review" message, and in that run's Output drawer. Sending it records a `step_changes_requested` event. On its next pass the loop rejects the gate through its own `onReject`: the same label, assignees and rerun as a GitHub rejection. The new attempt receives the text as a `change_request` input, beside whatever `onReject.inputs` declares. The same pass posts the text exactly as written to the PR the gate rejected, with the email of the person who sent it. Approval stays on GitHub. A gate without `onReject`, or whose `rerunStep` is not an agent step, offers nothing. A request after the PR merged is refused with a reason and undoes nothing. So is a request for an attempt that is no longer the latest. Any person signed in to the dashboard may send one. A change request can only send the work back. It never approves, merges or advances a gate.
+**Request changes from the dashboard.** While a gate waits, and its `onReject.rerunStep` is an agent step whose latest run succeeded, the dashboard offers **Request changes** in the gate's Approval view on the ticket page. Sending it records a `step_changes_requested` event. On its next pass the loop rejects the gate through its own `onReject`: the same label, assignees and rerun as a GitHub rejection. The new attempt receives the text as a `change_request` input, beside whatever `onReject.inputs` declares. The same pass posts the text exactly as written to the PR the gate rejected, with the email of the person who sent it. Approval stays on GitHub. A gate without `onReject`, or whose `rerunStep` is not an agent step, offers nothing. A request after the PR merged is refused with a reason and undoes nothing. So is a request for an attempt that is no longer the latest. Any person signed in to the dashboard may send one. A change request can only send the work back. It never approves, merges or advances a gate.
 
 **Redo from the dashboard.** While a gate waits, the dashboard offers **Redo <step>** for the step the gate reviews: its `onReject.rerunStep`, or else the one agent step whose `workspace.branch` is the gate's `pr.head` (`{slug}` as `*`). The current step of a ticket that is not at a gate offers **Redo** for itself. A redo throws away that step and every step its `next` edges reach, never an `onReject` edge: their runs end and are set aside, their open PRs close and their branches are deleted, and the step runs again from a clean start on the same pinned config. A branch that a kept step's template also names stays, with its PRs. Merged work stays merged. The dashboard asks once, with an optional note for the fresh agent, and shows no preview: the timeline's **Redone** row and the issue comment say what the redo did.
 
@@ -342,10 +342,9 @@ review re-rejects on the same tick. The result is a permanent automatic loop. Th
 
 For setup and troubleshooting, follow [How to enable previews for a repository](https://www.runfactorial.com/docs/previews/).
 
-Any step except a `human_gate` may declare `preview:`. Each run of that step then has a Preview
-section in its **Output** drawer on the ticket page. It opens beside the run's Terminal section
-and shows the URL for that run, or the files the step declares. For a step with no agent run,
-the Transcript switch in the Terminal section shows the step's activity.
+Any step except a `human_gate` may declare `preview:`. On the ticket page, the side panel of
+that step's tab then lists the run's outputs: the live preview at the URL for that run, and the
+files the step declares. Each opens as a tab of its own.
 
 ```yaml
 - name: build
@@ -478,8 +477,8 @@ at run time, such as one report for each check:
 - Each file that matches gets its own tab. The tab shows only the files that the step's attempts
   changed on the branch and that are still there at the end of the run. The tabs are in path
   order.
-- A pattern shows at most 50 files. When more files match, a notice gives the count and a link
-  to the folder on GitHub.
+- A pattern shows at most 50 files. When more files match, a note under **Outputs** in the side
+  panel gives the count and a link to the folder on GitHub.
 - A file shows in one tab only. A path without `*` gets its file first. Then each pattern, in
   order, gets the files that no tab before it shows. A pattern adds no tab when all of its files
   already show.
@@ -860,9 +859,8 @@ Notes:
 
 - **The step waits for a person.** When the agent stops at its prompt with this unmet, the
   session parks under `factorial:waiting`, however it stopped, and costs no attempt. The person
-  reads the work, which the Files view shows as of the session's latest stop, and presses
-  **Approve Output** in the run's Output drawer: in the footer under Files or Preview when the step has
-  them, in the terminal otherwise. The loop accepts the run once
+  reads the work, which the step's outputs show as of the session's latest stop, and presses
+  **Approve Output** in the Approval view of the step's tab. The loop accepts the run once
   every other postcondition holds too.
 - **Approve Output waits for the files to catch up.** When the branch moves while the session waits (a
   push, a bot, **Update branch**), the files are read again at the next tick, or at a parked

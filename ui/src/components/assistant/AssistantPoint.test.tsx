@@ -13,6 +13,15 @@ import { pushLayer } from "../ui/layers";
 import { useAssistant, usePointEntries } from "./AssistantProvider";
 import { chatItem, mountInAssistant, stubChatApi } from "./testFakes";
 
+/** A frame's switch, from its header's More menu. */
+async function frameSwitch(scope: HTMLElement | null, label: string) {
+  await click(scope?.querySelector<HTMLElement>('[aria-label="More"]') ?? null);
+  const item = [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find(
+    (found) => found.textContent?.trim() === label,
+  );
+  await click(item ?? null);
+}
+
 let view: Mounted | null = null;
 
 beforeEach(() => {
@@ -38,7 +47,12 @@ const POINTED = {
   href: "/tickets/212",
 };
 
-const drawer = () => document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+/** The frame the conversation is in: the floating window, where the 1024px test window has no
+ *  room for the dock, or the Drawer when a test opens it. */
+const modal = () => document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+const chatFrame = () =>
+  document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]') ??
+  document.querySelector<HTMLElement>("[data-assistant-mini]");
 const mini = () => document.querySelector<HTMLElement>("[data-assistant-mini]");
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]');
 const entries = () =>
@@ -112,7 +126,7 @@ async function choose(entry: string) {
 async function pointAndAdd() {
   await rightClick(at("[data-cell]"));
   await choose("Add to current conversation");
-  await until(() => drawer()?.textContent?.includes("which tickets are blocked?"));
+  await until(() => chatFrame()?.textContent?.includes("which tickets are blocked?"));
 }
 
 describe("the right-click menu", () => {
@@ -144,7 +158,7 @@ describe("the right-click menu", () => {
   test("the conversation itself keeps the browser's menu", async () => {
     await onPage();
     await pointAndAdd();
-    const reply = drawer()?.querySelector('[data-speaker="assistant"]') as HTMLElement;
+    const reply = chatFrame()?.querySelector('[data-speaker="assistant"]') as HTMLElement;
     expect(await rightClick(reply)).toBe(false);
   });
 });
@@ -183,8 +197,8 @@ describe("a place with a menu of its own", () => {
       "Add to current conversation",
     ]);
     await click(byText(own ?? document.body, "button", "Add to current conversation"));
-    await until(() => drawer()?.textContent?.includes("which tickets are blocked?"));
-    await press("Enter", drawer()?.querySelector("textarea") ?? document);
+    await until(() => chatFrame()?.textContent?.includes("which tickets are blocked?"));
+    await press("Enter", chatFrame()?.querySelector("textarea") ?? document);
     await settle();
     expect(send).toHaveBeenCalledExactlyOnceWith(8, {
       text: "",
@@ -216,8 +230,8 @@ describe("a place with a menu of its own", () => {
     const mounted = await mountInAssistant(<Long />, { at: "/projects/9041/configuration" });
     view = mounted.view;
     await click(view.container.querySelector("[data-long]"));
-    await until(() => drawer()?.textContent?.includes("which tickets are blocked?"));
-    await press("Enter", drawer()?.querySelector("textarea") ?? document);
+    await until(() => chatFrame()?.textContent?.includes("which tickets are blocked?"));
+    await press("Enter", chatFrame()?.querySelector("textarea") ?? document);
     await settle();
     const [, body] = send.mock.calls[0] ?? [];
     expect(body?.context?.[0]?.label).toHaveLength(80);
@@ -255,8 +269,8 @@ describe("a selection made by the right-click itself", () => {
     select(at("[data-cell]"));
     await rightClick(at("[data-cell]"));
     await choose("Add to current conversation");
-    await until(() => drawer()?.querySelector("[data-pointed-chip]"));
-    expect(chips(drawer())).toEqual([ROW]);
+    await until(() => chatFrame()?.querySelector("[data-pointed-chip]"));
+    expect(chips(chatFrame())).toEqual([ROW]);
     expect(String(window.getSelection())).toBe("");
   });
 
@@ -266,17 +280,17 @@ describe("a selection made by the right-click itself", () => {
     await pressRight(at("[data-cell]"));
     await rightClick(at("[data-cell]"));
     await choose("Add to current conversation");
-    await until(() => drawer()?.querySelector("[data-pointed-chip]"));
-    expect(chips(drawer())).toEqual(['"Blocked"']);
+    await until(() => chatFrame()?.querySelector("[data-pointed-chip]"));
+    expect(chips(chatFrame())).toEqual(['"Blocked"']);
   });
 });
 
 describe("what was pointed at", () => {
-  test("Add to current conversation opens the Drawer with a chip, and the message carries it", async () => {
+  test("Add to current conversation opens the conversation with a chip, and the message carries it", async () => {
     const { send } = await onPage();
     await pointAndAdd();
-    expect(chips(drawer())).toEqual([ROW]);
-    const field = drawer()?.querySelector("textarea") ?? null;
+    expect(chips(chatFrame())).toEqual([ROW]);
+    const field = chatFrame()?.querySelector("textarea") ?? null;
     expect(document.activeElement).toBe(field);
     await type(field, "Why is this blocked?");
     await press("Enter", field ?? document);
@@ -286,13 +300,13 @@ describe("what was pointed at", () => {
       page: "/projects/9041/tickets",
       context: [POINTED],
     });
-    expect(chips(drawer())).toEqual([]);
+    expect(chips(chatFrame())).toEqual([]);
   });
 
   test("a message can be the chip alone", async () => {
     const { send } = await onPage();
     await pointAndAdd();
-    await press("Enter", drawer()?.querySelector("textarea") ?? document);
+    await press("Enter", chatFrame()?.querySelector("textarea") ?? document);
     await settle();
     expect(send).toHaveBeenCalledExactlyOnceWith(8, {
       text: "",
@@ -305,27 +319,27 @@ describe("what was pointed at", () => {
     const { send } = await onPage();
     send.mockRejectedValue(new Error("no"));
     await pointAndAdd();
-    await press("Enter", drawer()?.querySelector("textarea") ?? document);
+    await press("Enter", chatFrame()?.querySelector("textarea") ?? document);
     await settle();
-    expect(chips(drawer())).toEqual([ROW]);
+    expect(chips(chatFrame())).toEqual([ROW]);
   });
 
   test("its remove button takes it out", async () => {
     await onPage();
     await pointAndAdd();
-    await click(drawer()?.querySelector(`[aria-label="Remove ${ROW}"]`));
-    expect(chips(drawer())).toEqual([]);
+    await click(chatFrame()?.querySelector(`[aria-label="Remove ${ROW}"]`));
+    expect(chips(chatFrame())).toEqual([]);
   });
 
   test("with the small window open the chip lands there, and no Drawer opens", async () => {
     await onPage();
     await click(byText(view?.container ?? document.body, "button", "Open the Drawer"));
-    await until(() => drawer()?.textContent?.includes("which tickets are blocked?"));
-    await click(drawer()?.querySelector('[aria-label="Float"]'));
+    await until(() => chatFrame()?.textContent?.includes("which tickets are blocked?"));
+    await frameSwitch(chatFrame(), "Float");
     await until(() => mini());
     await rightClick(at("[data-cell]"));
     await choose("Add to current conversation");
-    expect(drawer()).toBeNull();
+    expect(modal()).toBeNull();
     expect(chips(mini())).toEqual([ROW]);
     expect(document.activeElement).toBe(mini()?.querySelector("textarea"));
   });
@@ -333,8 +347,8 @@ describe("what was pointed at", () => {
   test("with a drawer or a dialog over the page, the Drawer opens on top of it, not a frame under it", async () => {
     await onPage();
     await click(byText(view?.container ?? document.body, "button", "Open the Drawer"));
-    await until(() => drawer()?.textContent?.includes("which tickets are blocked?"));
-    await click(drawer()?.querySelector('[aria-label="Float"]'));
+    await until(() => chatFrame()?.textContent?.includes("which tickets are blocked?"));
+    await frameSwitch(chatFrame(), "Float");
     await until(() => mini());
     // A modal layer, as another drawer is one: the overlay stack makes the app's root inert.
     const root = document.createElement("div");
@@ -345,8 +359,8 @@ describe("what was pointed at", () => {
     try {
       await rightClick(at("[data-cell]"));
       await choose("Add to current conversation");
-      await until(() => drawer()?.querySelector("[data-pointed-chip]"));
-      expect(chips(drawer())).toEqual([ROW]);
+      await until(() => chatFrame()?.querySelector("[data-pointed-chip]"));
+      expect(chips(chatFrame())).toEqual([ROW]);
       expect(mini()).toBeNull();
     } finally {
       closeOther();
@@ -358,8 +372,8 @@ describe("what was pointed at", () => {
   test("its card is drawn on the page, so the window around the chip cannot cut it off", async () => {
     await onPage();
     await click(byText(view?.container ?? document.body, "button", "Open the Drawer"));
-    await until(() => drawer()?.textContent?.includes("which tickets are blocked?"));
-    await click(drawer()?.querySelector('[aria-label="Float"]'));
+    await until(() => chatFrame()?.textContent?.includes("which tickets are blocked?"));
+    await frameSwitch(chatFrame(), "Float");
     await until(() => mini());
     await rightClick(at("[data-cell]"));
     await choose("Add to current conversation");
@@ -387,16 +401,16 @@ describe("what was pointed at", () => {
       archived_at: null,
     });
     await pointAndAdd();
-    await click(drawer()?.querySelector('[aria-label="Close"]'));
+    await click(chatFrame()?.querySelector('[aria-label="Close"]'));
     await settle(300);
     await rightClick(at("[data-cell]"));
     await choose("Start new conversation");
-    await until(() => drawer()?.querySelector("textarea"));
+    await until(() => chatFrame()?.querySelector("textarea"));
     await settle();
-    expect(drawer()?.textContent).toContain("Ask Factorial Assistant");
-    expect(drawer()?.textContent).not.toContain("which tickets are blocked?");
-    expect(chips(drawer())).toEqual([ROW]);
-    await press("Enter", drawer()?.querySelector("textarea") ?? document);
+    expect(chatFrame()?.textContent).toContain("Ask Factorial Assistant");
+    expect(chatFrame()?.textContent).not.toContain("which tickets are blocked?");
+    expect(chips(chatFrame())).toEqual([ROW]);
+    await press("Enter", chatFrame()?.querySelector("textarea") ?? document);
     await settle();
     expect(create).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledExactlyOnceWith(9, {
@@ -420,16 +434,16 @@ describe("what was pointed at", () => {
     const mounted = await mountInAssistant(<Page />, { at: "/projects/9041/tickets" });
     view = mounted.view;
     await click(byText(view.container, "button", "Open the Drawer"));
-    await until(() => drawer()?.textContent?.includes("Ask Factorial Assistant"));
+    await until(() => chatFrame()?.textContent?.includes("Ask Factorial Assistant"));
     await until(() => vi.mocked(api.getAssistantItems).mock.calls.length > 0);
     await settle();
-    await click(drawer()?.querySelector('[aria-label="Close"]'));
+    await click(chatFrame()?.querySelector('[aria-label="Close"]'));
     await settle(300);
     await rightClick(at("[data-cell]"));
     await choose("Start new conversation");
-    await until(() => drawer()?.querySelector("textarea"));
+    await until(() => chatFrame()?.querySelector("textarea"));
     await settle();
-    await press("Enter", drawer()?.querySelector("textarea") ?? document);
+    await press("Enter", chatFrame()?.querySelector("textarea") ?? document);
     await settle();
     expect(create).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledExactlyOnceWith(8, {
@@ -445,8 +459,8 @@ describe("what was pointed at", () => {
       await rightClick(at("[data-cell]"));
       await choose("Add to current conversation");
     }
-    await until(() => drawer()?.querySelector("textarea"));
-    expect(chips(drawer())).toHaveLength(5);
+    await until(() => chatFrame()?.querySelector("textarea"));
+    expect(chips(chatFrame())).toHaveLength(5);
     expect(document.body.textContent).toContain("five things");
   });
 
@@ -463,8 +477,8 @@ describe("what was pointed at", () => {
     const mounted = await mountInAssistant(<Page />, { at: "/projects/9041/tickets" });
     view = mounted.view;
     await click(byText(view.container, "button", "Open the Drawer"));
-    await until(() => drawer()?.textContent?.includes("Why is this blocked?"));
-    expect(chips(drawer()?.querySelector('[data-speaker="person"]') ?? null)).toEqual([ROW]);
+    await until(() => chatFrame()?.textContent?.includes("Why is this blocked?"));
+    expect(chips(chatFrame()?.querySelector('[data-speaker="person"]') ?? null)).toEqual([ROW]);
   });
 });
 
@@ -472,8 +486,8 @@ describe("files", () => {
   test("a message's files go to the API by name and bytes, and the sent message names them", async () => {
     const { send } = await onPage();
     await click(byText(view?.container ?? document.body, "button", "Open the Drawer"));
-    await until(() => drawer()?.textContent?.includes("which tickets are blocked?"));
-    const input = drawer()?.querySelector<HTMLInputElement>('input[type="file"]') ?? null;
+    await until(() => chatFrame()?.textContent?.includes("which tickets are blocked?"));
+    const input = chatFrame()?.querySelector<HTMLInputElement>('input[type="file"]') ?? null;
     Object.defineProperty(input, "files", {
       configurable: true,
       value: [new File(["timed out"], "worker.log", { type: "text/plain" })],
@@ -481,9 +495,9 @@ describe("files", () => {
     await act(async () => {
       input?.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    await until(() => drawer()?.querySelector("[data-file-chip]"));
-    await type(drawer()?.querySelector("textarea"), "Why did it time out?");
-    await press("Enter", drawer()?.querySelector("textarea") ?? document);
+    await until(() => chatFrame()?.querySelector("[data-file-chip]"));
+    await type(chatFrame()?.querySelector("textarea"), "Why did it time out?");
+    await press("Enter", chatFrame()?.querySelector("textarea") ?? document);
     await settle();
     expect(send).toHaveBeenCalledExactlyOnceWith(8, {
       text: "Why did it time out?",
@@ -508,8 +522,8 @@ describe("files", () => {
     const mounted = await mountInAssistant(<Page />, { at: "/projects/9041/tickets" });
     view = mounted.view;
     await click(byText(view.container, "button", "Open the Drawer"));
-    await until(() => drawer()?.querySelector('[data-speaker="person"] [data-file-chip]'));
-    const said = drawer()?.querySelector('[data-speaker="person"]');
+    await until(() => chatFrame()?.querySelector('[data-speaker="person"] [data-file-chip]'));
+    const said = chatFrame()?.querySelector('[data-speaker="person"]');
     expect(
       [...(said?.querySelectorAll("[data-file-chip]") ?? [])].map((c) => c.textContent),
     ).toEqual(["shot.png", "worker.log"]);
@@ -520,23 +534,24 @@ describe("the way back from a chip", () => {
   const card = () => document.querySelector<HTMLElement>('[role="dialog"]:not([aria-modal])');
   const linkIn = (name: string) => byText(card() ?? document.body, "a, button", name);
 
-  test("its card links to the page the thing links to, and following it leaves the Drawer", async () => {
+  test("its card links to the page the thing links to, and following it keeps the conversation beside the page", async () => {
     const mounted = await onPage();
     await pointAndAdd();
-    await click(drawer()?.querySelector("footer [data-pointed-chip] button"));
+    await click(chatFrame()?.querySelector("footer [data-pointed-chip] button"));
     await until(() => card());
     expect(linkIn("Open the linked page")).not.toBeNull();
     await click(linkIn("Open the linked page"));
     await settle(300);
     expect(mounted.where()).toBe("/tickets/212");
-    expect(drawer()).toBeNull();
+    expect(modal()).toBeNull();
+    expect(mini()).not.toBeNull();
   });
 
   test("its card shows where the thing was: the page opens and the thing is ringed", async () => {
     const mounted = await onPage();
     await click(byText(view?.container ?? document.body, "button", "Open the Drawer"));
-    await until(() => drawer()?.textContent?.includes("which tickets are blocked?"));
-    await click(drawer()?.querySelector('[aria-label="Float"]'));
+    await until(() => chatFrame()?.textContent?.includes("which tickets are blocked?"));
+    await frameSwitch(chatFrame(), "Float");
     await until(() => mini());
     await rightClick(at("[data-cell]"));
     await choose("Add to current conversation");
@@ -570,8 +585,8 @@ describe("the way back from a chip", () => {
     const mounted = await mountInAssistant(<Page />, { at: "/projects/9041/tickets" });
     view = mounted.view;
     await click(byText(view.container, "button", "Open the Drawer"));
-    await until(() => drawer()?.querySelector("[data-pointed-chip]"));
-    for (const chip of drawer()?.querySelectorAll("[data-pointed-chip] button") ?? []) {
+    await until(() => chatFrame()?.querySelector("[data-pointed-chip]"));
+    for (const chip of chatFrame()?.querySelectorAll("[data-pointed-chip] button") ?? []) {
       await click(chip);
       await until(() => card());
       expect(card()?.querySelector("a, button")).toBeNull();

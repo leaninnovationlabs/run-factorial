@@ -1,6 +1,7 @@
 /** The dev catalogue's parts that compose design primitives: tabs, states, overlays, a table. */
 
 import { useState } from "react";
+import { ROLE_DOT } from "../../status";
 import { BarList } from "./BarList";
 import { Button } from "./Button";
 import { Code, CodeBlock, CopyButton } from "./Code";
@@ -8,7 +9,8 @@ import { ConfirmPopup } from "./ConfirmPopup";
 import { Row, Section } from "./catalogue";
 import { DataTable } from "./DataTable";
 import { DiffBlock } from "./DiffBlock";
-import { ConfirmDialog, Drawer, ModalDialog, TextDrawer } from "./dialog";
+import { Disclosure } from "./Disclosure";
+import { ConfirmDialog, Drawer, ModalDialog } from "./dialog";
 import { showFlag } from "./Flag";
 import { HoverCard } from "./HoverCard";
 import { InlineEditText } from "./InlineEdit";
@@ -19,7 +21,10 @@ import { Metric } from "./Metric";
 import { InlineMessage } from "./messages";
 import { Panel } from "./Panel";
 import { ContextMenu, DropdownMenu, PopupAt } from "./Popup";
+import { Pressable } from "./Pressable";
+import { PulseDot } from "./PulseDot";
 import { RelativeTime } from "./RelativeTime";
+import { ResizeEdge } from "./ResizeEdge";
 import { StackedBar } from "./StackedBar";
 import { StatTile } from "./StatTile";
 import { EmptyState, Skeleton, SkeletonRows, Spinner } from "./states";
@@ -70,6 +75,8 @@ const ROWS: TicketRow[] = [
 export function Navigation() {
   const [tab, setTab] = useState("tickets");
   const [order, setOrder] = useState("newest");
+  const [strip, setStrip] = useState("steps");
+  const [attempt, setAttempt] = useState("2");
   return (
     <Section title="Tabs and segments">
       <Tabs id="catalogue-tabs" selected={tab} onChange={setTab}>
@@ -95,7 +102,96 @@ export function Navigation() {
           { value: "oldest", label: "Oldest first", count: 3 },
         ]}
       />
+      <SegmentedControl
+        label="Minimized process shows"
+        spacing="compact"
+        value={strip}
+        onChange={setStrip}
+        options={[
+          { value: "steps", label: "Show the steps", icon: "process-steps" },
+          { value: "status", label: "Show the status only", icon: "process-status" },
+        ]}
+      />
+      <SegmentedControl
+        label="Attempt"
+        spacing="compact"
+        value={attempt}
+        onChange={setAttempt}
+        options={[
+          { value: "2", label: "#2", dot: ROLE_DOT.information },
+          { value: "1", label: "#1", dot: ROLE_DOT.danger },
+        ]}
+      />
     </Section>
+  );
+}
+
+export function FoldsAndDots() {
+  const [open, setOpen] = useState(true);
+  const [iconOpen, setIconOpen] = useState(false);
+  return (
+    <Section title="Folds, edges and dots">
+      <Row label="Disclosure">
+        <Disclosure open={open} onToggle={() => setOpen(!open)} controls="catalogue-fold">
+          <span className="font-semibold">Process</span>
+        </Disclosure>
+        <span id="catalogue-fold" hidden={!open} className="text-body-sm text-subtle">
+          What it shows.
+        </span>
+        <Disclosure
+          open={iconOpen}
+          onToggle={() => setIconOpen(!iconOpen)}
+          label="Show or hide the attempts"
+          controls="catalogue-fold-icon"
+        />
+        <span id="catalogue-fold-icon" hidden={!iconOpen} className="text-body-sm text-subtle">
+          The attempts.
+        </span>
+      </Row>
+      <Row label="ResizeEdge">
+        <CatalogueEdges />
+      </Row>
+      <Row label="Pressable warning">
+        <Pressable appearance="warning" className="px-3 py-2">
+          Waits for you
+        </Pressable>
+        <Pressable appearance="warning" isSelected className="px-3 py-2">
+          Waits for you, selected
+        </Pressable>
+      </Row>
+      <Row label="PulseDot">
+        <PulseDot tone="bg-chart-neutral" />
+        <PulseDot tone="bg-chart-warning" live />
+      </Row>
+    </Section>
+  );
+}
+
+function CatalogueEdges() {
+  const [sizes, setSizes] = useState({ left: 160, right: 160, top: 64 });
+  const edge = (side: "left" | "right" | "top") => (
+    <ResizeEdge
+      side={side}
+      label={`Resize the ${side} sample`}
+      value={sizes[side]}
+      min={side === "top" ? 48 : 120}
+      max={side === "top" ? 128 : 240}
+      onChange={(size) => setSizes((was) => ({ ...was, [side]: size }))}
+      onReset={() => setSizes((was) => ({ ...was, [side]: side === "top" ? 64 : 160 }))}
+    />
+  );
+  return (
+    <>
+      <div style={{ width: sizes.right }} className="relative h-16 rounded-sm bg-neutral">
+        {edge("right")}
+      </div>
+      <div style={{ width: sizes.left }} className="relative h-16 rounded-sm bg-neutral">
+        {edge("left")}
+      </div>
+      <div style={{ height: sizes.top }} className="relative w-40 rounded-sm bg-neutral">
+        {edge("top")}
+      </div>
+    </>
   );
 }
 
@@ -160,7 +256,7 @@ export function CodeAndFigures() {
 }
 
 export function Overlays() {
-  const [open, setOpen] = useState<"drawer" | "modal" | "confirm" | "text" | null>(null);
+  const [open, setOpen] = useState<"drawer" | "modal" | "confirm" | null>(null);
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
   const [promptAt, setPromptAt] = useState<{ x: number; y: number } | null>(null);
   const folderEntries = [
@@ -184,7 +280,6 @@ export function Overlays() {
         <Button appearance="danger" onClick={() => setOpen("confirm")}>
           Delete runtime
         </Button>
-        <Button onClick={() => setOpen("text")}>Open text drawer</Button>
       </Row>
       <Row label="menus and tips">
         <DropdownMenu
@@ -319,14 +414,6 @@ export function Overlays() {
           confirmLabel="Delete runtime"
           onCancel={() => setOpen(null)}
           onConfirm={() => setOpen(null)}
-        />
-      )}
-      {open === "text" && (
-        <TextDrawer
-          title="Run summary"
-          subtitle="spec · attempt 1"
-          body="The same drawer, for reading."
-          onClose={() => setOpen(null)}
         />
       )}
     </Section>

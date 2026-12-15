@@ -26,13 +26,13 @@ from orchestrator.db.models import (
     ChatTurn,
     ChatTurnStatus,
     ChatTurnTrigger,
+    OrganizationSetting,
 )
 from orchestrator.mcp_server.chat.scope import ChatScope
 from orchestrator.plans import Credit, Unmetered
 from orchestrator.settings import ManagedModel, Settings
 from runtime.assistant.contract import TurnDone, TurnStop
 from tests.api_harness import (
-    CHAT_OWNER,
     TOKEN,
     build_app,
     client_for,
@@ -114,7 +114,6 @@ async def test_managed_turn_refused_when_exhausted(async_session: AsyncSession) 
         await queue_user_message(
             async_session,
             conversation.id,
-            CHAT_OWNER,
             text="hi",
             page=None,
             multi_org=True,
@@ -140,7 +139,6 @@ async def test_managed_send_refused_without_access(async_session: AsyncSession) 
         await queue_user_message(
             async_session,
             conversation.id,
-            CHAT_OWNER,
             text="hi",
             page=None,
             multi_org=True,
@@ -233,7 +231,6 @@ async def _settled(maker: async_sessionmaker[AsyncSession], plans: Unmetered) ->
             status=ChatProposalStatus.SUCCEEDED,
             result={},
             line="Approved.",
-            owner=conversation.owner,
             now=datetime.now(UTC),
             item_id=item_id,
             managed=LENT,
@@ -274,6 +271,27 @@ async def test_no_continuation_without_access(maker: async_sessionmaker[AsyncSes
         notices = await kinds(maker, conversation_id, ChatItemKind.NOTICE)
     assert turns == []
     assert "no active trial or subscription" in notices[-1].payload["text"]
+
+
+@pytest.mark.usefixtures("clean_chat")
+async def test_no_continuation_once_the_month_s_credit_is_used(
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """An approval must not spend past the credit a typed message is refused at."""
+    conversation_id = await _settled(maker, _Spent())
+
+    async with maker() as session:
+        turns = (
+            await session.scalars(
+                select(ChatTurn).where(
+                    ChatTurn.conversation_id == conversation_id,
+                    ChatTurn.trigger == ChatTurnTrigger.APPROVAL,
+                )
+            )
+        ).all()
+        notices = await kinds(maker, conversation_id, ChatItemKind.NOTICE)
+    assert turns == []
+    assert "model credit" in notices[-1].payload["text"]
 
 
 @pytest.mark.usefixtures("clean_chat")
@@ -332,3 +350,24 @@ async def test_stored_credential_keeps_backend(async_session: AsyncSession) -> N
     loaded = await svc.load_assistant_settings(async_session, organization.id, managed_key=True)
 
     assert (loaded.backend, loaded.auth_mode) == ("codex_cli", "api_key")
+
+
+async def test_a_document_saved_with_the_removed_person_budget_still_loads(
+    async_session: AsyncSession,
+) -> None:
+    """Every organization that saved before the per-person budget went stored it; refusing the
+    key would turn their assistant off."""
+    organization = await new_organization(async_session)
+    async_session.add(
+        OrganizationSetting(
+            organization_id=organization.id,
+            key=svc.SETTING_KEY,
+            value={"enabled": True, "daily_budget_usd": "20.00"},
+            updated_by="test",
+        )
+    )
+    await async_session.flush()
+
+    loaded = await svc.load_assistant_settings(async_session, organization.id, managed_key=True)
+
+    assert loaded == AssistantSettings(enabled=True)

@@ -350,7 +350,7 @@ function SettingsPanels({ data, save }: { data: AssistantSettingsOut; save: Save
             </Section>
             <Section
               title="Limits"
-              description="What one reply may spend, and what one person and the whole organization may spend in a day."
+              description="What one reply may spend, and what the whole organization may spend in a day."
             >
               <div className="grid gap-4 sm:grid-cols-2">
                 <TextField
@@ -368,14 +368,6 @@ function SettingsPanels({ data, save }: { data: AssistantSettingsOut; save: Save
                   onChange={(event) => set("max_steps", event.target.value)}
                   helperMessage="One step is one model response and the tools it calls."
                   errorMessage={errors.max_steps}
-                />
-                <TextField
-                  label="Daily budget per person (USD)"
-                  inputMode="decimal"
-                  value={draft.daily_budget_usd}
-                  onChange={(event) => set("daily_budget_usd", event.target.value)}
-                  helperMessage="Checked when a message is sent."
-                  errorMessage={errors.daily_budget_usd}
                 />
                 <TextField
                   label="Daily budget for the organization (USD)"

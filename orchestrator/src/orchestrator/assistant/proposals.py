@@ -30,6 +30,7 @@ from orchestrator.api.services.actor import Actor
 from orchestrator.api.services.assistant_settings import (
     load_assistant_settings,
     managed_access_refused,
+    managed_credit_refused,
 )
 from orchestrator.api.services.errors import Conflict, NotFound, ServiceError, render
 from orchestrator.api.services.organizations import conversation_organization_id
@@ -103,13 +104,10 @@ _TITLES: Final = {spec.name: spec.title for spec in ALL_TOOLS}
 _NO_SUCH: Final = "No such proposal."
 #: What to look at after a run that failed unexpectedly; every other write acts on a ticket.
 _LOOK_AT: Final = {"factorial_config_commit": "the factorial branch"}
-_BUDGET_SPENT: Final = {
-    "person": "Your daily budget for the assistant is spent, so it will not reply until tomorrow.",
-    "organization": (
-        "The organization's daily budget for the assistant is spent, so it will not reply until "
-        "tomorrow."
-    ),
-}
+_BUDGET_SPENT: Final = (
+    "The organization's daily budget for the assistant is spent, so it will not reply until "
+    "tomorrow."
+)
 
 
 class Expired(ServiceError):
@@ -279,16 +277,16 @@ async def _settle(
     status: ChatProposalStatus,
     result: JsonDict,
     line: str,
-    owner: str,
     now: datetime,
     item_id: int,
     managed: ManagedModel,
     plans: Plans,
 ) -> ChatProposal:
     """The run's outcome on the proposal and its card, a notice, and the continuation turn
-    unless a daily budget, the owner's or the organization's, is spent, or the managed key
-    runs for an organization whose plan lets it start nothing. A conversation deleted
-    as the run went takes the card with it, so only the outcome comes back."""
+    unless the organization's daily budget is spent, or the managed key runs for an
+    organization whose plan lets it start nothing or whose month's credit is used. A
+    conversation deleted as the run went takes the card with it, so only the outcome comes
+    back."""
     await lock_conversation(session, conversation_id)
     settled = await _locked(session, proposal_id)
     if settled is None:
@@ -304,10 +302,14 @@ async def _settle(
     assistant = await load_assistant_settings(
         session, organization_id, managed_key=managed.anthropic_api_key is not None
     )
-    spent = await budget_spent(session, organization_id, owner, assistant, now=now)
-    held = _BUDGET_SPENT[spent] if spent else None
+    spent = await budget_spent(session, organization_id, assistant, now=now)
+    held = _BUDGET_SPENT if spent else None
     if held is None:
         held = await managed_access_refused(
+            session, organization_id, assistant, managed, plans, now=now
+        )
+    if held is None:
+        held = await managed_credit_refused(
             session, organization_id, assistant, managed, plans, now=now
         )
     await append_notice(
@@ -347,7 +349,6 @@ async def approve(
             status=status,
             result=result,
             line=line,
-            owner=caller,
             now=now,
             item_id=item_id,
             managed=tc.settings.model.managed,

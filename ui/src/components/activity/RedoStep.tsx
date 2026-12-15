@@ -1,4 +1,4 @@
-import { type Ref, useState } from "react";
+import { type Ref, type RefObject, useEffect, useState } from "react";
 import { useRedoStep } from "../../api/queries";
 import { type ForgeHost, pullName } from "../../forge";
 import { requestNote } from "../tickets/requestNote";
@@ -33,6 +33,8 @@ export function RedoStep({
   label,
   resetKey,
   handle,
+  anchorRef,
+  onPending,
   spacing = "compact",
   iconBefore,
   forge,
@@ -45,6 +47,10 @@ export function RedoStep({
   label: string;
   resetKey: string;
   handle?: Ref<ConfirmPopupHandle>;
+  /** Drawn with no button, hanging from a menu's (`ConfirmPopup`). */
+  anchorRef?: RefObject<HTMLElement | null>;
+  /** Told when a sent redo starts and stops waiting for its answer, for a menu item to say so. */
+  onPending?: (pending: boolean) => void;
   spacing?: ButtonSpacing;
   iconBefore?: Glyph;
 }) {
@@ -52,6 +58,7 @@ export function RedoStep({
   useActionFeedback(redo, { errorTitle: "Couldn't redo the step" });
   const [note, setNote] = useState("");
   const waiting = requestNote("redo", redo.data);
+  useEffect(() => onPending?.(redo.isPending), [onPending, redo.isPending]);
 
   return (
     <>
@@ -67,6 +74,7 @@ export function RedoStep({
         resetKey={resetKey}
         isPending={redo.isPending}
         handle={handle}
+        anchorRef={anchorRef}
         onConfirm={() => {
           const trimmed = note.trim();
           // Kept until the API accepts it: a refusal must not lose what the person typed.

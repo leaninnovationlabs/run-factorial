@@ -7,9 +7,10 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import { ApiError } from "../api/http";
-import { holding } from "../api/organization.fixture";
+import { ADMIN_PERMISSIONS, holding } from "../api/organization.fixture";
 import type { AssistantSettingsOut, ChatItems } from "../api/types/assistant";
-import { sseBody } from "../components/assistant/testFakes";
+import { FRAMES_KEY } from "../components/assistant/frames";
+import { mountInAssistant, sseBody, stubChatApi } from "../components/assistant/testFakes";
 import { SideNav } from "../components/shell/SideNav";
 import { byText, click, type Mounted, mount, settle, type } from "../testDom";
 import SettingsPage from "./SettingsPage";
@@ -32,7 +33,6 @@ const DEFAULTS: AssistantSettingsOut = {
     effort: "medium",
     turn_budget_usd: "1.00",
     max_steps: 25,
-    daily_budget_usd: "20.00",
     organization_daily_budget_usd: null,
     bedrock_region: "us-gov-west-1",
   },
@@ -62,6 +62,7 @@ const DEFAULTS: AssistantSettingsOut = {
 async function page(over: Partial<AssistantSettingsOut> = {}) {
   vi.spyOn(api, "getAssistantSettings").mockResolvedValue({ ...DEFAULTS, ...over });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  holding(client);
   view = await mount(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={["/settings"]}>
@@ -356,7 +357,6 @@ describe("the fields", () => {
     await click(radio(root, "High"));
     await type(control(root, "Budget per reply (USD)"), "2.50");
     await type(control(root, "Model steps per reply"), "40");
-    await type(control(root, "Daily budget per person (USD)"), "30.00");
     await type(control(root, "Daily budget for the organization (USD)"), "150.00");
     await click(byText(root, "button", "Save"));
     await settle();
@@ -368,7 +368,6 @@ describe("the fields", () => {
       effort: "high",
       turn_budget_usd: "2.50",
       max_steps: 40,
-      daily_budget_usd: "30.00",
       organization_daily_budget_usd: "150.00",
       // Only a Bedrock backend shows the field; the rest send back what the server holds.
       bedrock_region: "us-gov-west-1",
@@ -673,5 +672,25 @@ describe("the side navigation", () => {
       item.textContent?.trim(),
     );
     expect(items).toEqual(["Sign out"]);
+  });
+});
+
+describe("text size", () => {
+  it("is offered to a reader who may only use the assistant, saved as it changes", async () => {
+    window.localStorage.clear();
+    stubChatApi();
+    const settings = vi.spyOn(api, "getAssistantSettings").mockResolvedValue(DEFAULTS);
+    const mounted = await mountInAssistant(<SettingsPage />, {
+      at: "/settings",
+      page: <SettingsPage />,
+      permissions: ADMIN_PERMISSIONS.filter((held) => held !== "assistant:configure"),
+    });
+    view = mounted.view;
+    await settle();
+    const root = view.container;
+    expect(root.textContent).toContain("Text size");
+    expect(settings).not.toHaveBeenCalled();
+    await click(root.querySelector('input[name="assistant-text"][value="large"]'));
+    expect(JSON.parse(window.localStorage.getItem(FRAMES_KEY) ?? "{}").text).toBe("large");
   });
 });

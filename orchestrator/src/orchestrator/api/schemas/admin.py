@@ -763,8 +763,8 @@ class ComparedCommitOut(BaseModel):
 class ComparedFileOut(BaseModel):
     path: str
     status: str
-    additions: int
-    deletions: int
+    additions: int | None = None
+    deletions: int | None = None
     previous_path: str | None = None
 
 

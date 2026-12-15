@@ -246,7 +246,7 @@ The containers and `make dev` use the same ports, so run `make down` before `mak
 
 Open the dashboard at `http://localhost:8000/factorial/`. The API answers at
 `http://localhost:8000/factorial/api/`. The terminal service of decision 57 listens on port
-8001. It serves the Terminal section of a run's Output drawer. Test that it started:
+8001. It serves the Terminal view of a step tab. Test that it started:
 
 ```bash
 curl http://localhost:8001/factorial/terminal/healthz
@@ -302,9 +302,9 @@ The script does not pass the host bearer. It mounts `.local/bedrock.token` only 
 set `BEDROCK_TOKEN_FILE`. Do not put `AWS_ACCESS_KEY_ID` /
 `AWS_SECRET_ACCESS_KEY` on the container.
 
-### The Terminal section
+### The terminal
 
-The Terminal section needs `FACTORIAL_TERMINAL__ENABLED=true` in `.env`. The default is `false`,
+The Terminal view of a step tab needs `FACTORIAL_TERMINAL__ENABLED=true` in `.env`. The default is `false`,
 and then the service refuses each terminal.
 
 The dashboard opens a terminal with your session cookie. The service lets you in only when you
@@ -418,12 +418,12 @@ A `claude_cli` or a `codex_cli` runtime runs each agent run as a session in the 
 image has tmux, and the `claude` and `codex` versions that the adapters pin. A `codex_cli`
 session also needs the seccomp profile (see "codex_cli in the container"). To watch or type into
 a session, set `FACTORIAL_TERMINAL__ENABLED=true` in `.env`. This setting turns on the Terminal
-section only. Each run is a session when the setting is on or off.
+view only. Each run is a session when the setting is on or off.
 
 A session has a time limit. The limit starts when the session starts, and again each time a
 person pushes Resume in the dashboard. Work that the agent does in the session does not change
 the limit. At the limit, the worker stops the session, keeps its workspace, and puts
-`factorial:interrupted` on the issue. To continue the session, push Resume in the Terminal section.
+`factorial:interrupted` on the issue. To continue the session, select the step and push Resume on its bar.
 When you remove the label, the session does not continue.
 
 The worker checks a parked session every 5 minutes. When the session stopped at its prompt and its

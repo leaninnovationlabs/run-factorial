@@ -292,8 +292,8 @@ The dashboard runs at http://localhost:5173/factorial/. `pnpm --dir ui dev` prox
 cross-origin to `VITE_API_BASE_URL`.
 
 The terminal service needs `FACTORIAL_TERMINAL__ENABLED=true`. This setting turns on the
-Terminal section only. Each run is a session when the setting is on or off. The Terminal
-section works with the API token or with a dashboard session.
+Terminal view of a step tab only. Each run is a session when the setting is on or off. The
+Terminal view works with the API token or with a dashboard session.
 A `claude_cli` or `codex_cli` run needs tmux 3.2 or later on the host, and the CLI version that
 the adapter pins. For `codex_cli`, that is the native `codex` binary, not
 the npm package.

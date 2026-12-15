@@ -20,11 +20,9 @@
  * `links.ts` (linkFor, gatePullNumber, waitingGatePr), `details.ts`, and `words.ts` (snippet).
  */
 
-export { ActivityPanel } from "./ActivityPanel";
 export type { LongContent } from "./eventFacts/shared";
 export { type ForceOffer, forceOffer, nextNeeds } from "./force";
 export { gatePullNumber, waitingGatePr } from "./links";
-export { type NamedSection, OutputDrawer } from "./OutputDrawer";
 export {
   declaresFiles,
   type GateReview,

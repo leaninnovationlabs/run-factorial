@@ -482,7 +482,7 @@ async def _rework_inputs(tick: _Tick, step: AgentStep, attempt: int) -> tuple[_R
     PR lookup, approver list and digest are all re-read per tick.
 
     A rejection the dashboard asked for adds `change_request`, the reviewer's text exactly as
-    accepted (`_dashboard_feedback`), whether or not the gate declares `onReject.inputs`. That
+    accepted (`dashboard_feedback`), whether or not the gate declares `onReject.inputs`. That
     text comes from a signed-in operator rather than from the issue, so the owner filter above
     does not apply to it (design.md §7.8).
     """
@@ -500,7 +500,7 @@ async def _rework_inputs(tick: _Tick, step: AgentStep, attempt: int) -> tuple[_R
             resolved.extend(
                 await _resolve_input_refs(tick, on_reject.inputs, pr_number, reviewers=reviewers)
             )
-        feedback = await _dashboard_feedback(tick, rejection.run.id)
+        feedback = await dashboard_feedback(tick.session, tick.ticket.id, rejection.run.id)
         if feedback is not None:
             resolved.append(_Resolved(RunInput(name=CHANGE_REQUEST_INPUT, value=feedback)))
         if resolved:
@@ -540,13 +540,15 @@ async def _redo_inputs(
     return (_Resolved(RunInput(name=REDO_NOTE_INPUT, value=note)),)
 
 
-async def _dashboard_feedback(tick: _Tick, gate_run_id: int) -> str | None:
+async def dashboard_feedback(
+    session: AsyncSession, ticket_id: int, gate_run_id: int
+) -> str | None:
     """The feedback of the dashboard change request this gate run's rejection honoured, if it
     honoured one."""
     request_id = (
-        await tick.session.scalars(
+        await session.scalars(
             select(Event.details["change_request_id"].as_integer()).where(
-                Event.ticket_id == tick.ticket.id,
+                Event.ticket_id == ticket_id,
                 Event.step_run_id == gate_run_id,
                 Event.type == EventType.GATE_REJECTED,
             )
@@ -555,7 +557,7 @@ async def _dashboard_feedback(tick: _Tick, gate_run_id: int) -> str | None:
     if request_id is None:
         return None
     details = (
-        await tick.session.scalars(
+        await session.scalars(
             select(Event.details).where(
                 Event.id == request_id, Event.type == EventType.STEP_CHANGES_REQUESTED
             )

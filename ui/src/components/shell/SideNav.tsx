@@ -21,7 +21,7 @@
  * page altogether, opening over it from the tab bar's Menu (`AppShell` decides which).
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocation } from "react-router-dom";
 import logoUrl from "../../../logo.svg";
@@ -31,6 +31,7 @@ import { DOCS } from "../../docs";
 import { parseFlag, serializeFlag, usePersistentState } from "../../storage";
 import { type ThemeChoice, useTheme } from "../../theme";
 import { ASSISTANT_PATH } from "../assistant/AssistantProvider";
+import { PAGE_MIN } from "../assistant/frames";
 import { ProjectNav, ProjectSwitcher, useProjectPlace } from "../project";
 import {
   cx,
@@ -43,6 +44,9 @@ import {
   NavLinkItem,
 } from "../ui";
 import { pushLayer } from "../ui/layers";
+import { ResizeEdge } from "../ui/ResizeEdge";
+import { useLayoutWidths } from "./LayoutWidths";
+import { NAV_DEFAULT, NAV_MAX, NAV_MIN, NAV_RAIL, resolveNavDrag } from "./navWidth";
 import { OrganizationSwitcher } from "./OrganizationSwitcher";
 import { preloadRoute, routeFor } from "./routes";
 
@@ -77,7 +81,7 @@ const PLACES: Item[] = [
 const SETTINGS: Item[] = [
   { to: "/runtimes", icon: "runtimes", label: "Runtimes", needs: "runtimes:manage" },
   { to: "/account/mcp", icon: "key", label: "MCP access", needs: "mcp_tokens:mint" },
-  { to: "/settings", icon: "sparkles", label: "Assistant settings", needs: "assistant:configure" },
+  { to: "/settings", icon: "sparkles", label: "Assistant settings", needs: "assistant:use" },
   { to: "/usage", icon: "chart", label: "Usage", needs: "org:read", billing: true },
   { to: "/billing", icon: "card", label: "Billing", needs: "org:read", billing: true },
 ];
@@ -108,9 +112,12 @@ export function SideNav({
   onClose,
   sessionEmail = null,
   onSignOut = () => {},
+  onCompactChange,
 }: {
   mode: SideNavMode;
   onClose: () => void;
+  /** Where the reader may leave the rail by its edge: absent where the window decides it. */
+  onCompactChange?: (compact: boolean) => void;
   sessionEmail?: string | null;
   onSignOut?: () => void;
 }) {
@@ -119,6 +126,10 @@ export function SideNav({
   const place = useProjectPlace();
   const { choice, setChoice } = useTheme();
   const revision = useVersion().data?.revision;
+  const { navWidth, windowWidth, dockWidth, setNavChosen } = useLayoutWidths();
+  // What a drag in progress shows: the navigation follows it, and turns to its rail under the
+  // snap width, before the reader lets go.
+  const [dragged, setDragged] = useState<{ width: number; rail: boolean } | null>(null);
 
   // Over the page it is modal, as a menu is: the page behind goes inert, Escape and the blanket
   // close it, and following a link closes it. Portalled for that reason — the layer stack makes
@@ -133,7 +144,16 @@ export function SideNav({
   }, [mode, onClose]);
 
   if (mode === "hidden") return null;
-  const compact = mode === "compact";
+  const compact = dragged ? dragged.rail : mode === "compact";
+  const resizable = mode === "full" || (mode === "compact" && onCompactChange !== undefined);
+  const width = dragged?.width ?? (mode === "compact" ? NAV_RAIL : navWidth);
+  const settle = (raw: number, done: boolean) => {
+    const result = resolveNavDrag(raw, windowWidth, dockWidth);
+    if (!done) return setDragged(result);
+    setDragged(null);
+    if (!result.rail) setNavChosen(result.width);
+    onCompactChange?.(result.rail);
+  };
   const open = (url: string) => window.open(url, "_blank", "noopener,noreferrer");
   const nav = (
     <nav
@@ -142,10 +162,27 @@ export function SideNav({
       aria-label="Primary"
       className={cx(
         "flex shrink-0 flex-col gap-1 border-r border-default bg-surface p-2",
-        mode === "overlay" ? "fixed inset-y-0 left-0 z-modal w-64 shadow-overlay" : "h-full",
-        compact ? "w-14 items-center" : mode === "full" && "w-56",
+        mode === "overlay"
+          ? "fixed inset-y-0 left-0 z-modal w-64 shadow-overlay"
+          : "relative h-full",
+        compact && "items-center",
       )}
+      style={mode === "overlay" ? undefined : { width }}
     >
+      {resizable && (
+        <ResizeEdge
+          side="right"
+          value={width}
+          min={NAV_RAIL}
+          max={Math.max(NAV_MIN, Math.min(NAV_MAX, windowWidth - dockWidth - PAGE_MIN))}
+          onChange={settle}
+          onReset={() => {
+            setNavChosen(NAV_DEFAULT);
+            onCompactChange?.(false);
+          }}
+          label="Resize navigation"
+        />
+      )}
       {mode === "overlay" && (
         <>
           <div className="mb-2 flex items-center justify-between gap-2 pl-2">

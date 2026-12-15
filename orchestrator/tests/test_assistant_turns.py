@@ -20,7 +20,7 @@ from orchestrator.assistant.turns import (
     enqueue_turn,
     finish_turn,
     recover_lost_turns,
-    spent_today,
+    spent_today_in_organization,
 )
 from orchestrator.db.models import (
     ChatConversation,
@@ -170,7 +170,7 @@ async def test_recovery_interrupts_expired_leases(
     assert RESTART_NOTICE == "The assistant restarted. Send your message again."
 
 
-async def test_spent_today_sums_only_the_owners_turns_since_midnight_utc(
+async def test_spent_today_sums_the_organizations_turns_since_midnight_utc(
     async_session: AsyncSession,
 ) -> None:
     midnight = NOW.replace(hour=0)
@@ -198,9 +198,7 @@ async def test_spent_today_sums_only_the_owners_turns_since_midnight_utc(
     )
 
     ours = await default_organization_id(async_session)
-    spent = await spent_today(async_session, ours, "operator@example.com", now=NOW)
-    assert spent == Decimal("0.75")
-    assert await spent_today(async_session, ours, "outsider@example.com", now=NOW) == Decimal(0)
+    assert await spent_today_in_organization(async_session, ours, now=NOW) == Decimal("2.75")
 
 
 async def test_a_persons_spend_in_another_organization_is_that_organizations(
@@ -224,8 +222,8 @@ async def test_a_persons_spend_in_another_organization_is_that_organizations(
             cost_usd=cost,
         )
 
-    assert await spent_today(async_session, ours, "operator@example.com", now=NOW) == Decimal("0.5")
-    assert await spent_today(async_session, other.id, "operator@example.com", now=NOW) == Decimal(3)
+    assert await spent_today_in_organization(async_session, ours, now=NOW) == Decimal("0.5")
+    assert await spent_today_in_organization(async_session, other.id, now=NOW) == Decimal(3)
 
 
 async def test_backend_state_appends_in_order_and_an_unknown_key_loads_none(
@@ -311,8 +309,8 @@ async def test_the_spend_ledger_adds_a_rewritten_cost_once(
 
     async with maker() as session:
         ledger = (await session.scalars(select(ChatSpend))).all()
-        spent = await spent_today(
-            session, await default_organization_id(session), "operator@example.com", now=NOW
+        spent = await spent_today_in_organization(
+            session, await default_organization_id(session), now=NOW
         )
     assert [(row.owner, row.day, row.cost_usd) for row in ledger] == [
         ("operator@example.com", NOW.date(), Decimal("0.75"))

@@ -58,6 +58,13 @@ class IssueState:
     state: str  # "open" | "closed"
     labels: frozenset[str]
     assignees: tuple[str, ...]
+    #: Facts the Ticket tab heads the issue with; None where the tracker does not say. Times are
+    #: ISO 8601, as the tracker spells them. Left out of equality: a listing and a read of one
+    #: ticket are the same ticket, and a new comment is no change of its state.
+    author: str | None = field(default=None, compare=False)
+    created_at: str | None = field(default=None, compare=False)
+    updated_at: str | None = field(default=None, compare=False)
+    comment_count: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

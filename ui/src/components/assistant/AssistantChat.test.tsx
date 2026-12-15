@@ -24,6 +24,15 @@ import { byText, click, type Mounted, press, settle, type } from "../../testDom"
 import { ASSISTANT_PATH, useAssistant } from "./AssistantProvider";
 import { chatItem, chatTurn, mountInAssistant, type SseBody, sseBody } from "./testFakes";
 
+/** A frame's switch, from its header's More menu. */
+async function frameSwitch(scope: HTMLElement | null, label: string) {
+  await click(scope?.querySelector<HTMLElement>('[aria-label="More"]') ?? null);
+  const item = [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find(
+    (found) => found.textContent?.trim() === label,
+  );
+  await click(item ?? null);
+}
+
 let view: Mounted | null = null;
 
 function stored(updatedAt = "2026-10-01T09:00:00Z") {
@@ -626,10 +635,10 @@ describe("the assistant's Drawer, inside a project", () => {
     const column = () => drawer()?.querySelector("[data-item-stream] > div");
     expect(drawer()?.className).toContain("w-[54rem]");
     expect(column()?.className).toContain("max-w-4xl");
-    await click(drawer()?.querySelector('[aria-label="Maximize"]'));
+    await frameSwitch(drawer(), "Maximize");
     expect(drawer()?.className).toContain("md:w-[95vw]");
     expect(column()?.className).not.toContain("max-w-4xl");
-    await click(drawer()?.querySelector('[aria-label="Restore width"]'));
+    await frameSwitch(drawer(), "Restore width");
     expect(drawer()?.className).toContain("w-[54rem]");
     expect(column()?.className).toContain("max-w-4xl");
   });

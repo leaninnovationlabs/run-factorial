@@ -67,7 +67,15 @@ def _issue_from(payload: dict[str, Any]) -> IssueState:
         state="open" if state == "opened" else "closed",
         labels=_labels(payload.get("labels")),
         assignees=assignees,
+        author=_string((payload.get("author") or {}).get("username")),
+        created_at=_string(payload.get("created_at")),
+        updated_at=_string(payload.get("updated_at")),
+        comment_count=count if isinstance(count := payload.get("user_notes_count"), int) else None,
     )
+
+
+def _string(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 async def list_issues(

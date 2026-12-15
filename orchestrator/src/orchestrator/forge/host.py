@@ -9,6 +9,7 @@ added by `gitlab.project_client`, which reads the store.
 
 from __future__ import annotations
 
+import logging
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -33,8 +34,11 @@ __all__ = [
     "github_host",
     "github_origin",
     "ssl_context_for",
+    "ssl_context_with_deployment_ca",
     "tls_verify",
 ]
+
+log = logging.getLogger(__name__)
 
 type ForgeKind = Literal["github", "gitlab"]
 
@@ -122,6 +126,20 @@ def ssl_context_for(pem: str, cafile: Path | None = None) -> ssl.SSLContext | bo
     if cafile is not None:
         ctx.load_verify_locations(cafile=str(cafile.expanduser()))
     return ctx
+
+
+def ssl_context_with_deployment_ca(pem: str) -> ssl.SSLContext | bool:
+    """`ssl_context_for(pem)` plus the operator's extra CAs. `FACTORIAL_GITLAB__CA_BUNDLE` is the
+    one place an operator names a private PKI, and that PKI signs more than GitLab. A bundle that
+    does not load is logged and left out: a server a public authority signed needs none of it."""
+    operator = get_settings().gitlab
+    path = None if _pem(operator.ca_bundle) else operator.ca_bundle
+    inline = _pem(operator.ca_pem, operator.ca_bundle) or ""
+    try:
+        return ssl_context_for(f"{pem}\n{inline}".strip(), path)
+    except OSError as exc:  # ssl.SSLError is one
+        log.warning("the deployment's CA bundle could not be loaded: %s", exc)
+        return ssl_context_for(pem)
 
 
 def _gitlab(settings: Mapping[str, object] | None) -> ForgeHost:

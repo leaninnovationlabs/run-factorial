@@ -29,7 +29,6 @@ describe("an activity row's link", () => {
           repo="group/app"
           forge={forgeHost({ kind: "gitlab" }, {})}
           held={null}
-          onOpenText={() => {}}
         />
       </ol>,
     );

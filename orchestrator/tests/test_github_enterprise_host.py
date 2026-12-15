@@ -208,7 +208,7 @@ def test_the_mint_route_rule_is_anchored(path: str, named: bool) -> None:
 
 def test_every_link_of_an_enterprise_project_is_on_its_server() -> None:
     from orchestrator.adapters.registry import display_for_settings
-    from orchestrator.api.routes.runs import _blob_url
+    from orchestrator.api.services.inputs import blob_url
     from orchestrator.github.host import GitHubForge
 
     settings = {"github": {"base_url": GHES}}
@@ -216,7 +216,7 @@ def test_every_link_of_an_enterprise_project_is_on_its_server() -> None:
     bundle: Any = SimpleNamespace(client=GitHubClient(_connection(settings)))
     assert GitHubForge(bundle).display.origin == GHES
     assert display_for_settings(None, settings).origin == GHES
-    assert _blob_url("acme/widgets", "abc", "a.md", project=project).startswith(f"{GHES}/")
+    assert blob_url("acme/widgets", "abc", "a.md", project=project).startswith(f"{GHES}/")
 
 
 def test_a_gitlab_display_follows_the_same_host_as_its_client(

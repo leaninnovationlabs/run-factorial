@@ -861,8 +861,8 @@ mirrored from the child's local copy, which dies with its per-turn config dir. U
 `(conversation_id, key, seq)`.
 
 **chat_spend** (revision 0024) — each person's estimated assistant spend per organization and UTC
-day, the daily budgets' ledger, keyed `(organization_id, owner, day)` since revision 0027. A
-person's budget reads one row; the organization's budget sums the day's rows. The `chat_turn_record_spend` trigger, AFTER INSERT OR
+day, keyed `(organization_id, owner, day)` since revision 0027. The organization's daily
+budget sums the day's rows. The `chat_turn_record_spend` trigger, AFTER INSERT OR
 UPDATE OF `cost_usd` on `chat_turn`, adds the change (`NEW.cost_usd − OLD.cost_usd`, skipped when
 it is zero or null) to the row of the conversation's organization and owner for the UTC date of
 `started_at`. So a cost reported

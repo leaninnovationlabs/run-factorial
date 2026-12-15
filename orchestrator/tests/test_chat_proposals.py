@@ -811,38 +811,6 @@ async def test_without_the_mcp_deps_approve_runs_nothing(
     assert (await proposal_row(maker, proposal.id)).status == ChatProposalStatus.PENDING
 
 
-async def test_a_spent_daily_budget_runs_the_write_but_queues_no_reply(
-    client: AsyncClient,
-    auth: dict[str, str],
-    maker: async_sessionmaker[AsyncSession],
-    mine: SeededChatTurn,
-) -> None:
-    ticket = await a_running_ticket(maker)
-    proposal = await propose(
-        maker, mine, "factorial_ticket_exit", {"ticket": f"id:{ticket.id}", "project": None}
-    )
-    async with maker() as session:
-        session.add(
-            ChatSpend(
-                organization_id=await default_organization_id(session),
-                owner=ME,
-                day=datetime.now(UTC).date(),
-                cost_usd=Decimal("20.00"),
-            )
-        )
-        await session.commit()
-
-    r = await client.post(approve_url(proposal), headers=auth | DASHBOARD)
-
-    assert r.status_code == 200 and r.json()["status"] == "succeeded", r.text
-    assert len(await events_for(maker, "exit_requested", proposal.id)) == 1
-    assert await queued_turns(maker, mine.conversation_id) == []
-    (line,) = await notices(maker, mine.conversation_id)
-    assert line.endswith(
-        "Your daily budget for the assistant is spent, so it will not reply until tomorrow."
-    )
-
-
 async def test_a_spent_organization_budget_runs_the_write_but_queues_no_reply(
     client: AsyncClient,
     auth: dict[str, str],

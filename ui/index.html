@@ -5,6 +5,7 @@
     <!-- `viewport-fit=cover`, so a phone's page reaches under the home indicator and the tab bar
          pads itself clear of it with `env(safe-area-inset-bottom)`, which is 0 without it. -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="robots" content="noindex" />
     <!-- Root-absolute, and so from `public/` (Vite writes the `/factorial/` base in front): a
          relative href resolves against the current route, and on a two-segment one
          (`/projects/9041`) the SPA fallback answers with the index page's own HTML — a 200 the

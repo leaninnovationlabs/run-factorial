@@ -927,7 +927,7 @@ describe("Open session", () => {
     expect(byText(page, "button", "Open session")).toBeNull();
     expect(page.textContent).toContain("Terminal not available");
     expect(page.textContent).toContain(
-      "This run has no terminal to show. Turn on the Transcript switch above to read what it did.",
+      "This run has no terminal to show. Switch to Transcript to read what it did.",
     );
     expect(page.textContent).toContain("The workspace was released.");
     expect(page.textContent).not.toContain(

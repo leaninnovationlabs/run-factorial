@@ -14,6 +14,7 @@ import type { ChatItem, ChatTurn } from "../../api/types/assistant";
 import { AuthProvider } from "../../auth";
 import { AssistantPage } from "../../pages/AssistantPage";
 import { mount } from "../../testDom";
+import { LayoutWidthsProvider } from "../shell/LayoutWidths";
 import { ASSISTANT_PATH, AssistantProvider } from "./AssistantProvider";
 
 export function chatItem(
@@ -123,17 +124,19 @@ export async function mountInAssistant(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[at]}>
         <AuthProvider>
-          <AssistantProvider>
-            <Where />
-            {node}
-            <Routes>
-              <Route path={path} element={page} />
-              {path !== ASSISTANT_PATH && (
-                <Route path={ASSISTANT_PATH} element={<AssistantPage />} />
-              )}
-              <Route path="*" element={null} />
-            </Routes>
-          </AssistantProvider>
+          <LayoutWidthsProvider mode="full">
+            <AssistantProvider>
+              <Where />
+              {node}
+              <Routes>
+                <Route path={path} element={page} />
+                {path !== ASSISTANT_PATH && (
+                  <Route path={ASSISTANT_PATH} element={<AssistantPage />} />
+                )}
+                <Route path="*" element={null} />
+              </Routes>
+            </AssistantProvider>
+          </LayoutWidthsProvider>
         </AuthProvider>
       </MemoryRouter>
     </QueryClientProvider>,

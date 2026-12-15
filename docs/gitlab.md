@@ -64,6 +64,7 @@ A host with a private CA (DoD, corporate, or otherwise) needs extra certificates
 refuses a path in `settings.gitlab.ca_bundle`, and the orchestrator ignores a path that it
 finds there.
 Extra CAs are added to the system store; they do not replace it.
+A Jira Data Center connection also trusts the CAs in `FACTORIAL_GITLAB__CA_BUNDLE`.
 Each GitLab agent run gets that combined file as `SSL_CERT_FILE`, `CURL_CA_BUNDLE`
 and `GIT_SSL_CAINFO`, so curl, git and Node on a laptop or a VM trust the same host.
 

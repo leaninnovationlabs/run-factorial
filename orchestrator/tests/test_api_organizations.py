@@ -282,12 +282,12 @@ async def test_assistant_settings_are_each_organizations_own(
     settings = make_settings(auth=AuthSettings(external_url=MCP_BASE))
     async with client_for(build_app(settings, async_session)) as client:
         saved = await client.put(
-            url, headers=auth | DASHBOARD, json={"enabled": True, "daily_budget_usd": "7.00"}
+            url, headers=auth | DASHBOARD, json={"enabled": True, "turn_budget_usd": "7.00"}
         )
         assert saved.status_code == 200, saved.text
         theirs = (await client.get(url, headers=auth)).json()["settings"]
         ours = await client.get(
             f"/api/orgs/{DEFAULT_ORGANIZATION}/settings/assistant", headers=auth
         )
-    assert (theirs["enabled"], theirs["daily_budget_usd"]) == (True, "7.00")
-    assert ours.json()["settings"]["daily_budget_usd"] != "7.00"
+    assert (theirs["enabled"], theirs["turn_budget_usd"]) == (True, "7.00")
+    assert ours.json()["settings"]["turn_budget_usd"] != "7.00"

@@ -145,6 +145,7 @@
   --background-color-danger-bold-pressed: var(--ds-background-danger-bold-pressed);
   --background-color-warning: var(--ds-background-warning);
   --background-color-warning-hovered: var(--ds-background-warning-hovered);
+  --background-color-warning-pressed: var(--ds-background-warning-pressed);
   --background-color-warning-bold: var(--ds-background-warning-bold);
   --background-color-warning-bold-hovered: var(--ds-background-warning-bold-hovered);
   --background-color-warning-bold-pressed: var(--ds-background-warning-bold-pressed);

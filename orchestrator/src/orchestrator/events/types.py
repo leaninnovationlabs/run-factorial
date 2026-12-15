@@ -36,6 +36,10 @@ class EventType(StrEnum):
     #: re-check accepted the run without a resume (`agent_steps.recheck_parked`).
     AGENT_COMPLETED = "agent_completed"
     AGENT_FAILED = "agent_failed"
+    #: `POSTCONDITION_FAILED`, `STEP_COMPLETED` (an agent step's acceptance) and `STEP_FORCED`
+    #: carry `checks`: one `{call, holds}` per predicate call, `holds` null for a call the
+    #: verdict never reached (`predicates.checks_of`). Events before it, a gate's and a conflict
+    #: fix's carry none.
     POSTCONDITION_FAILED = "postcondition_failed"
     GATE_WAITING = "gate_waiting"
     #: `GATE_APPROVED` and `GATE_REJECTED` carry `qualified_as` (`named`, `permission`, `open`,

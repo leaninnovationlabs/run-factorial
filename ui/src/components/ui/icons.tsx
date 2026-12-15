@@ -77,6 +77,7 @@ const GLYPHS = {
   "arrow-down": <path d="M8 3v10m-4-4 4 4 4-4" />,
   "arrow-up": <path d="M8 13V3M4 7l4-4 4 4" />,
   "arrow-left": <path d="M13 8H3m4-4L3 8l4 4" />,
+  "arrow-right": <path d="M3 8h10M9 4l4 4-4 4" />,
   "sort-up": <path d="M8 12.5V3.5M4.75 6.75 8 3.5l3.25 3.25" />,
   "sort-down": <path d="M8 3.5v9m-3.25-3.25L8 12.5l3.25-3.25" />,
   "link-external": (
@@ -247,6 +248,14 @@ const GLYPHS = {
     </>
   ),
   // A process lane: a workflow, one step branching to the next ones.
+  "process-steps": (
+    <>
+      <circle cx="2.75" cy="8" r="1.5" />
+      <path d="M6.25 5.75h3.5v4.5h-3.5Z" />
+      <circle cx="13.25" cy="8" r="1.5" />
+    </>
+  ),
+  "process-status": <path d="M1.75 6.25h3v3.5h-3ZM6.5 6.25h3v3.5h-3ZM11.25 6.25h3v3.5h-3Z" />,
   lane: (
     <>
       <path d="M5.75 1.75h4.5v3.5h-4.5Z" />
@@ -307,6 +316,39 @@ const GLYPHS = {
     </>
   ),
   chart: <path d="M2 13.75h12M4.5 11.25V8.5M8 11.25V3.75m3.5 7.5V6.25" />,
+  // The ticket workspace: a pinned tab, a run's views, and the side panel's switch.
+  pin: (
+    <>
+      <path d="m9.75 1.75 4.5 4.5" />
+      <path d="M10.75 2.75 7.25 6.25l-3.5.5 5.5 5.5.5-3.5 3.5-3.5" />
+      <path d="M6.5 9.5 1.75 14.25" />
+    </>
+  ),
+  transcript: <path d="M2.25 2.75h11.5v8H7.5l-3.25 2.75v-2.75h-2Z" />,
+  terminal: (
+    <>
+      <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.25" />
+      <path d="m4.5 6.25 2 1.75-2 1.75M8.25 10h3" />
+    </>
+  ),
+  log: (
+    <>
+      {FILE}
+      <path d="M5.75 8.5h4.5M5.75 11h4.5" />
+    </>
+  ),
+  approval: (
+    <>
+      <path d="M8 1.75 14.25 8 8 14.25 1.75 8Z" />
+      <path d="m5.75 8 1.6 1.6 3-3.2" />
+    </>
+  ),
+  "side-panel": (
+    <>
+      <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.25" />
+      <path d="M9.75 2.75v10.5M11.5 5.75h1M11.5 8h1" />
+    </>
+  ),
   card: (
     <>
       <rect x="1.75" y="3.25" width="12.5" height="9.5" rx="1.5" />

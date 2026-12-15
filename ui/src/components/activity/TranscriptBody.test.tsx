@@ -12,7 +12,7 @@ import { ApiError } from "../../api/http";
 import type { RunActivityResponse } from "../../api/types/requests";
 import type { StepRun } from "../../api/types/tickets";
 import { run } from "../../pages/TicketPage.fixture";
-import { type Mounted, mount, settle } from "../../testDom";
+import { GITHUB_FORGE, type Mounted, mount, settle } from "../../testDom";
 import { TranscriptBody } from "./Transcript";
 
 let view: Mounted | null = null;
@@ -113,4 +113,118 @@ it("says a purged transcript was deleted, and what the ticket still holds", asyn
   expect(text).toContain(
     "Transcript deletedThis run's transcript was deleted after it finished. Its activity and costs are still on the ticket.",
   );
+});
+
+it("renders a final message's heading, paragraphs and list as separate blocks", async () => {
+  const message = [
+    "The fix is ready for approval.",
+    "",
+    "**Key findings**",
+    "",
+    "- Pump 3 lost pressure at 14:02",
+    "- The cause is a worn seal",
+  ].join("\n");
+  vi.spyOn(api, "getRunActivity").mockResolvedValue({
+    step_run_id: 7,
+    runtime_run_id: "7-build-agent-abc",
+    turns: [{ index: 1, text: [message], thinking: [], tools: [] }],
+    milestones: [],
+    outcome: null,
+    cost_usd: null,
+    truncated: false,
+  });
+  const shown = run(7, "build", 1, "succeeded", { runtime_run_id: "7-build-agent-abc" }) as StepRun;
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  view = await mount(
+    <QueryClientProvider client={qc}>
+      <TranscriptBody run={shown} />
+    </QueryClientProvider>,
+  );
+  await settle();
+
+  const log = view.container.querySelector('[role="log"]');
+  const items = [...(log?.querySelectorAll("ul > li") ?? [])].map((li) => li.textContent);
+  expect(items).toEqual(["Pump 3 lost pressure at 14:02", "The cause is a worn seal"]);
+  const paragraphs = [...(log?.querySelectorAll("p") ?? [])].map((p) => p.textContent);
+  expect(paragraphs).toContain("The fix is ready for approval.");
+  expect(paragraphs).toContain("Key findings");
+});
+
+it("opens an ended run on its summary: status, its pull request and its last word", async () => {
+  const activity: RunActivityResponse = {
+    step_run_id: 7,
+    runtime_run_id: "7-build-agent-abc",
+    turns: [
+      {
+        index: 1,
+        text: [],
+        thinking: [
+          "I should read the spec first, then the failing test, and only then touch code.",
+        ],
+        tools: [
+          { tool: "Read", target: "a.ts", ok: true, result: null, question: null, answer: null },
+          { tool: "Read", target: "b.ts", ok: true, result: null, question: null, answer: null },
+          { tool: "Bash", target: "make", ok: false, result: "boom", question: null, answer: null },
+          {
+            tool: "mcp__linear__get",
+            target: null,
+            ok: true,
+            result: null,
+            question: null,
+            answer: null,
+          },
+        ],
+      },
+      {
+        index: 2,
+        text: [
+          "Opened https://github.com/o/r/pull/56 at commit abc1234f for src/app/x.ts, colour ab12cd34, like https://evil.test/o/r/pull/57",
+        ],
+        thinking: [],
+        tools: [],
+      },
+    ],
+    milestones: ["session started"],
+    outcome: null,
+    cost_usd: null,
+    truncated: false,
+  };
+  vi.spyOn(api, "getRunActivity").mockResolvedValue(activity);
+  const shown = run(7, "build", 1, "succeeded", { runtime_run_id: "7-build-agent-abc" }) as StepRun;
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  view = await mount(
+    <QueryClientProvider client={qc}>
+      <TranscriptBody run={shown} repo={{ name: "o/r", forge: GITHUB_FORGE }} />
+    </QueryClientProvider>,
+  );
+  await settle();
+  const summary = view.container.querySelector('[aria-label="Run summary"]');
+  // The run's header says the status; the card does not repeat it.
+  expect(summary?.textContent).not.toContain("Succeeded");
+  const pull = summary?.querySelector("a");
+  expect(pull?.textContent).toBe("PR #56");
+  expect(pull?.getAttribute("href")).toBe("https://github.com/o/r/pull/56");
+  // The agent wrote the URL: one outside the project's repository is never a link.
+  expect(summary?.querySelectorAll("a")).toHaveLength(1);
+  expect(summary?.textContent).toContain("PR #57");
+  expect(view.container.textContent).not.toContain("session started");
+
+  const log = view.container.querySelector('[role="log"]');
+  expect(log?.textContent).toContain("Ran 1 command · Read 2 files · Used linear");
+  expect(log?.querySelectorAll("[data-turn-dot]").length).toBe(2);
+  expect(log?.querySelector("[data-turn-dot]")?.getAttribute("data-turn-dot")).toBe(
+    "bg-chart-danger",
+  );
+  // Only the matched pull request URL is a link; the commit and the path are text.
+  expect(log?.querySelectorAll('ol ul[aria-label="Mentioned"] a').length).toBe(1);
+  expect(log?.querySelectorAll('ol ul[aria-label="Mentioned"] code').length).toBe(3);
+  expect(log?.textContent).toContain("abc1234f");
+  const chipped = [...(log?.querySelectorAll("ol code") ?? [])].map((c) => c.textContent);
+  expect(chipped).not.toContain("ab12cd34");
+  expect(log?.textContent).toContain("src/app/x.ts");
+  const reasoning = [...(log?.querySelectorAll("button[aria-expanded]") ?? [])].find((button) =>
+    button.textContent?.endsWith("(reasoning)"),
+  );
+  expect(reasoning?.textContent).toContain("I should read the spec");
+  expect(reasoning?.getAttribute("aria-expanded")).toBe("false");
 });

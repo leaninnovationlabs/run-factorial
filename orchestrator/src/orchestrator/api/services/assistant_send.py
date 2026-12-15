@@ -50,7 +50,6 @@ class SendRefused(Exception):
 async def queue_user_message(
     session: AsyncSession,
     conversation_id: int,
-    owner: str,
     *,
     text: str,
     page: str | None,
@@ -84,14 +83,7 @@ async def queue_user_message(
     files = _checked(attachments, takes_images(assistant.backend, assistant.auth_mode))
     if await live_turn(session, conversation_id) is not None:
         raise SendRefused(409, "turn_live", TURN_LIVE)
-    spent = await budget_spent(session, organization_id, owner, assistant, now=datetime.now(UTC))
-    if spent == "person":
-        raise SendRefused(
-            429,
-            "daily_budget",
-            f"Today's assistant budget of {assistant.daily_budget_usd} USD is spent.",
-        )
-    if spent == "organization":
+    if await budget_spent(session, organization_id, assistant, now=datetime.now(UTC)):
         raise SendRefused(
             429,
             "daily_budget",

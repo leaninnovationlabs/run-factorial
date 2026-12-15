@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
@@ -30,6 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.access import Permission
+from orchestrator.adapters.bindings import IssueActivityReader
 from orchestrator.adapters.registry import host_failure, project_people, unbound_reason
 from orchestrator.api.access import needs
 from orchestrator.api.auth import PrincipalDep
@@ -40,7 +42,11 @@ from orchestrator.api.deps import (
     SessionDep,
     read_bindings,
 )
-from orchestrator.api.gate_pull import observed_gate_pull_request
+from orchestrator.api.gate_pull import (
+    gate_review_state,
+    observed_gate_pull_request,
+)
+from orchestrator.api.issue_activity import WHOLE, cached_activity
 from orchestrator.api.schemas.common import (
     BoardCellOut,
     BoardResponse,
@@ -49,8 +55,11 @@ from orchestrator.api.schemas.common import (
 )
 from orchestrator.api.schemas.overview import SandboxWaitOut
 from orchestrator.api.schemas.tickets import (
+    ActivityItemOut,
+    CheckOut,
     ExitIn,
     GatePullRequestOut,
+    IssueActivityOut,
     RedoIn,
     RefreshOut,
     RequestOut,
@@ -223,8 +232,8 @@ async def _ticket_detail(session: SessionDep, ticket: Ticket) -> TicketDetail:
 async def _step_runs_out(
     session: AsyncSession, ticket: Ticket, runs: Sequence[StepRun], config: ProcessConfig | None
 ) -> list[StepRunOut]:
-    """The runs, with the conflict facts of the gate runs among them: two queries for the ticket,
-    never one per run."""
+    """The runs, with the conflict facts of the gate runs among them and each run's acceptance
+    checks: a fixed number of queries for the ticket, never one per run."""
     gate_ids = [run.id for run in runs if run.kind == StepKind.HUMAN_GATE]
     sent_back: set[int] = set()
     readings: dict[int, tuple[str, str | None]] = {}
@@ -243,9 +252,32 @@ async def _step_runs_out(
                 sent_back.add(run_id)
             else:
                 readings[run_id] = (details.get("state"), details.get("base_ref"))
+    checks: dict[int, list[CheckOut]] = {}
+    run_ids = [run.id for run in runs]
+    if run_ids:
+        recorded = await session.execute(
+            select(Event.step_run_id, Event.details)
+            .where(
+                Event.ticket_id == ticket.id,
+                Event.step_run_id.in_(run_ids),
+                Event.type.in_(
+                    (
+                        EventType.POSTCONDITION_FAILED,
+                        EventType.STEP_COMPLETED,
+                        EventType.STEP_FORCED,
+                    )
+                ),
+            )
+            .order_by(Event.id)
+        )
+        for run_id, details in recorded:
+            listed = details.get("checks")
+            if isinstance(listed, list):
+                checks[run_id] = [CheckOut.model_validate(check) for check in listed]
     out: list[StepRunOut] = []
     for run in runs:
         item = StepRunOut.model_validate(run)
+        item.checks = checks.get(run.id)
         item.conflict_send_back = run.id in sent_back and run.status == StepRunStatus.REJECTED
         if run.kind == StepKind.HUMAN_GATE and run.status == StepRunStatus.WAITING:
             step = None if config is None else config.find_step(run.step_name)
@@ -572,7 +604,80 @@ async def get_ticket_issue(
         body=issue.body,
         state=issue.state,
         url=read_issue.tracker.ticket_href(repo, issue.key),
+        author=issue.author,
+        created_at=_when(issue.created_at),
+        updated_at=_when(issue.updated_at),
+        comment_count=issue.comment_count,
+        assignees=list(issue.assignees),
+        labels=sorted(issue.labels),
     )
+
+
+@router.get("/tickets/{ticket_id}/issue/activity", response_model=IssueActivityOut)
+@needs(Permission.ORG_READ)
+async def get_ticket_issue_activity(
+    ticket_id: int,
+    session: SessionDep,
+    read_issue: IssueReaderDep,
+    before: Annotated[str | None, Query(max_length=200)] = None,
+) -> IssueActivityOut:
+    """The ticket's comments and history, read live and held in memory for 90 seconds
+    (`api.issue_activity`); never stored. A tracker that cannot read them answers 501."""
+    ticket, project = await _ticket_with_project(session, ticket_id)
+    if read_issue is None:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, await unbound_reason(session, project)
+        )
+    tracker, key, repo = read_issue.tracker, ticket.external_key, read_issue.tracker_ref
+    if not isinstance(tracker, IssueActivityReader):
+        raise HTTPException(
+            status.HTTP_501_NOT_IMPLEMENTED, "This ticket source doesn't serve issue activity."
+        )
+    if tracker.keys.parse(key) != key:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Ticket key {key!r} is not an issue number.",
+        )
+    try:
+        page = await cached_activity(
+            ticket.id, before, lambda: tracker.issue_activity(repo, key, limit=WHOLE)
+        )
+    except Exception as exc:
+        failure = host_failure(exc)
+        if failure is None:
+            raise
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND if failure.status == 404 else status.HTTP_502_BAD_GATEWAY,
+            f"Factorial couldn't read the activity of issue {key} in {repo} "
+            f"(HTTP {failure.status or 'unknown'}).",
+        ) from exc
+    items: list[ActivityItemOut] = []
+    for item in page.items:
+        at = _when(item.at)
+        if at is None:
+            continue
+        items.append(
+            ActivityItemOut(
+                kind=item.kind,
+                id=item.id,
+                at=at,
+                actor=item.actor,
+                is_bot=item.is_bot,
+                body=item.body,
+                event=item.event,
+                labels=list(item.labels),
+                detail=item.detail,
+            )
+        )
+    return IssueActivityOut(items=items, older=page.older)
+
+
+def _when(value: str | None) -> datetime | None:
+    """A tracker's timestamp, or None for one that does not parse: a fact shown as `-`."""
+    try:
+        return None if value is None else datetime.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 @router.get("/tickets/{ticket_id}/gate-pull-request", response_model=GatePullRequestOut)
@@ -588,25 +693,32 @@ async def get_ticket_gate_pull_request(
     head/base globs and the forge listing — the same pick `_gate_step` uses each tick.
     """
     ticket, project = await _ticket_with_project(session, ticket_id)
+    bindings = None
+    source = None
     try:
         bindings = await read_bindings(session, project, github_for)
-        pull_request = (
-            None
-            if bindings is None
-            else await observed_gate_pull_request(session, ticket, bindings)
-        )
+        if bindings is not None:
+            source = bindings.snapshot(ticket.external_key)
+            pull_request = await observed_gate_pull_request(session, ticket, bindings, source)
+        else:
+            pull_request = None
     except Exception:
         # The page falls back to the number `gate_waiting` recorded; a forge outage must not
         # turn its poll into a stream of 500s.
         logger.warning("gate pull request lookup failed for ticket %s", ticket.id, exc_info=True)
         pull_request = None
-    if pull_request is None:
+    if pull_request is None or source is None:
         return GatePullRequestOut(ticket_id=ticket.id)
+    review = await gate_review_state(source, ticket, pull_request)
     return GatePullRequestOut(
         ticket_id=ticket.id,
         number=pull_request.number,
         url=pull_request.url,
         head_ref=pull_request.head_ref,
+        base_ref=pull_request.base_ref,
+        ci=review.ci,
+        approved_by=list(review.approved_by),
+        changes_requested_by=list(review.changes_requested_by),
         state=pull_request.state,
         merged=pull_request.merged,
     )

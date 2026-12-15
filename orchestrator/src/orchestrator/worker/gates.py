@@ -618,7 +618,7 @@ async def _reject(
         reason=reason,
         # Read back by `_answered_review_ids`.
         review_ids=list(review_ids),
-        # Read back by `worker.inputs._dashboard_feedback`.
+        # Read back by `worker.inputs.dashboard_feedback`.
         change_request_id=change_request_id,
         qualified_as=None if qualification is None else qualification.basis,
         permission=None if qualification is None else qualification.permission,

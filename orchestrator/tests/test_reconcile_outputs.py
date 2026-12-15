@@ -177,7 +177,11 @@ def _seed_main(world: Any) -> None:
 def _file(
     path: str, blob: str | None, changed: bool | None, size: int | None = 100
 ) -> dict[str, Any]:
-    return {"path": path, "blob": blob, "size": size, "changed": changed}
+    entry = {"path": path, "blob": blob, "size": size, "changed": changed}
+    if changed:
+        # What `FakeGitHub.push_commit`'s comparison counts for a file it writes.
+        entry |= {"additions": 1, "deletions": 0}
+    return entry
 
 
 async def _outputs(world: Any) -> list[tuple[int | None, dict[str, Any]]]:

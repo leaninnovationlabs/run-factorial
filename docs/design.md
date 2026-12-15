@@ -531,6 +531,10 @@ Event types (initial): `ticket_admitted`, `step_entered`, `step_started`, `agent
 `agent_completed`, `agent_failed`, `postcondition_failed`, `gate_waiting`, `gate_approved`,
 `gate_rejected`, `step_completed`, `retry_scheduled`, `escalated`, `ticket_done`.
 
+`step_completed`, `postcondition_failed` and `step_forced` carry `checks`: one `{call, holds}`
+for each predicate call of the acceptance, with `holds` null where the verdict did not reach the
+call. The workspace's Expected results list reads them.
+
 `step_entered` and `step_started` mark different moments. The worker appends `step_entered`
 wherever it assigns `ticket.current_step`, so the log moves when the state machine moves;
 `step_started` means the worker created a `step_run` row. A step can enter and never start —
@@ -668,8 +672,8 @@ forge could not be read for 2 minutes), `sandbox_limit` (the managed key's limit
 needs none now; the ticket went back to its gate); a redo, a
 restart or an exit answers it too. `completion_requested{step, attempt, allow_unmet,
 seen_failures}` is Force complete: `step_accepted_on_request{request_id, from_status}` answers it
-when the postconditions hold, `step_forced{request_id, failures, from_status}` when a person
-continued past failures they read, or `completion_refused{request_id, reason, detail, failures,
+when the postconditions hold, `step_forced{request_id, failures, checks, from_status}` when a
+person continued past failures they read, or `completion_refused{request_id, reason, detail, failures,
 overridable}` with `stale`, `issue_closed`, `not_forceable`, `mid_turn`, `release_pending`,
 `unmet`, `changed`, `unmoved`, `unavailable`, `exited` or `redone`; only `unmet` and `changed` are
 overridable. An IDLE or INTERRUPTED run accepted or forced this way also gets an
@@ -1862,7 +1866,7 @@ tools, which read and propose.
    leaves the proposal approved, never pending again, with the failure on its card. A service
    refusal ends it `refused` with the service's words. Every outcome adds a notice in the
    person's words and queues one continuation turn, which two approvals in a row share; when
-   the person's or the organization's daily budget is spent, the write still runs, the notice
+   the organization's daily budget is spent, the write still runs, the notice
    says so, and no turn follows. A decline queues nothing, and a proposal still pending after 24 hours expires
    (Approve then answers 410): the next turn's message carries either to the model. At a
    session ceiling a chat resume is refused, as an MCP one is (decision 56).
@@ -1905,7 +1909,7 @@ Seven costs are accepted:
    any GET under a project's repos. On GitLab it is only a project's metadata (its tokens
    removed) and its repository, issue, merge-request and member reads: no CI variable, job log,
    artifact, hook or token.
-6. **Costs are estimates.** The SDK estimates cost on the client, and both daily budgets use
+6. **Costs are estimates.** The SDK estimates cost on the client, and the daily budget uses
    those estimates. On a subscription the estimate is at API prices and does not track the
    plan's own limits. Codex reports no cost, so no budget limits a Codex conversation.
 7. **Conversations store quoted issue text** until the person deletes the conversation, and for

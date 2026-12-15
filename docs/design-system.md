@@ -242,7 +242,21 @@ The reasons are in decision 50.
 - **The assistant's conversation is also an exception.** It has two more frames, and neither is
   modal: a column docked at the right edge of the page, which makes the page narrower, and a
   small window that floats over the bottom right corner of the page (decision 63). Do not use
-  either for a different surface.
+  either for a different surface. In a project the column is the default at 1280px or more, and a
+  person's close is remembered. Its width is 320px to half the window, and a double-click on its
+  edge resets it to 400px. It shows only the conversation. A run opens in its step tab on the
+  ticket page, never in the column.
+- **The ticket page is a workspace** (`TicketWorkspace`), which fills the window under the top
+  bar. It has a header, a process row, and from left to right: the Steps column, the tabs, and
+  the side panel. The Ticket tab is always open. A step tab shows one attempt of its step in one
+  of four views: Transcript, Terminal, Audit log and Approval. A file that the run published, and
+  its live preview, open as tabs of their own. The side panel shows the attempt's outputs,
+  inputs and expected results. Each column scrolls in its own region.
+- **The side panel gives way to the dock.** The Steps column and the tabs keep 480px for the
+  centre. When the side panel does not fit beside the assistant's column, it closes. Its toggle
+  then opens it over the assistant's column. At 900px or less the columns stack.
+- **The side navigation is resizable.** Its width is 180px to 320px. Below 120px it snaps to the
+  56px rail, and a double-click on its edge resets it to 224px.
 - **Overlays use the layer stack** (`layers.ts`). Escape closes only the top layer. A modal layer
   makes everything under it `inert`, which contains focus without a Tab trap. Do not build a
   second overlay mechanism, and do not add a headless component library (deferred in
@@ -333,9 +347,8 @@ decision 50.
 - **A table** that gives `DataTable` a `stack` shows each row as a stacked item: the title, one
   fact at its right, and the named facts under it. A select above the items replaces the sort in
   the column heads. A table without `stack` scrolls in its own region.
-- **A ticket**: the process graph does not stay at the top, the rail of runs is hidden, and the
-  activity panel is nearly the height of the window. The Output drawer shows one section at a
-  time.
+- **A ticket**: the workspace's columns stack. The Steps column comes first, then the tabs, then
+  the side panel.
 - **A drawer** fills the window. The assistant's page (`bleed` in `routes.tsx`) goes to the edges
   of the window. The assistant's docked column and floating window do not exist on a phone.
 - **A field** is 16px on a phone, because iOS Safari zooms into a smaller field when it gets the

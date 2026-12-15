@@ -16,10 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.actions import ContractGitHub
 from orchestrator.adapters.bindings import (
+    ActivityItem,
+    ActivityPage,
     CodeWrites,
     TicketWrites,
     TrackerCheck,
     TrackerPerson,
+    activity_page,
 )
 from orchestrator.adapters.display import GITLAB_DISPLAY, HostDisplay, TrackerDisplay, display_for
 from orchestrator.adapters.keys import NUMERIC_KEYS, KeyGrammar, issue_number
@@ -31,7 +34,7 @@ from orchestrator.adapters.registry import (
     register_forge,
     register_tracker,
 )
-from orchestrator.adapters.split import SourceForge, SourceTracker
+from orchestrator.adapters.split import SourceForge, SourceTracker, login_matches
 from orchestrator.adapters.state import CommentState, IssueState
 from orchestrator.db.models import Project
 from orchestrator.forge.ca_file import CA_ENV_KEYS, write_run_ca_file
@@ -44,7 +47,7 @@ from orchestrator.gitlab import (
     GitLabStateSource,
     issues,
 )
-from orchestrator.gitlab.client import GitLabClient, GitLabError
+from orchestrator.gitlab.client import GitLabClient, GitLabError, quote_project
 from orchestrator.gitlab.contents import GitLabContents
 from orchestrator.gitlab.media import gitlab_media_refs
 from orchestrator.gitlab.observer import gitlab_views, list_issues
@@ -82,6 +85,72 @@ _QUICK_ACTION_SLASH: Final = re.compile(r"^([^\S\n]*)/", re.MULTILINE)
 #: Zero width and not white space, so a line that begins with it is no quick action, and the
 #: note reads as written.
 _ZERO_WIDTH_SPACE: Final = "\u200b"
+
+
+def gitlab_activity(
+    notes: Sequence[Any],
+    label_events: Sequence[Any],
+    state_events: Sequence[Any],
+    bot_login: str,
+) -> list[ActivityItem]:
+    """A GitLab issue's notes and resource events as activity. A system note repeats what the
+    resource events say, in GitLab's words, so it is dropped."""
+    items: list[ActivityItem] = []
+    for note in notes:
+        if not isinstance(note, dict) or note.get("system"):
+            continue
+        if isinstance(note.get("created_at"), str):
+            author = note.get("author") or {}
+            items.append(
+                ActivityItem(
+                    kind="comment",
+                    id=f"note-{note['id']}",
+                    at=note["created_at"],
+                    actor=author.get("username"),
+                    is_bot=_is_bot(author, bot_login),
+                    body=note.get("body") or "",
+                )
+            )
+    for event in label_events:
+        if not isinstance(event, dict) or event.get("action") not in ("add", "remove"):
+            continue
+        if not isinstance(event.get("created_at"), str):
+            continue
+        user = event.get("user") or {}
+        label = (event.get("label") or {}).get("name")
+        items.append(
+            ActivityItem(
+                kind="event",
+                id=f"label-{event['id']}",
+                at=event["created_at"],
+                actor=user.get("username"),
+                is_bot=_is_bot(user, bot_login),
+                event="labeled" if event["action"] == "add" else "unlabeled",
+                labels=(label,) if isinstance(label, str) else (),
+            )
+        )
+    for event in state_events:
+        if not isinstance(event, dict) or event.get("state") not in ("closed", "reopened"):
+            continue
+        if not isinstance(event.get("created_at"), str):
+            continue
+        user = event.get("user") or {}
+        items.append(
+            ActivityItem(
+                kind="event",
+                id=f"state-{event['id']}",
+                at=event["created_at"],
+                actor=user.get("username"),
+                is_bot=_is_bot(user, bot_login),
+                event=event["state"],
+            )
+        )
+    return items
+
+
+def _is_bot(user: Mapping[str, Any], bot_login: str) -> bool:
+    login = user.get("username")
+    return bool(user.get("bot")) or (isinstance(login, str) and login_matches(login, bot_login))
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +212,20 @@ class GitLabTracker:
     def ticket_href(self, ref: str, key: str) -> str:
         origin = self.client.settings.base_url or GITLAB_DISPLAY.origin
         return _tickets(origin, ref).ticket_href(key)
+
+    async def issue_activity(
+        self, ref: str, key: str, *, before: str | None = None, limit: int = 100
+    ) -> ActivityPage:
+        number = issue_number(key)
+        if number is None:
+            raise ValueError(f"{key!r} is not a GitLab issue number")
+        base = f"/projects/{quote_project(ref)}/issues/{number}"
+        # Desc: past the page cap, the oldest notes are the ones dropped.
+        notes = await self.client.paginate(f"{base}/notes", sort="desc")
+        labels = await self.client.paginate(f"{base}/resource_label_events")
+        states = await self.client.paginate(f"{base}/resource_state_events")
+        items = gitlab_activity(notes, labels, states, self.bot_login)
+        return activity_page(items, before=before, limit=limit)
 
     def media(self, ref: str) -> Any:
         del ref

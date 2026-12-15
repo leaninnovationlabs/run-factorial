@@ -7,6 +7,7 @@ from __future__ import annotations
 import ssl
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from pydantic import SecretStr
 
 from orchestrator.jira import client as jira_client
 from orchestrator.jira.client import JiraClient, JiraError, JiraSettings, pooled_client
+from orchestrator.settings import get_settings
 from tests.jira_fake import BOT, JIRA_BASE, JIRA_TOKEN, JiraSite, self_signed_ca, wiki_text
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -315,6 +317,50 @@ async def test_a_pasted_ca_is_added_to_the_system_cas() -> None:
     subjects = [str(ca.get("subject")) for ca in with_ca.get_ca_certs()]
     assert any("'commonName', 'Acme Private CA'" in subject for subject in subjects)
     assert without is True
+
+
+def _trusted(verify: ssl.SSLContext | bool) -> list[bytes]:
+    assert isinstance(verify, ssl.SSLContext)
+    return verify.get_ca_certs(binary_form=True)
+
+
+def _write_bundle(path: Path, pem: str) -> None:
+    """With the line `openssl pkcs7 -print_certs` writes above each certificate."""
+    path.write_text(f"subject=CN = Acme Private CA\n{pem}")
+
+
+@pytest.fixture
+def deployment_ca(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
+    """The path the operator's extra CAs are named at; a test writes the file or leaves it out."""
+    bundle = tmp_path / "ca-bundle.pem"
+    monkeypatch.setenv("FACTORIAL_GITLAB__CA_BUNDLE", str(bundle))
+    get_settings.cache_clear()
+    yield bundle
+    get_settings.cache_clear()
+
+
+async def test_the_deployment_s_cas_are_trusted_with_or_without_a_pasted_one(
+    deployment_ca: Path,
+) -> None:
+    operator, pasted = self_signed_ca(), self_signed_ca()
+    _write_bundle(deployment_ca, operator)
+
+    alone = _trusted(jira_client.tls_verify(_settings()))
+    both = _trusted(jira_client.tls_verify(_settings(ca=pasted)))
+
+    assert ssl.PEM_cert_to_DER_cert(operator) in alone
+    assert {ssl.PEM_cert_to_DER_cert(pem) for pem in (operator, pasted)} <= set(both)
+
+
+async def test_a_deployment_ca_file_that_is_missing_leaves_the_other_cas(
+    deployment_ca: Path,
+) -> None:
+    pasted = self_signed_ca()
+
+    assert jira_client.tls_verify(_settings()) is True
+    assert ssl.PEM_cert_to_DER_cert(pasted) in _trusted(
+        jira_client.tls_verify(_settings(ca=pasted))
+    )
 
 
 async def test_the_pool_reuses_a_client_until_the_token_changes(site: JiraSite) -> None:

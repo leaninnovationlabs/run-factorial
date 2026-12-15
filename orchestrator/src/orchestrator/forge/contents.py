@@ -78,8 +78,9 @@ class ComparedCommit:
 class ComparedFile:
     path: str
     status: str  # added | removed | modified | renamed | copied | changed | unchanged
-    additions: int
-    deletions: int
+    #: None where the forge sent no diff to count, as GitLab does for one too large to show.
+    additions: int | None
+    deletions: int | None
     previous_path: str | None = None
     #: The file's blob at the head commit; a removed file's is the blob it had.
     blob: str | None = None

@@ -4,7 +4,8 @@ Every request goes to the connection's base URL, which keeps any context path Ji
 (`https://example.com/jira`), and to one of two places below it: the REST API, `/rest/api/2/`,
 or an attachment's content, `/secure/attachment/`. A path that could leave either is refused
 before any call, and redirects are not followed, so the token never reaches anything else. TLS
-trusts the system's authorities plus any the connection pasted, for a Jira behind a private one.
+trusts the system's authorities, the deployment's extra ones and any the connection pasted, for a
+Jira behind a private one.
 
 An error carries the status and Jira's own words for it (`errorMessages` and `errors`), never a
 header and never a body that is not Jira's JSON. Jira answers a refused token with an HTML page,
@@ -30,7 +31,7 @@ import httpx
 from pydantic import SecretStr
 
 from orchestrator.client_pool import ClientPool, fingerprint, for_loop
-from orchestrator.forge.host import ssl_context_for
+from orchestrator.forge.host import ssl_context_with_deployment_ca
 from orchestrator.http_close import DeferredCloseHttp
 
 __all__ = [
@@ -88,8 +89,8 @@ def http_transport() -> httpx.AsyncBaseTransport | None:
 
 
 def tls_verify(settings: JiraSettings) -> ssl.SSLContext | bool:
-    """System CAs plus the connection's pasted PEM."""
-    return ssl_context_for(settings.ca_pem.strip())
+    """System CAs, the deployment's extra CAs and the connection's pasted PEM."""
+    return ssl_context_with_deployment_ca(settings.ca_pem.strip())
 
 
 class JiraClient(DeferredCloseHttp):

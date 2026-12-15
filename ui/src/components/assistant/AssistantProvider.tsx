@@ -1,11 +1,13 @@
 /**
  * The assistant's place in the shell. In the organization it is a page of its own, `/assistant`
- * (`AssistantPage`); inside a project it is the modal Drawer over the project's page, opened from
- * the project's navigation. The Drawer's Dock and Float take the conversation to a frame that
- * leaves the page usable (`frames.ts`): a column docked at the page's right edge, which the shell
- * draws in its row (`AssistantDock`), or a small window floating over the page's corner. Minimize,
- * in every frame, puts the conversation away as a bar, which opens the frame it came from. A
- * window too narrow to dock in floats instead.
+ * (`AssistantPage`). Inside a project it is docked by default: a column at the page's right edge,
+ * which the shell draws in its row (`AssistantDock`), until the reader closes it, which is
+ * remembered across visits. A reader who last floated it finds it floating instead. Dock and Float
+ * move the conversation between that column and a small window floating over the page's corner
+ * (`frames.ts`), and the Drawer opens it modal over the page. Minimize, in every frame, puts the
+ * conversation away as a bar, which opens the frame it came from. Where the window is too narrow
+ * for the page beside the column (`dockFits`), a column the reader chose floats instead, and the
+ * default column is not drawn.
  * Every frame draws one conversation (`AssistantChat`), and the provider holds what has to
  * outlive any of them — which conversation is open and where it was scrolled, the page the
  * reader is asking about, what they have written and not yet sent (`draft.ts`), whether the
@@ -13,9 +15,8 @@
  *
  * Show me goes to the card's page and points at the control there (`showMe.tsx`); Back to chat
  * returns to the frame the chip was pressed in — the page, or the Drawer over the card's page — on
- * the same conversation, scrolled where it was. A frame beside the page stays where it is, so
- * there is nothing to go back to. Only a person's click moves them: the model can only offer the
- * chip.
+ * the same conversation, scrolled where it was. A frame beside the page stays where it is, so there
+ * is nothing to go back to. Only a person's click moves them: the model can only offer the chip.
  *
  * A right-click anywhere on the dashboard, or the keyboard's menu key, offers to take what was
  * under it into a conversation (`pointed.ts`): the thing waits as a chip in the draft, in the
@@ -42,6 +43,7 @@ import {
   type MutableRefObject,
   type ReactNode,
   Suspense,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -50,11 +52,13 @@ import {
 } from "react";
 import { Link, useHref, useLocation, useNavigate } from "react-router-dom";
 import { useCan } from "../../api/organizationQueries";
-import { ContextMenu, type MenuEntry, showFlag } from "../ui";
-import { BELOW_XL, useIsPhone, useMedia } from "../ui/media";
+import { useLayoutWidths } from "../shell/LayoutWidths";
+import { ContextMenu, type MenuEntry, type MenuItem, showFlag } from "../ui";
+import { useIsPhone } from "../ui/media";
+import { useProjectIdOf } from "./AskingAbout";
 import { AssistantBar } from "./AssistantBar";
 import { type Draft, EMPTY_DRAFT, type Pointed } from "./draft";
-import { type Frame, type FramePrefs, useFramePrefs } from "./frames";
+import { dockFits, type Frame, type FramePrefs, placeFrame, useFramePrefs } from "./frames";
 import { isDashboardPath } from "./paths";
 import { capped, describeTarget, keepsNativeMenu, pointedElement } from "./pointed";
 import { ShowMeSpotlight, type Shown, showMeHref } from "./showMe";
@@ -78,6 +82,10 @@ type Assistant = {
   open: () => void;
   /** Open the Drawer over the page the reader is on. */
   openDrawer: () => void;
+  /** Open the conversation beside the page: docked where the column fits, the floating window
+   *  where it does not, the Drawer on a phone. A remembered close is left as it is, so the dock
+   *  still does not open by itself on the next page load. */
+  openAssistant: () => void;
   /** Close whichever frame the conversation is in. */
   close: () => void;
   showMe: (card: Shown) => void;
@@ -105,6 +113,9 @@ type Assistant = {
   /** The "Assistant" group for a menu a place already has, or null for a reader who may not use
    *  the assistant. `pointed` is read when an entry is chosen. */
   pointEntries: (pointed: () => Pointed) => MenuEntry | null;
+  /** One item that adds `pointed` to the open conversation, or starts one when none is open;
+   *  null for a reader who may not use the assistant. */
+  pointEntry: (label: string, pointed: () => Pointed) => MenuItem | null;
   /** Read the open conversation's items again: a card waiting on a redraw the stream has not
    *  brought. Here rather than in the session, so a card is not drawn again for every word. */
   refreshConversation: () => void;
@@ -144,6 +155,11 @@ export function useAssistant(): Assistant {
   return assistant;
 }
 
+/** `useAssistant`, for a page also drawn where there is no assistant: null there. */
+export function useAssistantIfAny(): Assistant | null {
+  return useContext(AssistantContext);
+}
+
 /** `pointEntries`, for a component that is also drawn where there is no assistant. */
 export function usePointEntries(): Assistant["pointEntries"] {
   return useContext(AssistantContext)?.pointEntries ?? NO_ENTRIES;
@@ -167,19 +183,41 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [isWide, setWide] = useState(false);
   const [prefs, setPrefs] = useFramePrefs();
-  const phone = useIsPhone();
-  const canDock = !useMedia(BELOW_XL);
-  const onOwnPage = pathname === ASSISTANT_PATH;
-  const beside = held === "mini" || held === "dock" || held === "bar";
-  const frame: Frame =
-    beside && (phone || onOwnPage) ? "closed" : held === "dock" && !canDock ? "mini" : held;
-  /** The frame the bar was minimized from, which it opens again. */
-  const barFrom = useRef<Frame>("mini");
-  const canAsk = useCan("assistant:use");
-  useStrayDropGuard();
-  const startsNew = useRef(false);
   const wantsFocus = useRef(false);
   const [pointedCount, setPointedCount] = useState(0);
+  const phone = useIsPhone();
+  const { windowWidth, navWanted } = useLayoutWidths();
+  // Server-side rendering has no window to measure, so nothing is docked there.
+  const canDock = typeof window !== "undefined" && dockFits(windowWidth, navWanted);
+  const onOwnPage = pathname === ASSISTANT_PATH;
+  const inProject = useProjectIdOf(onOwnPage ? null : pathname) !== null;
+  const canAsk = useCan("assistant:use");
+  const frame = placeFrame({
+    held,
+    inProject,
+    canAsk,
+    closed: prefs.closed,
+    chose: prefs.chose,
+    fits: canDock,
+    phone,
+    onOwnPage,
+  });
+  /** The frame the bar was minimized from, which it opens again. */
+  const barFrom = useRef<Frame>("mini");
+  /** The frame held when the Drawer opened, which closing the Drawer returns to. */
+  const drawerFrom = useRef<Frame>("closed");
+  const heldNow = useRef(held);
+  heldNow.current = held;
+  const toDrawer = useCallback(() => {
+    if (heldNow.current !== "drawer") drawerFrom.current = heldNow.current;
+    setHeld("drawer");
+  }, []);
+  const toBeside = useCallback(() => {
+    if (phone) toDrawer();
+    else setHeld(canDock ? "dock" : "mini");
+  }, [phone, canDock, toDrawer]);
+  useStrayDropGuard();
+  const startsNew = useRef(false);
   /** The open right-click menu: where, what it is about, and the element that is ringed. */
   const [menu, setMenu] = useState<{
     at: { x: number; y: number };
@@ -224,9 +262,22 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       },
       openDrawer: () => {
         setShown(null);
-        setHeld("drawer");
+        toDrawer();
       },
-      close: () => setHeld("closed"),
+      openAssistant: () => {
+        setShown(null);
+        toBeside();
+      },
+      // Only a frame beside the page is closed for good: the Drawer is a modal look over the
+      // page, and closing it (or following a link out of it) puts back what it covered.
+      close: () => {
+        if (frameNow.current === "drawer") {
+          setHeld(drawerFrom.current);
+          return;
+        }
+        setHeld("closed");
+        setPrefs({ closed: true, chose: null });
+      },
       showMe: (card) => {
         const from = frameNow.current;
         // The Drawer is over the page the card points into; a frame beside the page is not.
@@ -251,8 +302,14 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
         setHeld("bar");
       },
       restore: () => setHeld(barFrom.current),
-      float: () => setHeld("mini"),
-      dock: () => setHeld("dock"),
+      float: () => {
+        setHeld("mini");
+        setPrefs({ closed: false, chose: "mini" });
+      },
+      dock: () => {
+        setHeld("dock");
+        setPrefs({ closed: false, chose: "dock" });
+      },
       canDock,
       prefs,
       setPrefs,
@@ -281,9 +338,9 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
         // opens on top, where the person can see what they pointed at and write.
         const covered = document.getElementById("root")?.inert === true;
         if (frameNow.current === "drawer") return;
-        if (covered) setHeld("drawer");
+        if (covered) toDrawer();
         else if (frameNow.current === "bar") setHeld(barFrom.current);
-        else if (frameNow.current === "closed" && !now.current.onOwnPage) setHeld("drawer");
+        else if (frameNow.current === "closed" && !now.current.onOwnPage) toBeside();
       },
       pointEntries: (pointed) =>
         canAsk
@@ -303,9 +360,17 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
               ],
             }
           : null,
+      pointEntry: (label, pointed) =>
+        canAsk
+          ? {
+              label,
+              icon: "sparkles",
+              onClick: () => assistantNow.current?.pointAt(onThisPage(pointed()), "add"),
+            }
+          : null,
       refreshConversation: stream.refresh,
     }),
-    [frame, prefs, canDock, canAsk, stream.refresh],
+    [frame, prefs, canDock, canAsk, stream.refresh, toBeside],
   );
   const assistantNow = useRef<Assistant | null>(null);
   assistantNow.current = assistant;

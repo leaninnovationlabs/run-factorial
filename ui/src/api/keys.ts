@@ -83,10 +83,14 @@ export const keys = {
     ["tickets", ticketId, "process", versionId] as const,
   restartPreview: (ticketId: number) => ["tickets", ticketId, "restart-preview"] as const,
   ticketIssue: (ticketId: number) => ["tickets", ticketId, "issue"] as const,
+  issueActivity: (ticketId: number) => ["tickets", ticketId, "issue", "activity"] as const,
   gatePullRequest: (ticketId: number) => ["tickets", ticketId, "gate-pull-request"] as const,
   runActivity: (stepRunId: number) => ["step-runs", stepRunId, "activity"] as const,
   runPreview: (stepRunId: number) => ["step-runs", stepRunId, "preview"] as const,
   runOutputs: (stepRunId: number) => ["step-runs", stepRunId, "outputs"] as const,
+  runFileText: (stepRunId: number, path: string) =>
+    ["step-runs", stepRunId, "file-text", path] as const,
+  runInputs: (stepRunId: number) => ["step-runs", stepRunId, "inputs"] as const,
   runTerminal: (stepRunId: number) => ["step-runs", stepRunId, "terminal"] as const,
   runReview: (stepRunId: number) => ["step-runs", stepRunId, "review"] as const,
   completion: (stepRunId: number, requestId: number) =>

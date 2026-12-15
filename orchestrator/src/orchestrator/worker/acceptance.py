@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Final
+from typing import Any, Final
 
 from orchestrator.config import (
     AgentStep,
@@ -22,7 +22,15 @@ from orchestrator.db.models import (
 from orchestrator.events import EventType
 from orchestrator.events.approvals import latest_approval
 from orchestrator.github.state import CheckRunState, Mergeability, PullRequestState
-from orchestrator.predicates import EvalContext, ReviewFacts, Unmet, evaluate, failures, needs
+from orchestrator.predicates import (
+    EvalContext,
+    ReviewFacts,
+    Unmet,
+    checks_of,
+    evaluate,
+    failures,
+    needs,
+)
 from orchestrator.predicates.globs import matches_ref
 from orchestrator.predicates.library import ci_check_runs
 from orchestrator.worker.failures import _fail_run
@@ -85,6 +93,9 @@ class Verdict:
     unmoved: tuple[str, ...]
     #: `failures` in words (`predicates.needs`), for what a person reads.
     needs: tuple[str, ...] = ()
+    #: Each predicate call and whether it held (`predicates.checks_of`). Empty for a conflict
+    #: fix, which asks no postcondition.
+    checks: tuple[dict[str, Any], ...] = ()
 
 
 #: The prefix of an unmet postcondition's `failure_summary`.
@@ -100,7 +111,7 @@ async def acceptance_verdict(
     fix = await conflict_window(tick, step)
     if fix is not None:
         return await _fix_verdict(tick, step, run, fix)
-    met, reasons, words = True, (), ()
+    met, reasons, words, checks = True, (), (), ()
     if step.postconditions is not None:
         ctx = await _review_context(tick, step, run)
         result = await _observed(
@@ -108,7 +119,9 @@ async def acceptance_verdict(
             what=f"step {step.name} attempt {run.attempt}: postconditions",
         )
         met, reasons, words = result.value, failures(result), needs(result)
-    return Verdict(met, reasons, await _unmoved_rejections(tick, step, run.attempt), needs=words)
+        checks = tuple(checks_of(step.postconditions, result, ctx.values))
+    unmoved = await _unmoved_rejections(tick, step, run.attempt)
+    return Verdict(met, reasons, unmoved, needs=words, checks=checks)
 
 
 async def _fix_verdict(tick: _Tick, step: AgentStep, run: StepRun, fix: ConflictFix) -> Verdict:
@@ -184,15 +197,18 @@ async def _review_context(tick: _Tick, step: AgentStep, run: StepRun) -> EvalCon
     return replace(tick.ctx, review=review)
 
 
-async def postconditions_met(tick: _Tick, step: AgentStep, run: StepRun) -> tuple[bool, Unmet]:
-    """Whether `run`'s step's postconditions hold now, and what is unmet when they do not. A step
+async def postconditions_met(
+    tick: _Tick, step: AgentStep, run: StepRun
+) -> tuple[bool, Unmet, list[dict[str, Any]]]:
+    """Whether `run`'s step's postconditions hold now, what is unmet when they do not, and each
+    call's result (`Verdict.checks`). A step
     with none is met, unless it is a rework that has not moved the pull request its gate rejected
     (`_unmoved_rejections`). An unreadable verdict raises `_EvaluationUnavailable`: neither
     answer."""
     verdict = await acceptance_verdict(tick, step, run)
     # An unmoved rejection is already words, so it is in both.
     unmet = Unmet((*verdict.failures, *verdict.unmoved), (*verdict.needs, *verdict.unmoved))
-    return verdict.met and not verdict.unmoved, unmet
+    return verdict.met and not verdict.unmoved, unmet, list(verdict.checks)
 
 
 async def _unmoved_rejections(tick: _Tick, step: AgentStep, attempt: int) -> tuple[str, ...]:
@@ -264,7 +280,7 @@ async def _accept(tick: _Tick, step: AgentStep, run: StepRun) -> None:
     # AGENT_COMPLETED — exactly the writes the act-phase SAVEPOINT takes back. An unreadable
     # verdict is neither acceptance nor failure: the run keeps its status and the next tick
     # re-polls and asks again.
-    met, unmet = await postconditions_met(tick, step, run)
+    met, unmet, checks = await postconditions_met(tick, step, run)
     if not met:
         await tick.emit(
             EventType.POSTCONDITION_FAILED,
@@ -273,6 +289,7 @@ async def _accept(tick: _Tick, step: AgentStep, run: StepRun) -> None:
             attempt=run.attempt,
             failures=list(unmet.rules),
             needs=list(unmet.words),
+            checks=checks,
         )
         # The agent said it succeeded. The predicates say otherwise, and they decide. The reason
         # stays the rule code `inputs.retry_briefing` compares against `failures`.
@@ -285,16 +302,21 @@ async def _accept(tick: _Tick, step: AgentStep, run: StepRun) -> None:
             summary=MISSING + "; ".join(unmet.words),
         )
         return
-    await accepted(tick, step, run)
+    await accepted(tick, step, run, checks=checks)
 
 
 async def accepted(
-    tick: _Tick, step: AgentStep, run: StepRun, *, extra: Mapping[str, str] | None = None
+    tick: _Tick,
+    step: AgentStep,
+    run: StepRun,
+    *,
+    extra: Mapping[str, str] | None = None,
+    checks: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """`_accept`'s met path: complete the run and move the ticket on, for a caller that has
     decided to accept it, by the postconditions or a person's force (decision 78). `extra` is the
     outcome's `{pr_url}` (`accepted_values`) when the caller read it before a write it cannot take
-    back.
+    back. `checks` is the verdict's, recorded on `STEP_COMPLETED` when given.
 
     A conflict fix goes straight back to the gate that sent it, with no `onSuccess`: the gate's
     next run closes the window before anything else can enter the step again, and `step.next`
@@ -311,7 +333,7 @@ async def accepted(
         return
     if extra is None:
         extra = await accepted_values(tick, step)
-    await _advance(tick, step, run, step.on_success, extra=extra)
+    await _advance(tick, step, run, step.on_success, extra=extra, checks=checks)
 
 
 def _approver_note(fix: ConflictFix) -> str:

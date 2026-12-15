@@ -865,7 +865,7 @@ async def _recheck(
             exc,
         )
         return None
-    met, _ = await postconditions_met(tick, step, run)
+    met, _, checks = await postconditions_met(tick, step, run)
     if not met:
         if awaits_review(step.postconditions):
             # A parked tick reads no forge, so the files catch up with a moved branch here.
@@ -898,5 +898,5 @@ async def _recheck(
         f"`{step.name}` (attempt {run.attempt}) is accepted while paused: its expected results "
         "are there now. The session was not resumed, and its workspace is kept."
     )
-    await accepted(tick, step, run)
+    await accepted(tick, step, run, checks=checks)
     return True

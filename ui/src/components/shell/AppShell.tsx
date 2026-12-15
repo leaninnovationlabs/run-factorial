@@ -19,6 +19,7 @@ import { cx, ErrorBoundary, FlagGroup, Spinner, showFlag } from "../ui";
 import { BELOW_LG, PHONE, useMedia } from "../ui/media";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { FocusModeContext } from "./focusMode";
+import { LayoutWidthsProvider } from "./LayoutWidths";
 import { RequirePermission } from "./NoAccess";
 import { NotFound } from "./NotFound";
 import { ROUTES, routeFor, WIDTH_CLASS } from "./routes";
@@ -153,89 +154,92 @@ export function AppShell({
   };
 
   return (
-    <AssistantProvider>
-      <FocusModeContext.Provider value={setFocused}>
-        <div
-          data-app-shell
-          className="flex h-dvh flex-col overflow-hidden bg-surface-sunken text-default"
-        >
-          <a
-            href="#main"
-            className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-tooltip focus:rounded-md focus:bg-surface-overlay focus:px-3 focus:py-2 focus:text-body focus:shadow-overlay"
+    <LayoutWidthsProvider mode={focused ? "hidden" : nav.mode}>
+      <AssistantProvider>
+        <FocusModeContext.Provider value={setFocused}>
+          <div
+            data-app-shell
+            className="flex h-dvh flex-col overflow-hidden bg-surface-sunken text-default"
           >
-            Skip to main content
-          </a>
-          <TopNav
-            navLabel={nav.label}
-            navExpanded={nav.expanded}
-            onToggleNav={focused || narrow ? undefined : toggleNav}
-            showAssistant={focused}
-          />
-          <ConnectionBanner />
-          <div className="flex min-h-0 flex-1">
-            {!focused && (
-              <SideNav
-                mode={nav.mode}
-                onClose={closeOverlay}
-                sessionEmail={sessionEmail}
-                onSignOut={onSignOut}
-              />
-            )}
-            {/* `relative`, so what the page positions — a visually hidden caption below the fold —
+            <a
+              href="#main"
+              className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-tooltip focus:rounded-md focus:bg-surface-overlay focus:px-3 focus:py-2 focus:text-body focus:shadow-overlay"
+            >
+              Skip to main content
+            </a>
+            <TopNav
+              navLabel={nav.label}
+              navExpanded={nav.expanded}
+              onToggleNav={focused || narrow ? undefined : toggleNav}
+              showAssistant={focused}
+            />
+            <ConnectionBanner />
+            <div className="flex min-h-0 flex-1">
+              {!focused && (
+                <SideNav
+                  mode={nav.mode}
+                  onClose={closeOverlay}
+                  sessionEmail={sessionEmail}
+                  onSignOut={onSignOut}
+                  onCompactChange={narrow || medium ? undefined : setCompact}
+                />
+              )}
+              {/* `relative`, so what the page positions — a visually hidden caption below the fold —
             is placed in the region that scrolls rather than stretching the document. */}
-            <main id="main" tabIndex={-1} className="relative min-w-0 flex-1 overflow-y-auto">
-              {/* The width follows the page being painted rather than the URL, so the column does not
+              <main id="main" tabIndex={-1} className="relative min-w-0 flex-1 overflow-y-auto">
+                {/* The width follows the page being painted rather than the URL, so the column does not
               resize under a page that is still fading out. */}
-              <div
-                className={cx(
-                  "mx-auto px-3 py-4 md:px-4 md:py-6 lg:px-8",
-                  WIDTH_CLASS[route?.width ?? "default"],
-                  route?.fill && "h-full",
-                  route?.bleed && "max-md:p-0",
-                )}
-              >
-                {/* `key` is what plays the entrance: a new pathname mounts a new element, and the
+                <div
+                  className={cx(
+                    "mx-auto px-3 py-4 md:px-4 md:py-6 lg:px-8",
+                    WIDTH_CLASS[route?.width ?? "default"],
+                    route?.fill && "h-full",
+                    route?.bleed && "max-md:p-0",
+                  )}
+                >
+                  {/* `key` is what plays the entrance: a new pathname mounts a new element, and the
                 animation runs on mount. It also resets the error boundary, so a page that failed
                 to render takes nothing with it when the reader goes elsewhere. */}
-                <div
-                  key={page.pathname}
-                  data-page-phase={phase}
-                  className={cx("page-swap", route?.fill && "h-full")}
-                >
-                  <ErrorBoundary>
-                    {/* A page's own chunk is loading: the spinner waits its own beat before it shows,
+                  <div
+                    key={page.pathname}
+                    data-page-phase={phase}
+                    className={cx("page-swap", route?.fill && "h-full")}
+                  >
+                    <ErrorBoundary>
+                      {/* A page's own chunk is loading: the spinner waits its own beat before it shows,
                     so a cached chunk never flashes it. */}
-                    <Suspense fallback={<Spinner label="Loading the page" />}>
-                      <Routes location={page}>
-                        <Route path="/" element={<Home />} />
-                        {ROUTES.map(({ path, page: { Component }, needs }) => (
-                          <Route
-                            key={path}
-                            path={path}
-                            element={
-                              needs ? (
-                                <RequirePermission permission={needs}>
+                      <Suspense fallback={<Spinner label="Loading the page" />}>
+                        <Routes location={page}>
+                          <Route path="/" element={<Home />} />
+                          {ROUTES.map(({ path, page: { Component }, needs }) => (
+                            <Route
+                              key={path}
+                              path={path}
+                              element={
+                                needs ? (
+                                  <RequirePermission permission={needs}>
+                                    <Component />
+                                  </RequirePermission>
+                                ) : (
                                   <Component />
-                                </RequirePermission>
-                              ) : (
-                                <Component />
-                              )
-                            }
-                          />
-                        ))}
-                        <Route path="*" element={<NotFound />} />
-                      </Routes>
-                    </Suspense>
-                  </ErrorBoundary>
+                                )
+                              }
+                            />
+                          ))}
+                          <Route path="*" element={<NotFound />} />
+                        </Routes>
+                      </Suspense>
+                    </ErrorBoundary>
+                  </div>
                 </div>
-              </div>
-            </main>
-            <AssistantDock />
+              </main>
+              <AssistantDock />
+            </div>
+            {narrow && !focused && <TabBar menuOpen={overlayOpen} onMenu={toggleNav} />}
+            <FlagGroup />
           </div>
-          {narrow && !focused && <TabBar menuOpen={overlayOpen} onMenu={toggleNav} />}
-          <FlagGroup />
-        </div>
-      </FocusModeContext.Provider>
-    </AssistantProvider>
+        </FocusModeContext.Provider>
+      </AssistantProvider>
+    </LayoutWidthsProvider>
   );
 }

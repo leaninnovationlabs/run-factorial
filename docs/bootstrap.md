@@ -268,7 +268,8 @@ Factorial does not connect to Jira Cloud.
 4. **The connection.** Save the base URL, the token and a webhook secret. The base URL includes
    the context path when Jira has one, such as `https://example.com/jira`. The webhook secret is
    a long random string that you make. When a private certificate authority signed Jira's HTTPS
-   certificate, also give that authority's PEM certificate as `ca_pem`.
+   certificate, also give that authority's PEM certificate as `ca_pem`. This is not necessary
+   when the file that `FACTORIAL_GITLAB__CA_BUNDLE` names contains that authority.
 
    ```bash
    curl -sS -X PUT "$SF/api/projects/$PID/tracker-connection" \

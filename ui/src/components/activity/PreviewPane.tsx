@@ -1,25 +1,10 @@
 /**
- * A step's preview in the Output drawer (`OutputDrawer`): a tab per entry the run shows. The live
- * preview comes first when there is one: the first published URL framed with a link for each
- * other service, Start and Stop when the run's own sandbox serves it (decision 54); on the latest
- * attempt it starts by itself the first time its tab is shown, warns before an idle close with
- * Keep running, and offers Restart. Then each file its step declares (decision 71), a summary as
- * much as a spec, each framed by `RunFilePane`. One entry draws no tabs. Also the form that sends the
- * attempt back for changes while its review gate is deciding it.
- *
- * The live tab mounts when it is first shown and stays mounted, hidden, behind another tab, so its
- * frame and its sandbox controls keep their state, as the drawer's own sections do. A step that
- * declares only files gets a live tab once a URL is published, never an empty one. The tab chosen
- * is the drawer's, so another attempt opens on it when it has the same entry.
- *
- * A pattern gives a tab per file it matched, named by the API, and a notice with a link to the
- * rest when it matched more than it shows. A chosen tab that goes away falls back to another of
- * its pattern's before the first tab, which may be the live one and start a sandbox.
- *
- * Bound to ONE run: the drawer keys the pane on the run's id, so moving to another attempt
- * remounts the frame even when both attempts published the same URL; a reused URL may still serve
- * newer content, which the pane does not pretend otherwise about. A page that loads is not
- * evidence that the step worked, so the run's status is the drawer's to show, apart from the frame.
+ * A run's live preview, and the form that sends an attempt back for changes while its review gate
+ * is deciding it. The preview frames the first published URL with a link for each other service,
+ * with Start and Stop when the run's own sandbox serves it (decision 54); on the latest attempt it
+ * starts by itself the first time its tab opens, warns before an idle close with Keep running, and
+ * offers Restart. A page that loads is not evidence that the step worked, so the run's status is
+ * the caller's to show.
  *
  * The frame allows scripts, same-origin and forms. That is only safe because the API refuses a
  * URL on the dashboard's own origin (`events/previews.py`, design.md §7.9). No referrer is sent,
@@ -27,15 +12,9 @@
  * framing or asks for a sign-in still opens in a new tab.
  */
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { newIdempotencyKey } from "../../api/idempotency";
-import {
-  usePreviewAction,
-  useRequestChanges,
-  useRunOutputs,
-  useRunPreview,
-} from "../../api/queries";
-import type { OutputEntry } from "../../api/types/requests";
+import { usePreviewAction, useRequestChanges, useRunPreview } from "../../api/queries";
 import type { StepRun } from "../../api/types/tickets";
 import { type ForgeHost, forgeName, pullName } from "../../forge";
 import { shortSha } from "../../format";
@@ -46,23 +25,12 @@ import {
   EmptyState,
   ErrorMessage,
   Form,
-  IconButton,
   LinkButton,
-  panelId,
   SectionMessage,
-  Select,
-  type SelectEntry,
   Spinner,
-  Tab,
-  TabList,
-  Tabs,
   TextArea,
-  Tooltip,
-  tabId,
-  useFitsInRow,
 } from "../ui";
-import { RunFilePane } from "./FilePane";
-import { hasEnded, isRunLive } from "./runs";
+import { hasEnded } from "./runs";
 import { asSentence, changesRefused, previewStop } from "./words";
 
 /** What the frame may do. Top navigation, downloads, popups and modal dialogs stay out: a
@@ -75,298 +43,30 @@ const MAX_FEEDBACK = 8000;
 /** How long before an idle close the pane warns, and offers Keep running. */
 const WARN_MS = 5 * 60_000;
 
-/** The live preview's tab key. A declared path cannot hold `:` (the parser's character rules),
- *  so no file's key can be it. */
-const LIVE = ":live";
-
-/** The kinds `RunFilePane` frames. Any other is shown by its label and its links. */
-const FRAMED = new Set(["file"]);
-
-/** The pattern an entry came from: its key before `#`, which no declared path can hold. */
-export function patternOf(entry: OutputEntry): string | null {
-  return entry.group === null ? null : (entry.key.split("#")[0] ?? null);
-}
-
-/** The tab `selected` names, else another of its pattern's, else the first. */
-function chosen<T extends { key: string }>(tabs: T[], selected: string | null): T | undefined {
-  if (selected === null) return tabs[0];
-  const template = selected.split("#")[0];
-  return (
-    tabs.find((tab) => tab.key === selected) ??
-    tabs.find((tab) => tab.key === template || tab.key.startsWith(`${template}#`)) ??
-    tabs[0]
-  );
-}
-
-export function PreviewPane({
+/**
+ * A run's live preview on its own, for the workspace's Live preview tab: it mounts only while
+ * that tab is open, so on the latest attempt opening the tab is what starts the preview.
+ */
+export function LivePreviewTab({
   run,
-  step,
   forge,
   autoStart,
-  selected,
-  onSelect,
 }: {
   run: StepRun;
-  step: string;
   forge: ForgeHost;
-  /** The step's latest attempt: showing the live tab starts its preview without a click. */
   autoStart: boolean;
-  /** The tab the reader chose, kept by the drawer across attempts; the first when absent. */
-  selected: string | null;
-  onSelect: (key: string) => void;
 }) {
   const preview = useRunPreview(run.id);
-  const outputs = useRunOutputs(run.id, isRunLive(run));
-  const [liveMounted, setLiveMounted] = useState(false);
-  const ids = useId();
-  const data = preview.data;
-  const entries = outputs.data?.entries ?? [];
-  const declaresFiles = entries.some((entry) => entry.kind === "file");
-  const showLive =
-    data !== undefined && (data.served_by_runtime || data.urls.length > 0 || !declaresFiles);
-  const tabs: { key: string; label: string; entry: OutputEntry | null }[] = [
-    ...(showLive ? [{ key: LIVE, label: "Preview", entry: null }] : []),
-    ...entries.map((entry) => ({ key: entry.key, label: entry.label, entry })),
-  ];
-  const current = chosen(tabs, selected);
-  const { row, measure, fits } = useFitsInRow(tabs.map((tab) => tab.label).join("\n"));
-  // Until the entries answer, the reader's file tab is not among `tabs`, and the fallback to the
-  // live tab is no choice of theirs: it must neither draw nor mount the live view, whose first
-  // showing starts its sandbox.
-  const settled =
-    !preview.isPending &&
-    !outputs.isPending &&
-    (outputs.data !== undefined || selected === null || selected === LIVE);
-  const liveShown = settled && current?.key === LIVE;
-  useEffect(() => {
-    if (liveShown) setLiveMounted(true);
-  }, [liveShown]);
-
-  if (preview.isPending || outputs.isPending) {
-    return <Spinner label="Checking for a preview" />;
-  }
-  if (preview.error && !data) {
-    return (
-      <ErrorMessage
-        error={preview.error}
-        title="Couldn't check for a preview"
-        onRetry={() => preview.refetch()}
-        className="m-4"
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <LivePreview
+        preview={preview}
+        run={run}
+        step={run.step_name}
+        autoStart={autoStart}
+        forge={forge}
       />
-    );
-  }
-  // A panel is named by its tab; in the dropdown no tab exists, so it is named by its label.
-  const named = (key: string, label: string) =>
-    fits
-      ? { id: panelId(ids, key), role: "tabpanel", "aria-labelledby": tabId(ids, key) }
-      : { id: panelId(ids, key), role: "region", "aria-label": label };
-  const entry = current?.entry ?? null;
-  const filesError = (
-    <ErrorMessage
-      error={outputs.error}
-      title="Couldn't check for the step's files"
-      onRetry={() => outputs.refetch()}
-      className="m-4"
-    />
-  );
-  if (!settled) return filesError;
-
-  return (
-    <>
-      {tabs.length > 1 && current && (
-        <div className="shrink-0 px-2">
-          <div ref={row} data-fits="row" className="relative">
-            <div
-              aria-hidden="true"
-              inert
-              className="pointer-events-none invisible absolute top-0 left-0 h-0 w-0 overflow-hidden"
-            >
-              <div ref={measure} data-fits="measure" className="flex w-max gap-1 whitespace-nowrap">
-                {tabs.map((tab) => (
-                  <span key={tab.key} className={TAB_TEXT}>
-                    <span className="max-w-60 truncate">{tab.label}</span>
-                  </span>
-                ))}
-              </div>
-            </div>
-            {fits ? (
-              <Tabs id={ids} selected={current.key} onChange={onSelect}>
-                <TabList label={`${step} outputs`}>
-                  {tabs.map((tab) => (
-                    <Tab key={tab.key} value={tab.key}>
-                      <Tooltip content={tab.label} onlyIfTruncated>
-                        <span className="max-w-60 truncate">{tab.label}</span>
-                      </Tooltip>
-                    </Tab>
-                  ))}
-                </TabList>
-              </Tabs>
-            ) : (
-              <EntryPicker
-                label={`${step} outputs`}
-                tabs={tabs}
-                current={current.key}
-                onSelect={onSelect}
-              />
-            )}
-          </div>
-        </div>
-      )}
-      {/* The last answer stays drawn through a failed poll; this only says it may be stale. */}
-      {filesError}
-      {showLive && (liveShown || liveMounted) && (
-        <div
-          {...named(LIVE, "Preview")}
-          hidden={!liveShown}
-          className="flex min-h-0 flex-1 flex-col"
-        >
-          <LivePreview
-            preview={preview}
-            run={run}
-            step={step}
-            autoStart={autoStart}
-            forge={forge}
-          />
-        </div>
-      )}
-      {entry && (
-        <div {...named(entry.key, entry.label)} className="flex min-h-0 flex-1 flex-col">
-          {entry.kind === "file" && outputs.data?.cut_off && (
-            <SectionMessage appearance="information" title="The record was cut off" className="m-4">
-              This attempt changed more than 300 files, so its record may leave some out. A file
-              named exactly still shows. A pattern shows only the files the record holds.
-            </SectionMessage>
-          )}
-          <CappedNotice entry={entry} entries={entries} forge={forge} />
-          {FRAMED.has(entry.kind) ? (
-            <RunFilePane
-              key={`${entry.key}:${entry.status}:${entry.commit ?? ""}`}
-              file={entry}
-              run={run}
-              step={step}
-              changed={outputs.data?.changed_files ?? []}
-              forge={forge}
-            />
-          ) : (
-            <EmptyState
-              headingLevel={3}
-              header={entry.label}
-              description="This output can't be shown here."
-              primaryAction={
-                (entry.github_url ?? entry.url) && (
-                  <LinkButton href={entry.github_url ?? entry.url ?? ""} spacing="compact">
-                    Open {entry.label}
-                  </LinkButton>
-                )
-              }
-            />
-          )}
-        </div>
-      )}
-    </>
-  );
-}
-
-/** The tab text's own box, so the measured copy is as wide as the tabs (`Tabs.tsx`'s `Tab`). */
-const TAB_TEXT = "inline-flex h-11 items-center gap-2 border-b-2 px-3 text-body font-medium";
-
-/**
- * The tabs as one dropdown, for a row too narrow to hold them: the same entries in the same
- * order, a pattern's files grouped under its label, with Previous and Next to read them in turn.
- */
-function EntryPicker({
-  label,
-  tabs,
-  current,
-  onSelect,
-}: {
-  label: string;
-  tabs: { key: string; label: string; entry: OutputEntry | null }[];
-  current: string;
-  onSelect: (key: string) => void;
-}) {
-  const options: SelectEntry[] = [];
-  let open: string | null = null;
-  for (const tab of tabs) {
-    const option = { value: tab.key, label: tab.label };
-    const pattern = tab.entry ? patternOf(tab.entry) : null;
-    const last = options.at(-1);
-    if (pattern !== null && pattern === open && last && "group" in last) {
-      last.options.push(option);
-    } else if (pattern !== null && tab.entry?.group) {
-      options.push({ group: tab.entry.group, options: [option] });
-    } else {
-      options.push(option);
-    }
-    open = pattern;
-  }
-  const at = tabs.findIndex((tab) => tab.key === current);
-  const before = tabs[at - 1];
-  const after = tabs[at + 1];
-  return (
-    // The steppers wrap under the dropdown before they squeeze its name out of sight.
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-default py-1.5">
-      <div className="min-w-32 flex-1">
-        <Select
-          label={label}
-          labelHidden
-          spacing="compact"
-          options={options}
-          value={current}
-          onChange={(event) => onSelect(event.target.value)}
-        />
-      </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <span data-fits="count" className="text-body-sm text-subtle">
-          {at + 1} of {tabs.length}
-        </span>
-        <IconButton
-          icon="chevron-left"
-          label="Previous file"
-          spacing="compact"
-          // Not `disabled`: that would drop the focus of a reader stepping with the keyboard.
-          aria-disabled={before === undefined}
-          onClick={() => before && onSelect(before.key)}
-        />
-        <IconButton
-          icon="chevron-right"
-          label="Next file"
-          spacing="compact"
-          aria-disabled={after === undefined}
-          onClick={() => after && onSelect(after.key)}
-        />
-      </div>
     </div>
-  );
-}
-
-/** Said on a pattern's file when the pattern matched more files than the API shows. */
-function CappedNotice({
-  entry,
-  entries,
-  forge,
-}: {
-  entry: OutputEntry;
-  entries: OutputEntry[];
-  forge: ForgeHost;
-}) {
-  const pattern = patternOf(entry);
-  if (pattern === null || entry.status !== "published" || entry.group_total === null) return null;
-  const shown = entries.filter((other) => patternOf(other) === pattern).length;
-  if (entry.group_total <= shown) return null;
-  return (
-    <SectionMessage
-      appearance="information"
-      title={`${entry.group} matched ${entry.group_total} files`}
-      actions={
-        entry.group_url
-          ? [{ text: `Open the folder on ${forgeName(forge)}`, href: entry.group_url }]
-          : undefined
-      }
-      className="m-4"
-    >
-      The first {shown}, by path, show here.
-    </SectionMessage>
   );
 }
 
@@ -596,6 +296,7 @@ export function ChangeRequestForm({
   pr = null,
   forge,
   startOpen = false,
+  secondary = false,
   onSent,
 }: {
   ticketId: number;
@@ -604,8 +305,10 @@ export function ChangeRequestForm({
   /** The pull request the gate decides, when known, which the text is also posted to. */
   pr?: string | null;
   forge: ForgeHost;
-  /** Open at once: the reviewer pressed Request changes before the drawer opened. */
+  /** Open at once: the reviewer pressed Request changes before the form showed. */
   startOpen?: boolean;
+  /** Beside another primary action, its button is not one. */
+  secondary?: boolean;
   onSent: (run: StepRun) => void;
 }) {
   const [open, setOpen] = useState(startOpen);
@@ -621,7 +324,7 @@ export function ChangeRequestForm({
           Attempt {run.attempt} of <Code>{run.step_name}</Code> is waiting for your review. Approve
           the {pullName(forge)} on {forgeName(forge)}, or request changes here.
         </p>
-        <Button appearance="primary" onClick={() => setOpen(true)}>
+        <Button appearance={secondary ? "default" : "primary"} onClick={() => setOpen(true)}>
           Request changes
         </Button>
       </div>

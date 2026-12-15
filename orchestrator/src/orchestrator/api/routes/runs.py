@@ -5,8 +5,8 @@ Postgres, so a wedged adapter can hang this one and nothing else.
 
 There is deliberately no raw-stream route. The stream is JSONL of a model harness's internal
 events — not something an operator should have to read, and a verbatim forward of a process that
-held a minted `GH_TOKEN` and an `ANTHROPIC_API_KEY`. `api.activity` derives instead, and what it
-cannot derive (the model's own prose) it truncates and labels.
+held a minted `GH_TOKEN` and an `ANTHROPIC_API_KEY`. `api.activity` derives instead: the model's
+own prose passes whole and labelled, and tool results are clipped (its docstring has the limits).
 
 Stopping a run IS here, but only as a REQUEST. The API does not act on the state machine (see
 `tickets.py`), so the stop route appends an `interrupt_requested` event and returns; the worker
@@ -53,6 +53,7 @@ from orchestrator.api.schemas.tickets import (
     CompletionOut,
     ConflictFixIn,
     ConflictFixOut,
+    InputsOut,
     InspectOut,
     OutputEntryOut,
     OutputsOut,
@@ -73,6 +74,7 @@ from orchestrator.api.services import controls
 from orchestrator.api.services.actor import Actor
 from orchestrator.api.services.controls import STEP_KINDS, parked_at_its_step, ticket_of
 from orchestrator.api.services.errors import Conflict, Unavailable
+from orchestrator.api.services.inputs import blob_url, run_inputs
 from orchestrator.api.services.outputs import pinned_config, pinned_preview
 from orchestrator.api.services.tickets import refuse_while_quarantined
 from orchestrator.api.services.waits import session_waits
@@ -92,7 +94,7 @@ from orchestrator.db.models import (
 from orchestrator.events import EventType, append, wake_inspect
 from orchestrator.events.outputs import (
     SelectedFile,
-    files_on_branch,
+    changed_on_branch,
     outputs_observation,
     select_files,
 )
@@ -498,33 +500,27 @@ async def get_run_outputs(
         commit = observed.get("commit") if observed else None
         changed.extend(
             ChangedFileOut(
-                path=path, github_url=_blob_url(repo, commit, path, gitlab=gitlab, project=project)
+                path=f["path"],
+                github_url=blob_url(repo, commit, f["path"], gitlab=gitlab, project=project),
+                additions=f.get("additions"),
+                deletions=f.get("deletions"),
             )
-            for path in files_on_branch(observed)
+            for f in changed_on_branch(observed)
             if commit
         )
     return OutputsOut(step_run_id=row.id, entries=entries, cut_off=cut_off, changed_files=changed)
 
 
-def _blob_url(
-    repo: str,
-    commit: str,
-    path: str,
-    *,
-    gitlab: bool = False,
-    project: Project | None = None,
-) -> str:
-    if gitlab:
-        from orchestrator.gitlab.urls import gitlab_blob_url
-
-        return gitlab_blob_url(
-            project.settings if project is not None else {},
-            repo,
-            commit,
-            path,
-        )
-    origin = github_host(project.settings if project is not None else None).web_origin
-    return f"{origin}/{repo}/blob/{commit}/{quote(path)}"
+@router.get("/step-runs/{step_run_id}/inputs", response_model=InputsOut)
+@needs(Permission.ORG_READ)
+async def get_run_inputs(step_run_id: int, session: SessionDep) -> InputsOut:
+    """What the run was given, by name and link (`services.inputs.run_inputs`)."""
+    row = await _run(session, step_run_id)
+    ticket = await ticket_of(session, row)
+    project = await session.get_one(Project, ticket.project_id)
+    return InputsOut(
+        step_run_id=row.id, items=await run_inputs(session, ticket, row, project)
+    )
 
 
 def _file_out(
@@ -541,7 +537,7 @@ def _file_out(
     too_large = selected.size is not None and selected.size > PAGE_MAX_BYTES
     url = github_url = group_url = None
     if selected.status == "published" and selected.path and selected.commit:
-        github_url = _blob_url(repo, selected.commit, selected.path, gitlab=gitlab, project=project)
+        github_url = blob_url(repo, selected.commit, selected.path, gitlab=gitlab, project=project)
         if selected.folder is not None:
             if gitlab:
                 from orchestrator.gitlab.urls import gitlab_origin

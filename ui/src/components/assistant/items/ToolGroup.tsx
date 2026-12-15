@@ -10,7 +10,7 @@
  */
 
 import type { ChatItem } from "../../../api/types/assistant";
-import { Icon, Pressable } from "../../ui";
+import { cx, Icon, Pressable } from "../../ui";
 import { SpinnerGlyph } from "../../ui/SpinnerGlyph";
 import { failed, ToolLine, target, words } from "./ToolLine";
 
@@ -44,12 +44,18 @@ export function ToolGroup({
   open,
   onToggle,
   raw = false,
+  flush = false,
+  summary,
 }: {
   calls: ChatItem[];
   open: boolean;
   onToggle: () => void;
   /** Tool names and targets as the agent sent them (`ToolLine`'s `raw`). */
   raw?: boolean;
+  /** Its row starts at the text's edge, with no inset of its own. */
+  flush?: boolean;
+  /** The folded row's words once nothing runs, in place of a count of tools. */
+  summary?: string;
 }) {
   const running = calls.find((call) => call.payload.status === "running");
   const failures = calls.filter((call) => failed(call.payload)).length;
@@ -59,7 +65,7 @@ export function ToolGroup({
       <Pressable
         aria-expanded={open}
         onClick={onToggle}
-        className="flex max-w-full items-start gap-2 px-2 py-1 text-body-sm"
+        className={cx("flex max-w-full items-start gap-2 py-1 text-body-sm", !flush && "px-2")}
       >
         <span className="mt-0.5 shrink-0 text-subtle">
           {running ? (
@@ -73,7 +79,7 @@ export function ToolGroup({
         <span className="min-w-0 flex-1 break-words text-subtle">
           {running
             ? doing(running.payload, raw)
-            : `Used ${calls.length} ${calls.length === 1 ? "tool" : "tools"}`}
+            : (summary ?? `Used ${calls.length} ${calls.length === 1 ? "tool" : "tools"}`)}
           {failures > 0 && <span className="text-danger"> ({failures} failed)</span>}
           {stopped > 0 && ` (${stopped} stopped)`}
         </span>

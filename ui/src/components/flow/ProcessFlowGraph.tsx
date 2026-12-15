@@ -24,6 +24,10 @@ export function ProcessFlowGraph({
   visitedIds,
   nodeTones,
   compact = false,
+  currentTone,
+  counts,
+  reticleId,
+  failedIds,
 }: {
   config: ProcessConfigLike;
   /**
@@ -52,6 +56,14 @@ export function ProcessFlowGraph({
   visitedIds?: ReadonlySet<string>;
   nodeTones?: Record<string, NodeTone>;
   compact?: boolean;
+  /** The current node's fill by what it waits on (`FlowGraph`). */
+  currentTone?: "warning" | "information";
+  /** The line under each node, such as `2/2`, succeeded of attempts; drawn in place of `badges`. */
+  counts?: Record<string, string>;
+  /** The node the selection reticle marks, when it is not `selectedId`'s. */
+  reticleId?: string | null;
+  /** The nodes that carry the "!" mark: steps with a failed attempt. */
+  failedIds?: ReadonlySet<string>;
 }) {
   const graph = useMemo(() => processGraphFromConfig(config), [config]);
 
@@ -65,14 +77,16 @@ export function ProcessFlowGraph({
       {footerEnd && <div className="flow-process__footer-end">{footerEnd}</div>}
       <FlowGraph
         graph={graph}
-        selectedId={selectedId}
+        selectedId={reticleId !== undefined ? reticleId : selectedId}
         onSelect={onSelect}
-        badges={badges}
+        badges={counts ?? badges}
         currentId={currentId}
         currentBlinks={currentBlinks}
         currentRunning={currentRunning}
         visitedIds={visitedIds}
         nodeTones={nodeTones}
+        currentTone={currentTone}
+        markIds={failedIds}
       />
     </GridField>
   );

@@ -251,8 +251,9 @@ export interface ComparedCommit {
 export interface ComparedFile {
   path: string;
   status: string;
-  additions: number;
-  deletions: number;
+  /** Null where the forge sent no diff to count. */
+  additions: number | null;
+  deletions: number | null;
   previous_path: string | null;
 }
 

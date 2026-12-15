@@ -12,11 +12,13 @@ import type {
   BoardResponse,
   FleetRefreshResult,
   GatePullRequest,
+  IssueActivity,
   OverviewResponse,
   ProjectDashboard,
   RefreshResult,
   RequestResult,
   RestartPreview,
+  RunInputs,
   Span,
   TerminalInfo,
   TicketDetail,
@@ -49,6 +51,8 @@ export const ticketApi = {
   /** The ticket's issue as GitHub has it now. The one ticket read that leaves the database, so
    *  it is also the one that can be slow or answer 503 when the project has no GitHub connection. */
   getTicketIssue: (ticketId: number) => request<TicketIssue>(`/api/tickets/${ticketId}/issue`),
+  getIssueActivity: (ticketId: number, before?: string) =>
+    request<IssueActivity>(`/api/tickets/${ticketId}/issue/activity${query({ before })}`),
   getTicketGatePullRequest: (ticketId: number) =>
     request<GatePullRequest>(`/api/tickets/${ticketId}/gate-pull-request`),
 
@@ -107,6 +111,7 @@ export const ticketApi = {
 
   getRunPreview: (stepRunId: number) => request<RunPreview>(`/api/step-runs/${stepRunId}/preview`),
   getRunOutputs: (stepRunId: number) => request<RunOutputs>(`/api/step-runs/${stepRunId}/outputs`),
+  getRunInputs: (stepRunId: number) => request<RunInputs>(`/api/step-runs/${stepRunId}/inputs`),
 
   /** REQUESTS, like interrupt: the loop wakes or parks the run's kept sandbox on the pass this
    *  wakes, and the answer is the preview as that pass left it (decision 54). */

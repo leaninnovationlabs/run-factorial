@@ -5,6 +5,7 @@ import { Buttons, Fields, Icons, Lozenges, Messages } from "../components/ui/cat
 import {
   CodeAndFigures,
   Figures,
+  FoldsAndDots,
   Navigation,
   Overlays,
   States,
@@ -37,6 +38,7 @@ export default function CataloguePage() {
       <Messages />
       <Fields />
       <Navigation />
+      <FoldsAndDots />
       <States />
       <CodeAndFigures />
       <Figures />

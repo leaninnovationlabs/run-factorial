@@ -55,6 +55,14 @@ __all__ = [
 # ------------------------------------------------------------------------------- tickets
 
 
+class CheckOut(_Out):
+    """One predicate call of a run's acceptance and whether it held; null when the verdict never
+    reached it."""
+
+    call: str
+    holds: bool | None
+
+
 class StepRunOut(_Out):
     id: int
     step_name: str
@@ -96,6 +104,9 @@ class StepRunOut(_Out):
     generation: int
     #: A gate run that a conflict send-back ended, not a reviewer: its `status` reads `rejected`.
     conflict_send_back: bool = False
+    #: The per-call results of the run's newest acceptance event that recorded them. Null
+    #: for a run none recorded: a gate, or a run older than the record.
+    checks: list[CheckOut] | None = None
     #: On a WAITING merging gate, the pull request's last recorded state: `conflicting` or
     #: `behind`; null when it was last read clean, was never read, or the run is not that gate.
     mergeability: Literal["conflicting", "behind"] | None = None
@@ -263,6 +274,39 @@ class ChangedFileOut(_Out):
 
     path: str
     github_url: str
+    #: Lines added and removed; null in a record written before the counts were kept, or where
+    #: the forge sent no diff.
+    additions: int | None = None
+    deletions: int | None = None
+
+
+class InputOut(_Out):
+    """One thing a run was given, by name and location; never its content. Only an `answer`
+    carries `text`: the person's own words, as the event that sent them recorded them."""
+
+    name: str
+    kind: Literal[
+        "file",
+        "ticket_body",
+        "ticket_comments",
+        "pr_review_comments",
+        "retry_briefing",
+        "change_request",
+        "redo_note",
+        "answer",
+    ]
+    path: str | None = None
+    url: str | None = None
+    text: str | None = None
+    at: datetime | None = None
+
+
+class InputsOut(_Out):
+    """A run's inputs (`GET /step-runs/{id}/inputs`): its step's declared inputs in order, then
+    its rework note, then each answer sent to it."""
+
+    step_run_id: int
+    items: list[InputOut]
 
 
 class OutputsOut(_Out):
@@ -598,6 +642,27 @@ class TicketProcessOut(_Out):
     content: dict[str, Any]
 
 
+class ActivityItemOut(_Out):
+    """One comment or event of the ticket, as its tracker has it now (`adapters.ActivityItem`)."""
+
+    kind: Literal["comment", "event"]
+    id: str
+    at: datetime
+    actor: str | None = None
+    is_bot: bool = False
+    body: str | None = None
+    event: str | None = None
+    labels: list[str] = []
+    detail: str | None = None
+
+
+class IssueActivityOut(_Out):
+    """`GET /tickets/{id}/issue/activity`: oldest first; `older` reads the items before these."""
+
+    items: list[ActivityItemOut]
+    older: str | None = None
+
+
 class TicketIssueOut(_Out):
     """The ticket as its tracker has it right now — what the description modal shows.
 
@@ -618,6 +683,14 @@ class TicketIssueOut(_Out):
     state: str
     #: The ticket's page on its tracker.
     url: str
+    #: Null where the tracker does not say.
+    author: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    comment_count: int | None = None
+    assignees: list[str] = []
+    #: Sorted.
+    labels: list[str] = []
 
 
 class GatePullRequestOut(_Out):
@@ -631,6 +704,13 @@ class GatePullRequestOut(_Out):
     number: int | None = None
     url: str | None = None
     head_ref: str | None = None
+    base_ref: str | None = None
+    #: CI on the head: `passing`, `failing`, `pending` or `none`; null when it could not be read.
+    ci: Literal["passing", "failing", "pending", "none"] | None = None
+    #: Logins whose approval holds for the current head, and whose latest review requests
+    #: changes.
+    approved_by: list[str] = []
+    changes_requested_by: list[str] = []
     #: `closed` and not `merged` is a gate holding on a close (decision 79).
     state: str | None = None
     merged: bool | None = None

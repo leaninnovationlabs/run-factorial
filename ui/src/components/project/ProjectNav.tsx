@@ -86,11 +86,10 @@ export function ProjectNav({
         <NavButtonItem
           icon="sparkles"
           label="Assistant"
-          aria-haspopup="dialog"
           isCompact={isCompact}
           onClick={() => {
             onNavigate?.();
-            assistant.openDrawer();
+            assistant.openAssistant();
           }}
         />
       )}
